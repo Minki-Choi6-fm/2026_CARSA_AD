@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""
+UDP <-> ROS 브릿지 (GPS/IMU/카메라x3/LiDAR 통합판)
+------------------------------------------------
+MORAI와는 UDP로, 우리 컨트롤러/인지 노드들과는 ROS 토픽으로 통신합니다.
+
+발행:
+  /ego_status              (morai_msgs/EgoVehicleStatus, 필요한 필드만)
+  /gps                     (morai_msgs/GPSMessage) - NMEA 0183(GPRMC/GPGGA)
+  /imu                     (sensor_msgs/Imu) - 실차 테스트로 축/부호 검증 완료
+  /camera1/image_jpeg/compressed  (sensor_msgs/CompressedImage)
+  /camera2/image_jpeg/compressed  (sensor_msgs/CompressedImage)
+  /camera3/image_jpeg/compressed  (sensor_msgs/CompressedImage)
+  /lidar/points             (sensor_msgs/PointCloud2) - 표준 Velodyne VLP-16 패킷 디코딩
+구독:
+  /ctrl_cmd                (morai_msgs/CtrlCmd) -> UDP로 변환해서 MORAI로 전송
+
+각 패킷 포맷은 udp_packet_inspector.py / camera_packet_probe.py / camera_frame_save.py로
+실제 캡처해서 검증한 것입니다 (GPS: 표준 NMEA, IMU: 실차 테스트로 축 검증 완료,
+카메라: SOI~EOI 잘라내면 완전한 JPEG 한 장, LiDAR: 표준 Velodyne VLP-16 1206바이트 포맷).
+"""
+import math
+import socket
+import struct
+import threading
+import numpy as np
+import rospy
+from morai_msgs.msg import CtrlCmd, EgoVehicleStatus, GPSMessage
+from sensor_msgs.msg import Imu, CompressedImage, PointCloud2, PointField
+from geometry_msgs.msg import Vector3, Quaternion
+from std_msgs.msg import Header
+
+DEST_IP = "127.0.0.1"
+CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해야 함
+EGO_INFO_RECV_PORT = 9109     # Competition Vehicle Status (대회 규정 허용 채널)
+GPS_RECV_PORT = 2503
+IMU_RECV_PORT = 2505
+CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511}
+LIDAR_RECV_PORT = 2501
+
+STEER_RATIO_CORRECTION = 0.70
+STEER_SIGN = 1.0
+
+# ---- VLP-16 표준 스펙 (Velodyne 공식 채널별 수직각도, 공개된 값) ----
+VLP16_VERTICAL_ANGLES_DEG = [
+    -15, 1, -13, 3, -11, 5, -9, 7, -7, 9, -5, 11, -3, 13, -1, 15
+]
+VLP16_VERTICAL_ANGLES_RAD = [math.radians(a) for a in VLP16_VERTICAL_ANGLES_DEG]
+
+
+class CtrlCmdUDP:
+    def __init__(self, ip, port):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.address = (ip, port)
+        message_name = '#MoraiCtrlCmd$'.encode()
+        data_length = struct.pack('i', 23)
+        aux_data = struct.pack('iii', 0, 0, 0)
+        self.header = message_name + data_length + aux_data
+        self.tail = '\r\n'.encode()
+
+    def send(self, accel, brake, front_steer_rad, gear=4, mode=2, cmd_type=1,
+             velocity=0.0, acceleration=0.0):
+        body = (struct.pack('b', mode) + struct.pack('b', gear) + struct.pack('b', cmd_type) +
+                struct.pack('f', velocity) + struct.pack('f', acceleration) +
+                struct.pack('f', accel) + struct.pack('f', brake) + struct.pack('f', front_steer_rad))
+        self.sock.sendto(self.header + body + self.tail, self.address)
+
+
+class EgoInfoReceiverUDP:
+    HEADER = '#MoraiInfo$'
+
+    def __init__(self, ip, port, callback):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((ip, port))
+        self._callback = callback
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not rospy.is_shutdown():
+            raw_data, _ = self.sock.recvfrom(65535)
+            parsed = self._parse(raw_data)
+            if parsed is not None:
+                self._callback(parsed)
+
+    def _parse(self, raw_data):
+        try:
+            if self.HEADER != raw_data[0:11].decode(errors="ignore"):
+                return None
+            gear = struct.unpack('b', raw_data[36:37])[0]
+            pos_x, pos_y, pos_z = struct.unpack('fff', raw_data[77:89])
+            roll, pitch, yaw = struct.unpack('fff', raw_data[89:101])
+            vel_x, vel_y, vel_z = struct.unpack('fff', raw_data[101:113])
+            ang_vel_x, ang_vel_y, ang_vel_z = struct.unpack('fff', raw_data[113:125])
+            front_steer = struct.unpack('f', raw_data[137:141])[0]
+            return {
+                "gear": gear, "pos": (pos_x, pos_y, pos_z), "yaw_deg": yaw,
+                "vel": (vel_x, vel_y, vel_z), "ang_vel_z_deg_s": ang_vel_z,
+                "front_steer_deg": front_steer,
+            }
+        except (struct.error, IndexError):
+            return None
+
+
+class GpsReceiverUDP:
+    """NMEA 0183 텍스트(GPRMC/GPGGA)."""
+
+    def __init__(self, ip, port, callback):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((ip, port))
+        self._callback = callback
+        self._last_alt = 0.0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not rospy.is_shutdown():
+            raw_data, _ = self.sock.recvfrom(65535)
+            for line in raw_data.decode(errors="ignore").strip().split('\r\n'):
+                self._parse_line(line.strip())
+
+    @staticmethod
+    def _nmea_to_deg(dm_str, direction):
+        if not dm_str or '.' not in dm_str:
+            return None
+        dot = dm_str.index('.')
+        deg_len = dot - 2
+        deg = float(dm_str[:deg_len])
+        minutes = float(dm_str[deg_len:])
+        val = deg + minutes / 60.0
+        if direction in ('S', 'W'):
+            val = -val
+        return val
+
+    def _parse_line(self, line):
+        if not line.startswith('$'):
+            return
+        fields = line.split(',')
+        sentence = fields[0][1:]
+        try:
+            if sentence == 'GPRMC' and len(fields) >= 7 and fields[2] == 'A':
+                lat = self._nmea_to_deg(fields[3], fields[4])
+                lon = self._nmea_to_deg(fields[5], fields[6])
+                if lat is not None and lon is not None:
+                    self._callback(lat, lon, self._last_alt)
+            elif sentence == 'GPGGA' and len(fields) >= 10:
+                lat = self._nmea_to_deg(fields[2], fields[3])
+                lon = self._nmea_to_deg(fields[4], fields[5])
+                if fields[9]:
+                    self._last_alt = float(fields[9])
+                if lat is not None and lon is not None:
+                    self._callback(lat, lon, self._last_alt)
+        except (ValueError, IndexError):
+            pass
+
+
+class ImuReceiverUDP:
+    """MORAI 커스텀 바이너리 IMU 패킷. 실차 테스트로 축/부호 검증 완료
+    (정지시 linear_acceleration.z=9.81, 좌회전시 angular_velocity.z 양수 = ENU 정합)."""
+    HEADER = '#IMUData$'
+
+    def __init__(self, ip, port, callback):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((ip, port))
+        self._callback = callback
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not rospy.is_shutdown():
+            raw_data, _ = self.sock.recvfrom(65535)
+            parsed = self._parse(raw_data)
+            if parsed is not None:
+                self._callback(parsed)
+
+    def _parse(self, raw_data):
+        try:
+            if raw_data[0:9].decode(errors="ignore") != self.HEADER:
+                return None
+            secs, nsecs = struct.unpack('<II', raw_data[25:33])
+            qw, qx, qy, qz = struct.unpack('<dddd', raw_data[33:65])
+            avx, avy, avz = struct.unpack('<ddd', raw_data[65:89])
+            lax, lay, laz = struct.unpack('<ddd', raw_data[89:113])
+            return {
+                "secs": secs, "nsecs": nsecs,
+                "quat_wxyz": (qw, qx, qy, qz),
+                "angular_velocity": (avx, avy, avz),
+                "linear_acceleration": (lax, lay, laz),
+            }
+        except (struct.error, IndexError):
+            return None
+
+
+class CameraReceiverUDP:
+    """패킷 하나 = JPEG 프레임 하나(뒤에 패딩 있음). SOI(FFD8)~EOI(FFD9) 잘라서 씀.
+    (조각화가 아니라는 것까지 실제 캡처로 확인 완료 - camera_frame_save.py 참고)"""
+
+    def __init__(self, ip, port, callback):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((ip, port))
+        self._callback = callback
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not rospy.is_shutdown():
+            raw_data, _ = self.sock.recvfrom(70000)
+            jpeg = self._extract_jpeg(raw_data)
+            if jpeg is not None:
+                self._callback(jpeg)
+
+    @staticmethod
+    def _extract_jpeg(data):
+        soi = data.find(b'\xff\xd8')
+        if soi < 0:
+            return None
+        eoi = data.find(b'\xff\xd9', soi + 2)
+        if eoi < 0:
+            return None
+        return data[soi:eoi + 2]
+
+
+class Vlp16ReceiverUDP:
+    """표준 Velodyne VLP-16 UDP 데이터 패킷 (공개 스펙, 1206바이트) 디코딩.
+    한 바퀴(360도) 다 돌면(방위각이 확 작아지는 지점 = wrap-around) 그때까지 모은
+    점들을 PointCloud2 하나로 묶어서 발행.
+
+    !! CONFIRM: 좌표축(x=오른쪽,y=앞,z=위) 관례가 우리 ENU 좌표계랑 맞는지, 그리고
+       방위각 기준(0도가 정면인지)도 실제로 물체 놓고 검증 필요. 지금은 Velodyne
+       공식 문서 기준 관례를 그대로 사용."""
+
+    PACKET_LEN = 1206
+    BLOCK_LEN = 100
+    NUM_BLOCKS = 12
+    CHANNELS_PER_BLOCK = 32  # 16채널 x 2 firing sequence
+    FLAG = 0xEEFF
+
+    def __init__(self, ip, port, callback):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((ip, port))
+        self._callback = callback
+        self._points = []
+        self._prev_azimuth = None
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while not rospy.is_shutdown():
+            raw_data, _ = self.sock.recvfrom(65535)
+            if len(raw_data) != self.PACKET_LEN:
+                continue
+            self._parse_packet(raw_data)
+
+    def _parse_packet(self, data):
+        for b in range(self.NUM_BLOCKS):
+            off = b * self.BLOCK_LEN
+            flag = struct.unpack('<H', data[off:off + 2])[0]
+            if flag != self.FLAG:
+                continue
+            azimuth_raw = struct.unpack('<H', data[off + 2:off + 4])[0]
+            azimuth_deg = azimuth_raw / 100.0
+
+            # 회전 한 바퀴(360도) 완료 감지: 방위각이 크다가 갑자기 확 작아지면 wrap
+            if self._prev_azimuth is not None and azimuth_deg < self._prev_azimuth - 300:
+                if self._points:
+                    self._callback(self._points)
+                self._points = []
+            self._prev_azimuth = azimuth_deg
+
+            az_rad = math.radians(azimuth_deg)
+            # 32개 채널(16채널 x 2 firing sequence) - 두 시퀀스 모두 이 블록의 azimuth를
+            # 그대로 씀 (정밀 보간 생략, 필요시 나중에 정밀화 가능)
+            ch_off = off + 4
+            for seq in range(2):
+                for ch in range(16):
+                    coff = ch_off + (seq * 16 + ch) * 3
+                    distance_raw = struct.unpack('<H', data[coff:coff + 2])[0]
+                    reflectivity = data[coff + 2]
+                    if distance_raw == 0:
+                        continue  # 무반사(측정 실패)
+                    distance_m = distance_raw * 0.002  # 2mm 단위
+                    vert = VLP16_VERTICAL_ANGLES_RAD[ch]
+                    x = distance_m * math.cos(vert) * math.sin(az_rad)
+                    y = distance_m * math.cos(vert) * math.cos(az_rad)
+                    z = distance_m * math.sin(vert)
+                    self._points.append((x, y, z, float(reflectivity)))
+
+
+class UdpBridge:
+    def __init__(self):
+        self.ctrl = CtrlCmdUDP(DEST_IP, CTRL_CMD_PORT)
+
+        self.ego_pub = rospy.Publisher('/ego_status', EgoVehicleStatus, queue_size=1)
+        self.gps_pub = rospy.Publisher('/gps', GPSMessage, queue_size=1)
+        self.imu_pub = rospy.Publisher('/imu', Imu, queue_size=1)
+        self.cam_pubs = {
+            cam_id: rospy.Publisher(f'/camera{cam_id}/image_jpeg/compressed',
+                                     CompressedImage, queue_size=1)
+            for cam_id in CAMERA_PORTS
+        }
+        self.lidar_pub = rospy.Publisher('/lidar/points', PointCloud2, queue_size=1)
+
+        rospy.Subscriber('/ctrl_cmd', CtrlCmd, self._on_ctrl_cmd)
+
+        self.info_receiver = EgoInfoReceiverUDP("0.0.0.0", EGO_INFO_RECV_PORT, self._on_ego_info)
+        self.gps_receiver = GpsReceiverUDP("0.0.0.0", GPS_RECV_PORT, self._on_gps)
+        self.imu_receiver = ImuReceiverUDP("0.0.0.0", IMU_RECV_PORT, self._on_imu)
+        self.cam_receivers = {
+            cam_id: CameraReceiverUDP("0.0.0.0", port, self._make_camera_callback(cam_id))
+            for cam_id, port in CAMERA_PORTS.items()
+        }
+        self.lidar_receiver = Vlp16ReceiverUDP("0.0.0.0", LIDAR_RECV_PORT, self._on_lidar)
+
+        rospy.loginfo("[udp_bridge] started (ego_info:%d gps:%d imu:%d cameras:%s lidar:%d)",
+                      EGO_INFO_RECV_PORT, GPS_RECV_PORT, IMU_RECV_PORT,
+                      CAMERA_PORTS, LIDAR_RECV_PORT)
+
+    def _on_ctrl_cmd(self, msg):
+        deg = math.degrees(msg.front_steer)
+        corrected_deg = STEER_SIGN * deg / STEER_RATIO_CORRECTION
+        steer_rad = math.radians(corrected_deg)
+        self.ctrl.send(
+            accel=msg.accel, brake=msg.brake, front_steer_rad=steer_rad,
+            gear=4, mode=2, cmd_type=int(msg.longlCmdType),
+        )
+
+    def _on_ego_info(self, data):
+        out = EgoVehicleStatus()
+        out.header.stamp = rospy.Time.now()
+        out.position = Vector3(*data["pos"])
+        out.velocity = Vector3(*data["vel"])
+        out.heading = data["yaw_deg"]
+        out.front_steer_angle = data["front_steer_deg"]
+        self.ego_pub.publish(out)
+
+    def _on_gps(self, lat, lon, alt):
+        out = GPSMessage()
+        out.header.stamp = rospy.Time.now()
+        out.latitude = lat
+        out.longitude = lon
+        out.altitude = alt
+        out.eastOffset = 0.0
+        out.northOffset = 0.0
+        out.status = 1
+        self.gps_pub.publish(out)
+
+    def _on_imu(self, data):
+        out = Imu()
+        out.header.stamp = rospy.Time(secs=data["secs"], nsecs=data["nsecs"])
+        qw, qx, qy, qz = data["quat_wxyz"]
+        out.orientation = Quaternion(x=qx, y=qy, z=qz, w=qw)
+        out.angular_velocity = Vector3(*data["angular_velocity"])
+        out.linear_acceleration = Vector3(*data["linear_acceleration"])
+        self.imu_pub.publish(out)
+
+    def _make_camera_callback(self, cam_id):
+        def _cb(jpeg_bytes):
+            out = CompressedImage()
+            out.header.stamp = rospy.Time.now()
+            out.format = "jpeg"
+            out.data = jpeg_bytes
+            self.cam_pubs[cam_id].publish(out)
+        return _cb
+
+    def _on_lidar(self, points):
+        header = Header()
+        header.stamp = rospy.Time.now()
+        header.frame_id = "lidar"
+
+        fields = [
+            PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+            PointField(name='intensity', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+        arr = np.array(points, dtype=np.float32)
+        cloud = PointCloud2()
+        cloud.header = header
+        cloud.height = 1
+        cloud.width = len(points)
+        cloud.fields = fields
+        cloud.is_bigendian = False
+        cloud.point_step = 16  # 4 floats x 4 bytes
+        cloud.row_step = cloud.point_step * len(points)
+        cloud.is_dense = True
+        cloud.data = arr.tobytes()
+        self.lidar_pub.publish(cloud)
+
+
+def main():
+    rospy.init_node('udp_bridge')
+    UdpBridge()
+    rospy.spin()
+
+
+if __name__ == '__main__':
+    main()
