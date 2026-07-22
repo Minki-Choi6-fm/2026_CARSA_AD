@@ -14,10 +14,14 @@
   <build_depend>sensor_msgs</build_depend>
   <build_depend>geometry_msgs</build_depend>
   <build_depend>morai_msgs</build_depend>
+  <!-- 커스텀 메시지(LocalizationState) 빌드용 -->
+  <build_depend>message_generation</build_depend>
 
   <exec_depend>roscpp</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>morai_msgs</exec_depend>
+  <!-- 커스텀 메시지(LocalizationState) 런타임용 -->
+  <exec_depend>message_runtime</exec_depend>
 </package>

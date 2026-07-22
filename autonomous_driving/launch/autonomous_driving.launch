@@ -1,0 +1,69 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- ============================================================
+       autonomous_driving.launch
+         localization_node + vehicle_control_node 동시 실행.
+         mpc/Np, mpc/dt는 두 노드가 반드시 같은 값을 써야 하므로
+         (localization의 kappa horizon 길이 == vehicle_control의 MPC Np)
+         여기 한 곳에서만 관리하고 두 노드에 각각 넘겨줌.
+  ============================================================ -->
+
+  <arg name="waypoint_csv"  default="$(find autonomous_driving)/path/path_smooth.csv"/>
+  <arg name="origin_file"   default="$(find autonomous_driving)/path/gps_origin.txt"/>
+  <arg name="loop_path"     default="false"/>
+
+  <!-- MPC / horizon 공유 파라미터 -->
+  <arg name="mpc_Np" default="15"/>
+  <arg name="mpc_dt" default="0.05"/>
+
+  <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
+    <param name="waypoint_csv"  value="$(arg waypoint_csv)"/>
+    <param name="origin_file"   value="$(arg origin_file)"/>
+    <param name="loop_path"     value="$(arg loop_path)"/>
+    <param name="publish_rate_hz" value="20.0"/>
+    <param name="kappa_fit_window" value="15"/>
+
+    <param name="mpc/Np" value="$(arg mpc_Np)"/>
+    <param name="mpc/dt" value="$(arg mpc_dt)"/>
+
+    <param name="velocity_profile/max_velocity_kph" value="50.0"/>
+    <param name="velocity_profile/road_friction"     value="0.3"/>
+    <param name="velocity_profile/window_size"       value="15"/>
+    <param name="velocity_profile/window_size_small" value="5"/>
+    <param name="velocity_profile/max_accel"         value="3.5"/>
+    <!-- 계획단계 감속 마진: 실제 브레이크 성능(long_ctrl/max_decel)보다 낮게 잡아서
+         페달 램프/휠락가드로 인한 실제 감속 지연을 흡수할 여유를 둠 -->
+    <param name="velocity_profile/max_decel"         value="6.0"/>
+  </node>
+
+  <node pkg="autonomous_driving" type="vehicle_control" name="vehicle_control" output="screen">
+    <param name="control_rate_hz" value="20.0"/>
+
+    <param name="mpc/Np" value="$(arg mpc_Np)"/>
+    <param name="mpc/dt" value="$(arg mpc_dt)"/>
+    <!-- 확정 실측 스펙: Cf=15000, Cr=120000 (기존 Cf=50000 오기 수정됨) -->
+    <param name="mpc/Cf" value="50000.0"/>  <!-- 15000은 과조향 진동 유발. 시뮬 실효 그립에 맞춰 복귀 -->
+    <param name="mpc/Cr" value="120000.0"/>
+
+    <param name="long_ctrl/kp" value="0.8"/>
+    <param name="long_ctrl/ki" value="0.05"/>
+    <param name="long_ctrl/kd" value="0.05"/>
+    <param name="long_ctrl/max_accel" value="3.5"/>
+    <param name="long_ctrl/max_decel" value="9.0"/>
+    <!-- 휠락 의심 가드: 브레이크 0.5 이상인데 IMU 실측 |ax|가 기대치의 60% 미만이면
+         브레이크 상한을 즉시 낮춤. 실측치 확인 후 튜닝 필요 -->
+    <param name="long_ctrl/lock_ratio_thresh" value="0.6"/>
+    <param name="long_ctrl/lock_brake_gate"   value="0.5"/>
+    <param name="long_ctrl/cap_decay"         value="0.15"/>
+    <param name="long_ctrl/cap_recover_rate"  value="0.01"/>
+    <param name="long_ctrl/max_pedal_rate"    value="0.15"/>
+
+    <!-- 횡방향 관측기: GPS미분 vy 노이즈 대신, 깨끗한 측정(e_y/e_psi/IMU요레이트)으로
+         e_y_dot을 모델기반 추정. 값 클수록 측정 신뢰(빠른 보정), 작을수록 모델 신뢰(부드러움).
+         조향 진동 잡으려면 k_ey_to_eydot부터 조절 -->
+    <param name="observer/k_ey"           value="0.6"/>
+    <param name="observer/k_epsi"         value="0.6"/>
+    <param name="observer/k_epsidot"      value="0.5"/>
+    <param name="observer/k_ey_to_eydot"  value="0.15"/>
+  </node>
+</launch>

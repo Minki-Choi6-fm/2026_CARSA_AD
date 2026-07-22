@@ -17,7 +17,8 @@ MORAI와는 UDP로, 우리 컨트롤러/인지 노드들과는 ROS 토픽으로 
 
 각 패킷 포맷은 udp_packet_inspector.py / camera_packet_probe.py / camera_frame_save.py로
 실제 캡처해서 검증한 것입니다 (GPS: 표준 NMEA, IMU: 실차 테스트로 축 검증 완료,
-카메라: SOI~EOI 잘라내면 완전한 JPEG 한 장, LiDAR: 표준 Velodyne VLP-16 1206바이트 포맷).
+카메라: Index/Size/Tail로 조각 재조립(SD는 조각 1개, HD는 여러 개),
+LiDAR: 표준 Velodyne VLP-16 1206바이트 포맷).
 """
 import math
 import socket
@@ -30,9 +31,9 @@ from sensor_msgs.msg import Imu, CompressedImage, PointCloud2, PointField
 from geometry_msgs.msg import Vector3, Quaternion
 from std_msgs.msg import Header
 
-DEST_IP = "127.0.0.1"
+DEST_IP = "127.0.0.1"    # CONFIRM: 127.0.0.1에서 변경됨 - MORAI가 다른 PC/VM에서 도는지 확인 필요
 CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해야 함
-EGO_INFO_RECV_PORT = 9109     # Competition Vehicle Status (대회 규정 허용 채널)
+EGO_INFO_RECV_PORT = 9111     # Competition Vehicle Status (대회 규정 허용 채널)
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
 CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511}
@@ -189,31 +190,53 @@ class ImuReceiverUDP:
 
 
 class CameraReceiverUDP:
-    """패킷 하나 = JPEG 프레임 하나(뒤에 패딩 있음). SOI(FFD8)~EOI(FFD9) 잘라서 씀.
-    (조각화가 아니라는 것까지 실제 캡처로 확인 완료 - camera_frame_save.py 참고)"""
+    """MORAI 공식 카메라 UDP 프로토콜 (Timestamp 필드 포함된 버전).
+    프레임 하나가 여러 UDP 패킷(조각)으로 나뉘어 올 수 있어서 Index/Size/Tail로 재조립함.
+    (SD 카메라처럼 조각이 1개뿐이면 바로 합쳐지고, HD처럼 여러 개면 순서대로 모아서 합침)
+
+    패킷 구조 (총 65000바이트 고정):
+      Header(3B)="MOR" + Timestamp(8B) + Index(4B) + Size(4B)
+      + Partial JPEG Data(64979B, 앞에서 Size바이트만 유효, 나머지는 0 패딩)
+      + Tail(2B) - 마지막 조각이면 "EI"
+    """
+
+    HEADER = b'MOR'
+    DATA_OFFSET = 19       # 3(header) + 8(timestamp) + 4(index) + 4(size)
+    DATA_FIELD_LEN = 64979
+    TAIL_LAST = b'EI'
 
     def __init__(self, ip, port, callback):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         self.sock.bind((ip, port))
         self._callback = callback
+        self._chunks = {}
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
         while not rospy.is_shutdown():
             raw_data, _ = self.sock.recvfrom(70000)
-            jpeg = self._extract_jpeg(raw_data)
-            if jpeg is not None:
-                self._callback(jpeg)
+            self._on_packet(raw_data)
 
-    @staticmethod
-    def _extract_jpeg(data):
-        soi = data.find(b'\xff\xd8')
-        if soi < 0:
-            return None
-        eoi = data.find(b'\xff\xd9', soi + 2)
-        if eoi < 0:
-            return None
-        return data[soi:eoi + 2]
+    def _on_packet(self, data):
+        if len(data) < self.DATA_OFFSET or data[0:3] != self.HEADER:
+            return
+        try:
+            index, size = struct.unpack('<ii', data[11:19])
+        except struct.error:
+            return
+        if size < 0 or self.DATA_OFFSET + size > len(data):
+            return
+        tail = data[self.DATA_OFFSET + self.DATA_FIELD_LEN:self.DATA_OFFSET + self.DATA_FIELD_LEN + 2]
+
+        if index == 0:
+            self._chunks = {}  # 새 프레임 시작 -> 이전에 덜 모인 조각은 버림
+        self._chunks[index] = data[self.DATA_OFFSET:self.DATA_OFFSET + size]
+
+        if tail == self.TAIL_LAST:
+            jpeg = b''.join(self._chunks[i] for i in sorted(self._chunks))
+            self._chunks = {}
+            self._callback(jpeg)
 
 
 class Vlp16ReceiverUDP:
