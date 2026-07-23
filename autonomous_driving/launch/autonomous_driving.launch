@@ -41,9 +41,18 @@
 
     <param name="mpc/Np" value="$(arg mpc_Np)"/>
     <param name="mpc/dt" value="$(arg mpc_dt)"/>
-    <!-- 확정 실측 스펙: Cf=15000, Cr=120000 (기존 Cf=50000 오기 수정됨) -->
-    <param name="mpc/Cf" value="50000.0"/>  <!-- 15000은 과조향 진동 유발. 시뮬 실효 그립에 맞춰 복귀 -->
-    <param name="mpc/Cr" value="120000.0"/>
+    <!-- 차량 파라미터: Cr=120000 확정. Cf는 문서상 15000이나 실측 거동상 과조향 진동을
+         유발 -> 시뮬 실효 그립에 맞춘 50000 사용. Izz=2200은 hyundai_ioniq5.vehicle
+         (Unity AssetBundle) inertiaTensor.y 원본 확정값 (m_Mass=1905 일치로 원본 검증됨). -->
+    <param name="mpc/m"   value="1905.0"/>
+    <param name="mpc/Izz" value="2200.0"/>
+    <param name="mpc/Cf"  value="50000.0"/>
+    <param name="mpc/Cr"  value="120000.0"/>
+
+    <!-- 조향 변화율 억제(직진). Izz를 낮추면 차가 민첩해져 잔진동이 커질 수 있어
+         직진 구간 조향 급변을 더 억제. 코너는 r_ddelta_corner로 별도 민첩 유지. -->
+    <param name="mpc/r_ddelta_straight" value="100.0"/>
+    <param name="mpc/r_ddelta_corner"   value="15.0"/>
 
     <param name="long_ctrl/kp" value="0.8"/>
     <param name="long_ctrl/ki" value="0.05"/>

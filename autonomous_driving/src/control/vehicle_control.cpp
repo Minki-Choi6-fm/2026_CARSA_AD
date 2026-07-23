@@ -46,9 +46,12 @@ public:
         int Np = 15;
         double dt = 0.05;
         double Lf = 1.699, Lr = 1.301;
-        double m = 1905.0, Izz = 10000.0;
+        double m = 1905.0, Izz = 2200.0;
         // Cf: 문서 스펙은 15,000이나 실측 거동상 그 값이면 과조향 진동 발생.
         // 시뮬 실효 그립에 맞춰 50,000 사용(실차 검증으로 확정된 값). Cr은 확정 120,000.
+        // Izz: hyundai_ioniq5.vehicle(Unity AssetBundle) inertiaTensor.y 원본값 2,200 확정.
+        // (m_Mass=1905.0이 우리 기존값과 정확히 일치해 원본 파일 검증됨. Unity는 Y축이
+        //  수직이라 요 관성모멘트 = inertiaTensor.y. 이전 재측정치 3,000보다 신뢰도 높음)
         double Cf = 50000.0, Cr = 120000.0;
         double q_ey = 8.0, q_eydot = 1.0, q_epsi = 4.0, q_epsidot = 1.0;
         double r_delta = 2.0;
