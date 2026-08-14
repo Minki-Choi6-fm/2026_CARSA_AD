@@ -11,7 +11,8 @@ MORAI와는 UDP로, 우리 컨트롤러/인지 노드들과는 ROS 토픽으로 
   /camera1/image_jpeg/compressed  (sensor_msgs/CompressedImage)
   /camera2/image_jpeg/compressed  (sensor_msgs/CompressedImage)
   /camera3/image_jpeg/compressed  (sensor_msgs/CompressedImage)
-  /lidar/points             (sensor_msgs/PointCloud2) - 표준 Velodyne VLP-16 패킷 디코딩
+  /lidar/points             (sensor_msgs/PointCloud2) - 표준 Velodyne VLP-16 패킷 디코딩,
+                            포인트별 정밀시각 기반 모션 왜곡(motion distortion) 보정 포함
 구독:
   /ctrl_cmd                (morai_msgs/CtrlCmd) -> UDP로 변환해서 MORAI로 전송
 
@@ -31,9 +32,9 @@ from sensor_msgs.msg import Imu, CompressedImage, PointCloud2, PointField
 from geometry_msgs.msg import Vector3, Quaternion
 from std_msgs.msg import Header
 
-DEST_IP = "127.0.0.1"    # CONFIRM: 127.0.0.1에서 변경됨 - MORAI가 다른 PC/VM에서 도는지 확인 필요
+DEST_IP = "193.168.56.101"
 CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해야 함
-EGO_INFO_RECV_PORT = 9111     # Competition Vehicle Status (대회 규정 허용 채널)
+EGO_INFO_RECV_PORT = 9109     # Competition Vehicle Status (대회 규정 허용 채널)
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
 CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511}
@@ -244,15 +245,20 @@ class Vlp16ReceiverUDP:
     한 바퀴(360도) 다 돌면(방위각이 확 작아지는 지점 = wrap-around) 그때까지 모은
     점들을 PointCloud2 하나로 묶어서 발행.
 
-    !! CONFIRM: 좌표축(x=오른쪽,y=앞,z=위) 관례가 우리 ENU 좌표계랑 맞는지, 그리고
-       방위각 기준(0도가 정면인지)도 실제로 물체 놓고 검증 필요. 지금은 Velodyne
-       공식 문서 기준 관례를 그대로 사용."""
+    좌표축: x=전방, y=좌측, z=위 (REP-103 오른손좌표계 표준: x×y=z).
+    Velodyne 공식 문서의 raw 공식은 원래 x=sin(az)/y=cos(az)(x=오른쪽,y=앞)이지만,
+    이 프로젝트 전체 관례에 맞춰 x,y 스왑 + y 부호 반전해서 사용
+    (2026-08-05 x,y 스왑 확정 -> 같은 날 REP-103 정합 위해 y 부호 반전 추가 확정)."""
 
     PACKET_LEN = 1206
     BLOCK_LEN = 100
     NUM_BLOCKS = 12
     CHANNELS_PER_BLOCK = 32  # 16채널 x 2 firing sequence
     FLAG = 0xEEFF
+    # VLP-16 싱글 리턴 모드 firing 타이밍 (공식 스펙, 모션왜곡 보정용 포인트별 정밀시각 계산에 사용).
+    # 패킷당 firing sequence 24개(블록 12 x 시퀀스 2), 시퀀스 간 55.296us, 시퀀스 내 채널 간 2.304us.
+    FIRING_SEQ_US = 55.296
+    CHANNEL_US = 2.304
 
     def __init__(self, ip, port, callback):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -270,6 +276,11 @@ class Vlp16ReceiverUDP:
             self._parse_packet(raw_data)
 
     def _parse_packet(self, data):
+        # 패킷 끝 6바이트(offset 1200~1205) = Timestamp(4B, 정시 기준 마이크로초) + Factory(2B,
+        # return mode/product id). 값 정상 수신 확인 완료(2026-08-06, product_id=0x22=VLP-16) -
+        # 이제 모션 왜곡 보정용 포인트별 정밀 시각 계산에 사용.
+        timestamp_us = struct.unpack('<I', data[1200:1204])[0]
+
         for b in range(self.NUM_BLOCKS):
             off = b * self.BLOCK_LEN
             flag = struct.unpack('<H', data[off:off + 2])[0]
@@ -287,9 +298,10 @@ class Vlp16ReceiverUDP:
 
             az_rad = math.radians(azimuth_deg)
             # 32개 채널(16채널 x 2 firing sequence) - 두 시퀀스 모두 이 블록의 azimuth를
-            # 그대로 씀 (정밀 보간 생략, 필요시 나중에 정밀화 가능)
+            # 기하 계산(각도)엔 그대로 쓰지만, 시각(t_us)은 시퀀스/채널별로 정밀 계산.
             ch_off = off + 4
             for seq in range(2):
+                firing_seq_idx = b * 2 + seq  # 패킷 내 firing sequence 번호 (0~23)
                 for ch in range(16):
                     coff = ch_off + (seq * 16 + ch) * 3
                     distance_raw = struct.unpack('<H', data[coff:coff + 2])[0]
@@ -298,14 +310,21 @@ class Vlp16ReceiverUDP:
                         continue  # 무반사(측정 실패)
                     distance_m = distance_raw * 0.002  # 2mm 단위
                     vert = VLP16_VERTICAL_ANGLES_RAD[ch]
-                    x = distance_m * math.cos(vert) * math.sin(az_rad)
-                    y = distance_m * math.cos(vert) * math.cos(az_rad)
+                    # x=전방,y=좌측 관례로 스왑+부호반전 (Velodyne raw 공식은 원래 x=오른쪽,y=앞)
+                    x = distance_m * math.cos(vert) * math.cos(az_rad)
+                    y = -distance_m * math.cos(vert) * math.sin(az_rad)
                     z = distance_m * math.sin(vert)
-                    self._points.append((x, y, z, float(reflectivity)))
+                    t_us = (timestamp_us + self.FIRING_SEQ_US * firing_seq_idx
+                            + self.CHANNEL_US * ch)
+                    self._points.append((x, y, z, float(reflectivity), t_us))
 
 
 class UdpBridge:
     def __init__(self):
+        # 라이다 모션 왜곡 보정용 최신 차량 상태 (아직 /ego_status, /imu 못 받았으면 0 = 무보정).
+        self._forward_speed_mps = 0.0
+        self._yaw_rate_rad_s = 0.0
+
         self.ctrl = CtrlCmdUDP(DEST_IP, CTRL_CMD_PORT)
 
         self.ego_pub = rospy.Publisher('/ego_status', EgoVehicleStatus, queue_size=1)
@@ -351,6 +370,12 @@ class UdpBridge:
         out.front_steer_angle = data["front_steer_deg"]
         self.ego_pub.publish(out)
 
+        # vel_x/vel_y의 정확한 축 관례는 검증 전이라(라이다처럼 스왑/부호반전이 필요할 수도
+        # 있음) 안 믿고, 크기(속력)만 써서 "거의 항상 전방으로 움직인다"는 근사로 라이다
+        # 모션왜곡 보정에 사용 - 회전축 부호는 이미 검증된 IMU 쪽(_on_imu)에서 가져옴.
+        vx, vy, _ = data["vel"]
+        self._forward_speed_mps = math.hypot(vx, vy)
+
     def _on_gps(self, lat, lon, alt):
         out = GPSMessage()
         out.header.stamp = rospy.Time.now()
@@ -370,6 +395,10 @@ class UdpBridge:
         out.angular_velocity = Vector3(*data["angular_velocity"])
         out.linear_acceleration = Vector3(*data["linear_acceleration"])
         self.imu_pub.publish(out)
+
+        # angular_velocity.z는 이미 축/부호 검증됨(좌회전=양수, ENU/REP-103 정합) - 라이다
+        # 모션왜곡 보정의 요레이트로 그대로 사용.
+        self._yaw_rate_rad_s = data["angular_velocity"][2]
 
     def _make_camera_callback(self, cam_id):
         def _cb(jpeg_bytes):
@@ -391,7 +420,10 @@ class UdpBridge:
             PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
             PointField(name='intensity', offset=12, datatype=PointField.FLOAT32, count=1),
         ]
-        arr = np.array(points, dtype=np.float32)
+        arr = np.array(points, dtype=np.float64)  # x,y,z,intensity,t_us
+        xy = self._deskew_xy(arr[:, 0], arr[:, 1], arr[:, 4])
+        out_arr = np.column_stack([xy, arr[:, 2], arr[:, 3]]).astype(np.float32)
+
         cloud = PointCloud2()
         cloud.header = header
         cloud.height = 1
@@ -401,8 +433,23 @@ class UdpBridge:
         cloud.point_step = 16  # 4 floats x 4 bytes
         cloud.row_step = cloud.point_step * len(points)
         cloud.is_dense = True
-        cloud.data = arr.tobytes()
+        cloud.data = out_arr.tobytes()
         self.lidar_pub.publish(cloud)
+
+    def _deskew_xy(self, x, y, t_us):
+        """모션 왜곡(motion distortion) 보정 - 한 바퀴(100ms) 도는 동안 차가 움직인 만큼
+        점마다 다른 시각에 찍힌 걸, 스캔 마지막 시점(t_ref) 기준 좌표로 되돌림.
+        2D 등속+등각속도 근사(bicycle model) - dt가 최대 100ms라 이 근사로 충분.
+        전방속도는 크기만(축관례 미검증), 요레이트는 IMU(검증됨)에서 가져옴."""
+        t_ref = t_us.max()
+        dt = (t_ref - t_us) * 1e-6  # 스캔 끝보다 얼마나 먼저 찍혔는지 (초, >=0)
+        dtheta = self._yaw_rate_rad_s * dt
+        dx = self._forward_speed_mps * dt
+        cos_t, sin_t = np.cos(dtheta), np.sin(dtheta)
+        x_shift = x - dx
+        new_x = cos_t * x_shift + sin_t * y
+        new_y = -sin_t * x_shift + cos_t * y
+        return np.column_stack([new_x, new_y])
 
 
 def main():
