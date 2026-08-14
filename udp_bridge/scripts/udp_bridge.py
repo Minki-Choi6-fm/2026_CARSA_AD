@@ -32,9 +32,9 @@ from sensor_msgs.msg import Imu, CompressedImage, PointCloud2, PointField
 from geometry_msgs.msg import Vector3, Quaternion
 from std_msgs.msg import Header
 
-DEST_IP = "193.168.56.101"
+DEST_IP = "127.0.0.1"
 CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해야 함
-EGO_INFO_RECV_PORT = 9109     # Competition Vehicle Status (대회 규정 허용 채널)
+EGO_INFO_RECV_PORT = 9111     # Competition Vehicle Status (대회 규정 허용 채널)
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
 CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511}
