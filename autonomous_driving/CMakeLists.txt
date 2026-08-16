@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(autonomous_driving)
 
-add_compile_options(-std=c++17)
+# C++17 및 MPC 행렬 연산 가속을 위한 -O3 최적화 옵션
+add_compile_options(-std=c++17 -O3)
 
 find_package(catkin REQUIRED COMPONENTS
   roscpp
@@ -12,6 +13,7 @@ find_package(catkin REQUIRED COMPONENTS
   morai_msgs
   message_generation
   cv_bridge
+  tf
 )
 
 find_package(Eigen3 REQUIRED)
@@ -39,11 +41,12 @@ generate_messages(
 )
 
 catkin_package(
-  CATKIN_DEPENDS roscpp std_msgs sensor_msgs geometry_msgs nav_msgs morai_msgs message_runtime cv_bridge
+  CATKIN_DEPENDS roscpp std_msgs sensor_msgs geometry_msgs nav_msgs morai_msgs message_runtime cv_bridge tf
 )
 
 include_directories(
   ${catkin_INCLUDE_DIRS}
+  ${EIGEN3_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIR}
   ${OpenCV_INCLUDE_DIRS}
 )
@@ -67,10 +70,7 @@ target_link_libraries(vehicle_control
 # )
 
 # ---- localization 레이어: GPS/IMU 센서전처리 + robot_localization(/odom) 구독 +
-#      경로추종 계산 노드 (Eigen은 헤더온리라 링크 불필요, OSQP는 안 씀.
-#      GPS/IMU 좌표변환/칼만필터 자체는 robot_localization(navsat_transform_node+
-#      ekf_localization_node, 검증된 외부구현)이 하고, 그 앞단 전처리(타입변환+
-#      covariance 실시간추정)와 뒷단 경로추종 계산은 이 노드 하나로 통합됨) ----
+#      경로추종 계산 노드 ----
 add_executable(localization_node src/localization/localization_node.cpp)
 add_dependencies(localization_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(localization_node

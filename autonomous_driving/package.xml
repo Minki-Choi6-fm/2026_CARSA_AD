@@ -19,7 +19,9 @@
   <build_depend>message_generation</build_depend>
   <!-- lane_detection_node.cpp(카메라 차선인식)용 -->
   <build_depend>cv_bridge</build_depend>
+  <build_depend>tf</build_depend>
 
+  <exec_depend>tf</exec_depend>
   <exec_depend>roscpp</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
