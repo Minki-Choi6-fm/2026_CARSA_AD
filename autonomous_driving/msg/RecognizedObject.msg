@@ -15,5 +15,6 @@ float32 distance
 int32 num_points
 
 # ---- tracking_node.py가 채우는 필드 (/perception/tracked_objects만 유의미) ----
-int32 unique_id                # 트랙 ID, 트랙이 살아있는 동안 고정. 그 전 단계 토픽에서는 의미 없음(0)
-geometry_msgs/Vector3 velocity # 칼만필터 추정 속도 [m/s], odom 프레임(x=동,y=북,z=0). 그 전 단계는 (0,0,0)
+int32 unique_id                    # 트랙 ID, 트랙이 살아있는 동안 고정. 그 전 단계 토픽에서는 의미 없음(0)
+geometry_msgs/Vector3 velocity     # 칼만필터 추정 속도 [m/s], odom 프레임(x=동,y=북,z=0). 그 전 단계는 (0,0,0)
+geometry_msgs/Vector3 acceleration # 칼만필터 추정 가속도 [m/s^2], odom 프레임. 그 전 단계는 (0,0,0)
