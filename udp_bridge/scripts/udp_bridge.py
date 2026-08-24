@@ -487,7 +487,11 @@ class UdpBridge:
             PointField(name='intensity', offset=12, datatype=PointField.FLOAT32, count=1),
         ]
         arr = np.array(points, dtype=np.float64)  # x,y,z,intensity,t_us
-        # 2026-08-19 임시: 모션왜곡 보정이 원인인지 테스트하려고 잠깐 끔 (원복 시 위 줄 살리기)
+        # 2026-08-21: 다시 끔 - 이 보정이 자차 절대속도 기준이라 정지 물체에만 맞고,
+        # 앞차처럼 같이 움직이는 물체는 상대속도가 훨씬 작은데 전체 보정을 다 받아서
+        # 오히려 클러스터가 왜곡됨(실측: 앞차 크기가 정사각형으로 잡히고 yaw가 프레임마다
+        # 180도 가까이 뒤집히고, 심하면 클러스터가 둘로 쪼개짐). 이 대회는 정지 구조물보다
+        # 차/사람 추적이 우선이라 꺼둠.
         xy = arr[:, 0:2]
         # xy = self._deskew_xy(arr[:, 0], arr[:, 1], arr[:, 4])
         out_arr = np.column_stack([xy, arr[:, 2], arr[:, 3]]).astype(np.float32)

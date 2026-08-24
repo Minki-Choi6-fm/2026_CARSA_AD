@@ -58,6 +58,15 @@ INIT_ACCEL_VAR = 9.0     # (m/s^2)^2 - 신규 트랙 생성 시 가속도 초기
 # 등속도 모델처럼 수렴하게 함.
 COAST_ACCEL_DECAY = 0.5
 
+# 2026-08-21: 스캔 오염/튜닝 등으로 칼만필터가 가끔 150~330km/h 같은 비현실적 속도를
+# 추정하던 문제(8/14부터 원인 미확인으로 남아있던 것)에 대한 최후의 안전장치. 근본 원인
+# (udp_bridge 스캔 품질 등)은 별도로 계속 개선 중이지만, 물리적으로 불가능한 값이
+# 그대로 Planning한테 나가는 걸 막기 위해 상태 자체를 클램프함 - 출력만 자르면 내부
+# 상태는 계속 오염된 채로 다음 예측에 또 영향을 주니, predict/update 직후 상태 자체를
+# 정상 범위로 되돌림. 이 대회 물체(차/사람) 기준으로 넉넉하게 잡은 상한값.
+MAX_PLAUSIBLE_SPEED_MPS = 30.0    # 108km/h - 이 대회에서 나올 수 없는 속도
+MAX_PLAUSIBLE_ACCEL_MPS2 = 10.0   # 실제 차량이 낼 수 없는 가속도
+
 # ---- 매칭 게이팅 ----
 GATE_CHI2_95 = chi2.ppf(0.95, df=2)  # ~5.99, Mahalanobis^2 임계값(위치 2차원 측정 기준)
 UNMATCHED_COST = 1e6                 # 게이트 밖 쌍에 부여하는 큰 비용(헝가리안이 안 고르게)
@@ -138,6 +147,7 @@ class Track:
         f, q = _ca_matrices(dt)
         self.x = f @ self.x
         self.p = f @ self.p @ f.T + q
+        self._clamp_state()
 
     def innovation_covariance(self):
         return H @ self.p @ H.T + R
@@ -148,9 +158,22 @@ class Track:
         k = self.p @ H.T @ np.linalg.inv(s)
         self.x = self.x + k @ y
         self.p = (np.eye(6) - k @ H) @ self.p
+        self._clamp_state()
         self.hits += 1
         self.misses = 0
         self.obj = obj
+
+    def _clamp_state(self):
+        speed = np.hypot(self.x[2], self.x[3])
+        if speed > MAX_PLAUSIBLE_SPEED_MPS:
+            scale = MAX_PLAUSIBLE_SPEED_MPS / speed
+            self.x[2] *= scale
+            self.x[3] *= scale
+        accel = np.hypot(self.x[4], self.x[5])
+        if accel > MAX_PLAUSIBLE_ACCEL_MPS2:
+            scale = MAX_PLAUSIBLE_ACCEL_MPS2 / accel
+            self.x[4] *= scale
+            self.x[5] *= scale
 
     def mark_missed(self):
         self.misses += 1

@@ -19,8 +19,13 @@
   acceleration: 우리 acceleration도 m/s^2라 단위 변환 없이 그대로 (tracking_node.py의
           칼만필터가 등가속도 모델이라 상태에서 직접 추정된 값).
 
-".msg 주석: 'Details of the 20 closest objects'" - 두 소스를 합친 전체에서 타입 무관하게
-거리순 가장 가까운 20개만 골라서, 그걸 타입별로 세 리스트에 나눠 담음.
+".msg 주석: 'Details of the 20 closest objects'" - 원래는 두 소스를 합친 전체에서 타입
+무관하게 거리순 20개만 잘랐는데, 정적장애물(특히 DBSCAN 과분할로 조각난 것들)이 많으면
+실제 트래킹된 차/사람이 20개 밖으로 밀려서 통째로 빠지는 문제가 실측 확인됨(2026-08-21,
+calibration_check_node에선 차가 잡히는데 Object_topic엔 없었음). 그래서 지금은
+**트래킹된 차/사람을 무조건 먼저 다 포함**시키고, 남는 자리만 가까운 정적장애물로
+채우는 방식으로 바꿈 - 20개 스펙은 지키되 Planning한테 더 중요한 동적 객체가 정적
+잡동사니한테 밀려나지 않게 함.
 """
 import math
 
@@ -62,8 +67,16 @@ class ObjectTopicNode:
         self.latest_static = [o for o in msg.objects if o.type == 2]
 
     def _on_tracked(self, msg):
-        combined = list(msg.objects) + self.latest_static
-        nearest = sorted(combined, key=lambda o: o.distance)[:MAX_OBJECTS]
+        # 2026-08-21: 트래킹된 차/사람이랑 정적장애물을 구분 없이 합쳐서 거리순 20개만
+        # 자르면, 정적장애물(DBSCAN 과분할로 조각난 것 포함)이 많을 때 실제 차/사람이
+        # 20개 밖으로 밀려서 통째로 빠지는 게 실측으로 확인됨(calibration_check_node에서
+        # 카메라+라이다 둘 다 확인된 차가 tracked_objects엔 있는데 Object_topic엔 없었음).
+        # 트래킹된 차/사람은 Planning한테 더 중요하니 무조건 포함시키고, 남는 자리만
+        # 가까운 정적장애물로 채움.
+        tracked = sorted(msg.objects, key=lambda o: o.distance)[:MAX_OBJECTS]  # 이론상 20 넘을 일 거의 없지만 스펙("20개") 보장용
+        remaining_slots = max(MAX_OBJECTS - len(tracked), 0)
+        nearest_static = sorted(self.latest_static, key=lambda o: o.distance)[:remaining_slots]
+        nearest = tracked + nearest_static
 
         out = ObjectStatusList()
         out.header = msg.header
