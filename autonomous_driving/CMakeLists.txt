@@ -93,3 +93,11 @@ target_link_libraries(waypoint_recorder_node
 #   ${catkin_LIBRARIES}
 #   ${OpenCV_LIBRARIES}
 # )
+
+# ---- perception 레이어: 신호등 인식 (YOLO11n + HSV 색상판단) ----
+catkin_install_python(PROGRAMS
+  src/perception/traffic_light_yolo.py
+  src/perception/traffic_light_decision.py
+  src/perception/light_index_locator.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
