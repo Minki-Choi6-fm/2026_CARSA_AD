@@ -1,0 +1,514 @@
+// ============================================================================
+// localization_node.cpp
+//   [2026-08-08 전면 정리] 순수 "로컬라이제이션" 전용 노드.
+//
+//   Planning 팀 인터페이스 명세에 맞춰, 이 노드의 책임은 딱 하나다:
+//     "GPS/IMU/차량속도계를 robot_localization이 먹을 수 있는 형태로 전처리한다."
+//   실제 융합(위경도->UTM 변환 + EKF)은 robot_localization의 두 노드가 하고,
+//   최종 산출물 /odom(nav_msgs/Odometry, map 프레임 ENU)이 Planning으로 나간다.
+//
+//   전체 파이프라인:
+//     /gps        -> GpsPreprocessor       -> /gps/fix          (sensor_msgs/NavSatFix)
+//     /imu        -> ImuPreprocessor       -> /imu/ekf          (covariance 채운 Imu)
+//     /ego_status -> EgoSpeedPreprocessor  -> /odom/wheel_speed (종방향 속도만)
+//         |
+//         +-> navsat_transform_node -> /odometry/gps
+//         +-> ekf_localization_node -> /odom   <-- Planning이 소비하는 최종 출력
+//
+//   !!! 이 파일에서 제거된 것들 (2026-08-08) !!!
+//   1) WaypointPath 클래스 전체 + /localization/state 발행
+//      -> 경로추종 오차(e_y/e_psi/kappa_ref/target_v) 계산은 "제어" 관심사지
+//         로컬라이제이션이 아님. 제어 쪽으로 이관 대상.
+//   2) RollingNoiseEstimator + adaptive_noise 경로 전체(구버전)
+//      -> "최근 몇 초는 등속직진 운동" 가정이 코너링에서 계속 깨져서, 정상적인
+//         회전을 노이즈로 오인하는 문제가 있었음. 계속 adaptive_noise=false로
+//         꺼둔 채 방치돼 있던 죽은 코드라 통째로 삭제. 아래 RollingRmsEstimator/
+//         AdaptiveGpsNoise가 그 자리를 대체하는 새 구현.
+//   3) GPS 음영구역 호길이 지도매칭(/odom/map_matched)
+//      -> 실측에서 음영구역 오차가 오히려 26m까지 튀어서 폐기.
+//         나중에 MGeo 기반으로 제대로 다시 설계할 것.
+// ============================================================================
+
+#include <ros/ros.h>
+#include <nav_msgs/Odometry.h>
+
+#include <morai_msgs/GPSMessage.h>
+#include <morai_msgs/EgoVehicleStatus.h>
+#include <sensor_msgs/NavSatFix.h>
+#include <sensor_msgs/Imu.h>
+
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <memory>
+
+// ============================================================================
+// 1) GPS 전처리
+//    morai_msgs/GPSMessage(우리 UDP 브릿지가 NMEA에서 만든 커스텀 타입)를
+//    ROS 표준 sensor_msgs/NavSatFix로 변환. robot_localization은 표준 타입만
+//    받으므로 이 변환이 필요함. 좌표변환(위경도->UTM)은 여기서 하지 않고
+//    navsat_transform_node가 전담한다.
+//
+//    covariance: 실측한 GPS 노이즈(수평 표준편차 약 0.62m)를 고정값으로 넣음.
+//    EKF가 "GPS를 얼마나 믿을지" 판단하는 근거가 되므로 반드시 채워야 함.
+// ============================================================================
+// !!! CONFIRM 2026-08-08 리팩터링 !!! GPS에서 쓰던 "롤링 윈도우 RMS" 로직을
+// 재사용 가능한 형태로 분리 - IMU(gyro, accel)에도 똑같은 패턴을 적용하기 위함.
+class RollingRmsEstimator {
+public:
+    RollingRmsEstimator(int window_size, double min_std, double max_std, double fallback_std)
+        : window_size_(window_size), min_std_(min_std), max_std_(max_std),
+          current_std_(fallback_std) {}
+
+    void push(double residual) {
+        window_.push_back(residual);
+        if (static_cast<int>(window_.size()) > window_size_) window_.pop_front();
+        if (static_cast<int>(window_.size()) >= std::min(5, window_size_)) {
+            double sq_sum = 0.0;
+            for (double v : window_) sq_sum += v * v;
+            double rms = std::sqrt(sq_sum / window_.size());
+            current_std_ = std::clamp(rms, min_std_, max_std_);
+        }
+    }
+
+    double stdDev() const { return current_std_; }
+
+private:
+    int window_size_;
+    double min_std_, max_std_;
+    double current_std_;
+    std::deque<double> window_;
+};
+
+// GPS 전용 - "연속 두 GPS점 사이 거리"(gps_dist) vs "속도계로 계산한 예상거리"
+// (expected_dist)를 비교. residual은 노이즈가 두 점에 각각 한 번씩(총 두 번, 서로
+// 독립) 섞여 들어간 값이라, 진짜 단일점 노이즈를 구하려면 √2로 나눠야 함(실측
+// 확인: 안 나누면 EKF가 GPS를 실제보다 41% 과소평가해서 시간이 갈수록 드리프트가
+// 쌓이는 문제가 있었음).
+class AdaptiveGpsNoise {
+public:
+    explicit AdaptiveGpsNoise(int window_size, double min_std, double max_std,
+                               double fallback_std)
+        : rms_(window_size, min_std, max_std, fallback_std) {}
+
+    void setSpeed(double vx) { vx_ = vx; has_speed_ = true; }
+
+    // 새 GPS 위경도 도착시 호출. dt<=0이거나 첫 샘플이면 추정 스킵.
+    void update(double lat, double lon, const ros::Time& stamp) {
+        if (!has_prev_ || !has_speed_) {
+            prev_lat_ = lat; prev_lon_ = lon; prev_time_ = stamp;
+            has_prev_ = true;
+            return;
+        }
+        double dt = (stamp - prev_time_).toSec();
+        if (dt <= 1e-3 || dt > 1.0) {  // 너무 짧거나(중복) 너무 김(끊김 후 재시작)
+            prev_lat_ = lat; prev_lon_ = lon; prev_time_ = stamp;
+            return;
+        }
+
+        // 짧은 구간(수 미터)에 한한 평면근사 - 정밀한 UTM은 navsat_transform_node가
+        // 따로 함. 여기선 "연속 두 GPS점 사이 거리"만 필요하므로 이 정도로 충분함.
+        constexpr double R = 6378137.0;  // 지구 반경 [m] (WGS84 장반경)
+        double lat_avg_rad = (lat + prev_lat_) * 0.5 * M_PI / 180.0;
+        double dlat = (lat - prev_lat_) * M_PI / 180.0;
+        double dlon = (lon - prev_lon_) * M_PI / 180.0;
+        double dy = dlat * R;
+        double dx = dlon * R * std::cos(lat_avg_rad);
+        double gps_dist = std::hypot(dx, dy);
+
+        double expected_dist = std::abs(vx_) * dt;
+        double residual = std::abs(gps_dist - expected_dist);
+
+        constexpr double SQRT2 = 1.4142135623730951;
+        rms_.push(residual / SQRT2);
+
+        prev_lat_ = lat; prev_lon_ = lon; prev_time_ = stamp;
+    }
+
+    double stdDev() const { return rms_.stdDev(); }
+
+private:
+    RollingRmsEstimator rms_;
+    bool has_prev_ = false, has_speed_ = false;
+    double prev_lat_ = 0.0, prev_lon_ = 0.0;
+    ros::Time prev_time_;
+    double vx_ = 0.0;
+};
+
+class GpsPreprocessor {
+public:
+    explicit GpsPreprocessor(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
+        double horiz_std = 0.62;  // 실측 기반(수평 노이즈 표준편차 [m]) - adaptive_noise=false일
+                                  // 때 고정값, 또는 adaptive_noise=true일 때 추정 시작 전 fallback
+        double vert_std = 1.0;
+        pnh.param("horizontal_std", horiz_std, horiz_std);
+        pnh.param("vertical_std", vert_std, vert_std);
+        vert_var_ = vert_std * vert_std;
+
+        pnh.param("adaptive_noise", adaptive_noise_, adaptive_noise_);
+        int window_size = 15;
+        double min_std = 0.02, max_std = 5.0;
+        pnh.param("window_size", window_size, window_size);
+        pnh.param("min_std", min_std, min_std);
+        pnh.param("max_reasonable_std", max_std, max_std);
+        noise_est_ = std::make_unique<AdaptiveGpsNoise>(window_size, min_std, max_std, horiz_std);
+        fixed_horiz_var_ = horiz_std * horiz_std;
+
+        // !!! CONFIRM 2026-08-08 추가 !!! 노이즈 설정을 낮추는 대신, 지금 이 노이즈
+        // 수준 그대로 알고리즘적으로 더 잡아달라는 요청. 화이트노이즈는 N개를
+        // 평균내면 표준편차가 √N배 줄어든다는 통계적 사실을 이용 - GPS를 EKF에
+        // 넣기 전에 최근 N개를 미리 평균내서 스무딩함. 대가는 (N-1)/2 샘플분의
+        // 아주 약간의 지연뿐, IMU/속도계가 그 사이를 이미 잘 메꿔주고 있어서
+        // 실질적 영향은 적을 것으로 예상. smoothing_window=1이면 예전과 동일(끔).
+        int smoothing_window = 5;
+        pnh.param("smoothing_window", smoothing_window, smoothing_window);
+        smoothing_window_ = std::max(1, smoothing_window);
+
+        pub_ = nh.advertise<sensor_msgs::NavSatFix>("/gps/fix", 1);
+        sub_ = nh.subscribe("/gps", 1, &GpsPreprocessor::callback, this);
+        speed_sub_ = nh.subscribe("/ego_status", 1, &GpsPreprocessor::speedCallback, this);
+        ROS_INFO("[localization/gps] 시작 - adaptive_noise=%s(window=%d), 초기/고정값=%.2fm, "
+                 "smoothing_window=%d(√%d≈%.2f배 노이즈감소 기대)",
+                 adaptive_noise_ ? "true" : "false", window_size, horiz_std,
+                 smoothing_window_, smoothing_window_, std::sqrt(double(smoothing_window_)));
+    }
+
+private:
+    void speedCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
+        noise_est_->setSpeed(msg->velocity.x / 3.6);  // km/h -> m/s
+    }
+
+    void callback(const morai_msgs::GPSMessage::ConstPtr& msg) {
+        sensor_msgs::NavSatFix out;
+        out.header = msg->header;
+        if (out.header.stamp.isZero()) out.header.stamp = ros::Time::now();
+        // frame_id가 비어 있으면 tf lookup이 빈 프레임을 찾다가 실패해 경고가 쏟아짐
+        if (out.header.frame_id.empty()) out.header.frame_id = "gps";
+
+        out.status.status = (msg->status >= 1) ? sensor_msgs::NavSatStatus::STATUS_FIX
+                                                : sensor_msgs::NavSatStatus::STATUS_NO_FIX;
+        out.status.service = sensor_msgs::NavSatStatus::SERVICE_GPS;
+
+        // 이동평균 스무딩 - 원본 노이즈 추정(residual 계산)은 스무딩 전 원본으로 하고,
+        // 실제 EKF에 나가는 위경도만 스무딩된 값을 씀. (원본으로 추정해야 "진짜
+        // 센서 노이즈"를 재는 거고, 스무딩된 값으로 추정하면 자기 자신의 필터링
+        // 효과까지 노이즈 추정에 섞여 들어가 혼란스러워짐)
+        lat_window_.push_back(msg->latitude);
+        lon_window_.push_back(msg->longitude);
+        if (static_cast<int>(lat_window_.size()) > smoothing_window_) lat_window_.pop_front();
+        if (static_cast<int>(lon_window_.size()) > smoothing_window_) lon_window_.pop_front();
+        double lat_smooth = 0.0, lon_smooth = 0.0;
+        for (double v : lat_window_) lat_smooth += v;
+        for (double v : lon_window_) lon_smooth += v;
+        lat_smooth /= lat_window_.size();
+        lon_smooth /= lon_window_.size();
+
+        out.latitude  = lat_smooth;
+        out.longitude = lon_smooth;
+        out.altitude  = msg->altitude;
+
+        double horiz_var = fixed_horiz_var_;
+        if (adaptive_noise_) {
+            // 원본(스무딩 전) 값으로 노이즈 추정 - 위 주석 참고
+            noise_est_->update(msg->latitude, msg->longitude, out.header.stamp);
+            double std_now = noise_est_->stdDev();
+            // 실제로 EKF에 나가는 건 스무딩된 값이라, covariance도 그만큼(√N배)
+            // 줄어든 걸로 정직하게 반영함 - 안 그러면 스무딩으로 실제 좋아진
+            // 정확도를 EKF가 covariance만 보고 여전히 "못 믿겠다"고 오판함.
+            double std_smoothed = std_now / std::sqrt(double(smoothing_window_));
+            horiz_var = std_smoothed * std_smoothed;
+        }
+
+        std::fill(std::begin(out.position_covariance), std::end(out.position_covariance), 0.0);
+        out.position_covariance[0] = horiz_var;   // x(동)
+        out.position_covariance[4] = horiz_var;   // y(북)
+        out.position_covariance[8] = vert_var_;    // z(고도)
+        out.position_covariance_type = sensor_msgs::NavSatFix::COVARIANCE_TYPE_DIAGONAL_KNOWN;
+
+        pub_.publish(out);
+    }
+
+    bool adaptive_noise_ = true;
+    std::unique_ptr<AdaptiveGpsNoise> noise_est_;
+    double fixed_horiz_var_ = 0.0, vert_var_ = 0.0;
+    int smoothing_window_ = 5;
+    std::deque<double> lat_window_, lon_window_;
+    ros::Publisher pub_;
+    ros::Subscriber sub_;
+    ros::Subscriber speed_sub_;
+};
+
+// ============================================================================
+// 2) IMU 전처리
+//    MORAI가 보내는 원본 /imu는 covariance가 전부 0으로 옴. 그대로 두면 EKF가
+//    "이 센서는 오차가 전혀 없다"고 착각해서 IMU를 과신하게 되므로 반드시 채워야 함.
+//
+//    원본 /imu는 건드리지 않고 별도 토픽 /imu/ekf로 내보낸다
+//    (다른 노드가 원본을 그대로 구독하고 있을 수 있으므로).
+// ============================================================================
+class ImuPreprocessor {
+public:
+    explicit ImuPreprocessor(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
+        double ori_std = 0.017;    // rad (약 1도) - 독립적인 자세 기준이 없어 고정값 유지
+        double gyro_std = 0.02;    // rad/s - adaptive_noise=false일 때 고정값 or 추정 시작 전 fallback
+        double accel_std = 0.1;    // m/s^2 - 위와 동일
+        pnh.param("orientation_std_rad", ori_std, ori_std);
+        pnh.param("angular_velocity_std", gyro_std, gyro_std);
+        pnh.param("linear_accel_std", accel_std, accel_std);
+        ori_var_ = ori_std * ori_std;
+
+        pnh.param("adaptive_noise", adaptive_noise_, adaptive_noise_);
+        int window_size = 15;
+        double min_gyro_std = 0.0001, max_gyro_std = 0.5;
+        double min_accel_std = 0.001, max_accel_std = 2.0;
+        pnh.param("window_size", window_size, window_size);
+        pnh.param("min_gyro_std", min_gyro_std, min_gyro_std);
+        pnh.param("max_gyro_std", max_gyro_std, max_gyro_std);
+        pnh.param("min_accel_std", min_accel_std, min_accel_std);
+        pnh.param("max_accel_std", max_accel_std, max_accel_std);
+        gyro_est_ = std::make_unique<RollingRmsEstimator>(window_size, min_gyro_std,
+                                                            max_gyro_std, gyro_std);
+        accel_est_ = std::make_unique<RollingRmsEstimator>(window_size, min_accel_std,
+                                                             max_accel_std, accel_std);
+        fixed_gyro_var_ = gyro_std * gyro_std;
+        fixed_accel_var_ = accel_std * accel_std;
+
+        pub_ = nh.advertise<sensor_msgs::Imu>("/imu/ekf", 1);
+        sub_ = nh.subscribe("/imu", 1, &ImuPreprocessor::callback, this);
+        speed_sub_ = nh.subscribe("/ego_status", 1, &ImuPreprocessor::speedCallback, this);
+        ROS_INFO("[localization/imu] 시작 - adaptive_noise=%s(window=%d), ori=%.3frad(고정) "
+                 "gyro/accel 초기값=%.3f/%.2f",
+                 adaptive_noise_ ? "true" : "false", window_size, ori_std, gyro_std, accel_std);
+    }
+
+private:
+    void speedCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
+        vx_ = msg->velocity.x / 3.6;  // km/h -> m/s
+        has_vx_ = true;
+    }
+
+    static double yawFromQuat(double x, double y, double z, double w) {
+        return std::atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+    }
+
+    void callback(const sensor_msgs::Imu::ConstPtr& msg) {
+        sensor_msgs::Imu out = *msg;
+
+        // 원본 /imu의 frame_id가 비어 있어서 navsat_transform_node가
+        // "base_link -> (빈 프레임)" tf를 찾으려다 실패하는 경고가 쏟아졌음.
+        // IMU도 차량 원점에 있다고 확인됐으므로 base_link로 채움.
+        if (out.header.frame_id.empty()) out.header.frame_id = "base_link";
+        if (out.header.stamp.isZero()) out.header.stamp = ros::Time::now();
+
+        // !!! CONFIRM 2026-08-08 추가 !!! GPS와 같은 패턴으로 gyro/accel도 적응형
+        // 추정. 독립적인 두 번째 소스와 비교하는 방식(GPS 때의 "속도계로 계산한
+        // 예상거리"와 동일한 원리) -
+        //   gyro: IMU 자체가 같이 주는 orientation(쿼터니언)에서 역산한 요레이트
+        //         vs 원본 gyro(angular_velocity.z) - 서로 다른 두 신호(적분된 자세
+        //         vs 순간 각속도)를 비교하는 거라 GPS 때와 달리 "같은 신호를 두 번
+        //         비교"하는 게 아니므로 √2 보정은 적용 안 함.
+        //   accel: 속도계(vx) 미분으로 계산한 예상 가속도 vs 원본 linear_acceleration.x
+        // orientation(자세) 자체는 비교할 독립적인 두 번째 소스가 없어서(쿼터니언이
+        // 이미 그 자체임) 고정값 유지.
+        if (adaptive_noise_ && dt_ok(out.header.stamp)) {
+            double dt = (out.header.stamp - prev_time_).toSec();
+
+            double yaw_now = yawFromQuat(out.orientation.x, out.orientation.y,
+                                          out.orientation.z, out.orientation.w);
+            double dyaw = yaw_now - prev_yaw_;
+            while (dyaw > M_PI) dyaw -= 2.0 * M_PI;
+            while (dyaw < -M_PI) dyaw += 2.0 * M_PI;
+            double yaw_rate_from_quat = dyaw / dt;
+            double gyro_residual = std::abs(yaw_rate_from_quat - out.angular_velocity.z);
+            gyro_est_->push(gyro_residual);
+
+            if (has_vx_) {
+                double expected_accel = (vx_ - prev_vx_) / dt;
+                double accel_residual = std::abs(expected_accel - out.linear_acceleration.x);
+                accel_est_->push(accel_residual);
+            }
+        }
+        prev_time_ = out.header.stamp;
+        prev_yaw_ = yawFromQuat(out.orientation.x, out.orientation.y,
+                                 out.orientation.z, out.orientation.w);
+        prev_vx_ = vx_;
+        has_prev_ = true;
+
+        double gyro_var = adaptive_noise_ ? std::pow(gyro_est_->stdDev(), 2) : fixed_gyro_var_;
+        double accel_var = adaptive_noise_ ? std::pow(accel_est_->stdDev(), 2) : fixed_accel_var_;
+
+        std::fill(out.orientation_covariance.begin(), out.orientation_covariance.end(), 0.0);
+        out.orientation_covariance[0] = ori_var_;
+        out.orientation_covariance[4] = ori_var_;
+        out.orientation_covariance[8] = ori_var_;
+
+        std::fill(out.angular_velocity_covariance.begin(),
+                  out.angular_velocity_covariance.end(), 0.0);
+        out.angular_velocity_covariance[0] = gyro_var;
+        out.angular_velocity_covariance[4] = gyro_var;
+        out.angular_velocity_covariance[8] = gyro_var;
+
+        std::fill(out.linear_acceleration_covariance.begin(),
+                  out.linear_acceleration_covariance.end(), 0.0);
+        out.linear_acceleration_covariance[0] = accel_var;
+        out.linear_acceleration_covariance[4] = accel_var;
+        out.linear_acceleration_covariance[8] = accel_var;
+
+        pub_.publish(out);
+    }
+
+    bool dt_ok(const ros::Time& stamp) {
+        if (!has_prev_) return false;
+        double dt = (stamp - prev_time_).toSec();
+        return dt > 1e-3 && dt < 0.5;
+    }
+
+    bool adaptive_noise_ = true;
+    std::unique_ptr<RollingRmsEstimator> gyro_est_, accel_est_;
+    double fixed_gyro_var_ = 0.0, fixed_accel_var_ = 0.0;
+    double ori_var_ = 0.0;
+
+    bool has_prev_ = false, has_vx_ = false;
+    ros::Time prev_time_;
+    double prev_yaw_ = 0.0, prev_vx_ = 0.0, vx_ = 0.0;
+
+    ros::Publisher pub_;
+    ros::Subscriber sub_, speed_sub_;
+};
+
+// ============================================================================
+// 3) 차량 속도계 전처리 - GPS 음영구역 대응
+//    음영구역에서 IMU 가속도만 두 번 적분하면, 아주 작은 편향도 시간의 제곱으로
+//    누적돼 위치 오차가 급격히 커진다. /ego_status.velocity(차체좌표 종방향
+//    실측 속도)를 EKF의 추가 입력으로 주면 적분이 아닌 매 순간의 실측값이라
+//    오차가 쌓이지 않는다 (실차의 휠 오도메트리 융합과 같은 원리).
+//
+//    pose는 쓰지 않고 twist.linear.x(종방향 속도)만 융합한다.
+// ============================================================================
+// !!! CONFIRM 2026-08-08 실측으로 확인 !!! /ego_status.velocity.y(차체 횡속도)가
+// 대회 제한 채널(9109)에서는 막혀있는 걸 확인함(9111 개발채널에서만 값이 나옴).
+// 그래서 velocity.y를 그대로 쓰는 대신, IMU(횡가속도+요레이트)로 직접 추정함.
+// 차량 운동학의 기본 관계식: ay = vy_dot + vx*r (ay=횡가속도, r=요레이트)
+// 이걸 뒤집으면: vy_dot = ay - vx*r  ->  이 값을 적분해서 vy를 구함.
+// 타이어 강성 같은 모델 파라미터가 필요 없는 순수 운동학적 관계라 더 안정적임.
+// 다만 적분이라 시간이 지나면 드리프트가 쌓이므로, 아주 약한 "0으로 서서히
+// 당기는" 누설(leak) 항을 같이 둬서 장기 드리프트를 억제함(순간적인 슬립은
+// 그대로 반영하면서, 오래 쌓이는 편향만 서서히 지워짐).
+class EgoSpeedPreprocessor {
+public:
+    explicit EgoSpeedPreprocessor(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
+        double speed_std = 0.2;  // m/s - 속도계는 IMU 적분보다 훨씬 신뢰도 높음
+        double vy_std = 0.5;     // m/s - 추정치라 vx보다 신뢰도 낮게
+        pnh.param("speed_std", speed_std, speed_std);
+        pnh.param("vy_std", vy_std, vy_std);
+        // !!! CONFIRM 2026-08-08 실측으로 확인 !!! 고정 누설(0.05/s, 완전 회복까지
+        // 20초)이 너무 느려서, 회전이 끝난 뒤에도 vy 잔상이 약 1초간 남아 오차가
+        // 계속 높게 유지되는 문제가 확인됨(0.8m 넘는 샘플들의 요레이트가 전체
+        // 평균이랑 비슷 - "회전 중"이 아니라 "회전 직후" 문제였음). 회전 중(요레이트/
+        // 횡가속도 큼)엔 지금처럼 느긋하게 두고 실제 슬립을 그대로 반영하되,
+        // 직진에 가까운 상태(요레이트/횡가속도 둘 다 작음)일 땐 "지금은 슬립이
+        // 거의 0이어야 정상"이라고 확신할 수 있으니 훨씬 강하게 0으로 당김.
+        pnh.param("vy_leak_active", vy_leak_active_, vy_leak_active_);  // 회전 중 - 느긋하게
+        pnh.param("vy_leak_idle", vy_leak_idle_, vy_leak_idle_);        // 직진 중 - 빠르게
+        pnh.param("idle_ay_thresh", idle_ay_thresh_, idle_ay_thresh_);  // m/s^2
+        pnh.param("idle_r_thresh", idle_r_thresh_, idle_r_thresh_);     // rad/s
+        speed_var_ = speed_std * speed_std;
+        vy_var_ = vy_std * vy_std;
+
+        pub_ = nh.advertise<nav_msgs::Odometry>("/odom/wheel_speed", 1);
+        speed_sub_ = nh.subscribe("/ego_status", 1, &EgoSpeedPreprocessor::speedCallback, this);
+        imu_sub_ = nh.subscribe("/imu", 1, &EgoSpeedPreprocessor::imuCallback, this);
+        ROS_INFO("[localization/speed] 시작 - vx 실측(%.2fm/s 노이즈) + "
+                 "vy는 IMU로 추정(%.2fm/s 노이즈, leak: 회전중=%.3f/s 직진중=%.3f/s)",
+                 speed_std, vy_std, vy_leak_active_, vy_leak_idle_);
+    }
+
+private:
+    void speedCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
+        vx_ = msg->velocity.x / 3.6;  // km/h -> m/s (차체 종방향, 대회채널에서도 안 막힘)
+        has_vx_ = true;
+    }
+
+    void imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
+        ros::Time now = ros::Time::now();
+        double dt = last_imu_time_.isZero() ? 0.0 : (now - last_imu_time_).toSec();
+        last_imu_time_ = now;
+
+        if (has_vx_ && dt > 0.0 && dt < 0.5) {  // 너무 큰 dt(첫 콜백 등)는 적분 스킵
+            double ay = msg->linear_acceleration.y;   // 차체좌표 횡가속도(중력 안 섞임, 실측확인됨)
+            double r = msg->angular_velocity.z;        // 요레이트
+            double vy_dot = ay - vx_ * r;
+            vy_ += vy_dot * dt;
+
+            // !!! CONFIRM 2026-08-08 실측으로 확인 !!! 노이즈를 아예 꺼둔 상태에서도
+            // 요레이트 0인 구간에서 오차가 0.5~1.7m로 빠르게 왔다갔다 하는 게 확인됨
+            // (회전 잔상 패턴이랑 다름 - 매우 짧은 주기로 계속 진동). 원인으로
+            // is_idle 이진 판정을 의심함 - ay/r이 문턱값(0.5, 0.05) 바로 근처에서
+            // 미세하게 넘나들면(서스펜션/미세 조향 보정 등 아주 작은 실제 물리량만
+            // 으로도 가능, 노이즈 없어도 발생 가능), 매 프레임 "직진"<->"회전"
+            // 판정이 바뀌면서 누설속도(0.05<->1.0)가 같이 딱딱 튐 -> vy가 흔들리고
+            // 그게 위치에 그대로 반영됨. 이진 스위치 대신 연속적으로 블렌딩해서
+            // 문턱값 근처에서의 채터링을 없앰.
+            double dyn_ratio = std::max(std::abs(ay) / idle_ay_thresh_,
+                                         std::abs(r) / idle_r_thresh_);
+            double active_blend = std::clamp(dyn_ratio, 0.0, 1.0);  // 0=완전 직진, 1=완전 회전
+            double leak = vy_leak_idle_ * (1.0 - active_blend) + vy_leak_active_ * active_blend;
+            vy_ *= std::max(0.0, 1.0 - leak * dt);
+        }
+
+        if (!has_vx_) return;  // vx 한 번도 못 받았으면 아직 발행 안 함
+
+        nav_msgs::Odometry out;
+        out.header.stamp = now;
+        out.header.frame_id = "odom";
+        out.child_frame_id = "base_link";
+
+        // pose 전체를 미사용 처리 (covariance를 크게 줘서 EKF가 무시하게 함)
+        std::fill(out.pose.covariance.begin(), out.pose.covariance.end(), 0.0);
+        for (int i = 0; i < 6; ++i) out.pose.covariance[i * 6 + i] = 1e6;
+
+        out.twist.twist.linear.x = vx_;
+        out.twist.twist.linear.y = vy_;  // IMU 기반 추정치(슬립각 반영)
+        out.twist.twist.linear.z = 0.0;
+
+        std::fill(out.twist.covariance.begin(), out.twist.covariance.end(), 0.0);
+        out.twist.covariance[0] = speed_var_;  // vx 신뢰(실측값)
+        out.twist.covariance[7] = vy_var_;     // vy(추정치라 vx보다 신뢰도 낮게)
+        for (int i : {2, 3, 4, 5}) out.twist.covariance[i * 6 + i] = 1e6;  // z,roll,pitch,yaw 미사용
+
+        pub_.publish(out);
+    }
+
+    double speed_var_ = 0.0, vy_var_ = 0.0;
+    double vy_leak_active_ = 0.05;  // 1/s - 회전 중(동역학 큼) 느긋하게, 실제 슬립 보존
+    double vy_leak_idle_ = 1.0;     // 1/s - 직진 중(동역학 작음) 빠르게 0으로 - 1초면 대부분 회복
+    double idle_ay_thresh_ = 0.5;   // m/s^2 - 이 이하면 "직진 중"으로 판단
+    double idle_r_thresh_ = 0.05;   // rad/s - 이 이하면 "직진 중"으로 판단
+    double vx_ = 0.0, vy_ = 0.0;
+    bool has_vx_ = false;
+    ros::Time last_imu_time_;
+    ros::Publisher pub_;
+    ros::Subscriber speed_sub_, imu_sub_;
+};
+
+// ============================================================================
+int main(int argc, char** argv) {
+    ros::init(argc, argv, "localization_node");
+    ros::NodeHandle nh;
+    ros::NodeHandle pnh("~");
+
+    // 파라미터 이름 충돌 방지용 서브 네임스페이스 (~gps/..., ~imu/..., ~speed/...)
+    ros::NodeHandle gps_pnh(pnh, "gps");
+    ros::NodeHandle imu_pnh(pnh, "imu");
+    ros::NodeHandle speed_pnh(pnh, "speed");
+
+    GpsPreprocessor      gps(nh, gps_pnh);
+    ImuPreprocessor      imu(nh, imu_pnh);
+    EgoSpeedPreprocessor speed(nh, speed_pnh);
+
+    ROS_INFO("[localization] 센서 전처리 준비 완료 - "
+             "최종 출력 /odom은 ekf_localization_node가 발행함");
+
+    ros::spin();
+    return 0;
+}

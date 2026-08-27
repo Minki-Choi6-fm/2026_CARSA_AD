@@ -1,0 +1,78 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- ============================================================
+       localization_test.launch
+         위치추정 파이프라인만 따로 켜서 /odom이 잘 나오는지 테스트할 때 쓰는
+         launch. vehicle_control/lane_detection_node/경로기록(waypoint_recorder_node)
+         전부 빼고, GPS/IMU 전처리 + navsat_transform_node + ekf_localization_node만
+         띄움 - /odom 발행까지만 확인하는 용도.
+
+         localization_node의 waypoint_csv는 존재하지 않는 경로를 기본값으로 줘서
+         (경로 로드 실패해도 안 죽고 GPS/IMU 전처리+/odom은 계속 돌아감) 경로추종
+         계산만 비활성 상태로 둠 - 이 launch의 목적(순수 위치추정 테스트)엔 경로가
+         필요 없으므로 문제없음.
+
+       사용법:
+         roslaunch autonomous_driving localization_test.launch
+         rostopic echo /odom  (또는 rostopic hz /odom)으로 확인.
+  ============================================================ -->
+
+  <!-- navsat_transform_node가 "GPS 안테나 오프셋 보정용" base_link<->gps tf를 찾다가
+       못 찾으면 몇 초마다 경고를 계속 찍음(기능엔 문제없지만 시끄러움).
+       GPS는 차량 원점에 있다고 확정됐으니(실측 확인됨) 오프셋 0인 정적 tf를
+       발행해서 이 경고를 근본적으로 없앰. -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_gps"
+        args="0 0 0 0 0 0 base_link gps"/>
+
+  <node pkg="robot_localization" type="navsat_transform_node" name="navsat_transform_node" output="screen">
+    <rosparam command="load" file="$(find autonomous_driving)/config/navsat_transform.yaml"/>
+    <remap from="imu/data" to="/imu/ekf"/>
+    <remap from="gps/fix" to="/gps/fix"/>
+    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/gps" to="/odometry/gps"/>
+  </node>
+
+  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_localization_node" output="screen">
+    <rosparam command="load" file="$(find autonomous_driving)/config/ekf.yaml"/>
+    <remap from="odometry/filtered" to="/odom"/>
+  </node>
+
+  <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
+    <!-- GPS/IMU/속도계 노이즈 (실측 기반 고정값). 예전의 adaptive_noise(온라인
+         노이즈 추정)는 코너링을 노이즈로 오인하는 문제로 폐기, 코드에서도 삭제됨 -->
+    <param name="gps/horizontal_std"        value="0.62"/>
+    <param name="gps/vertical_std"          value="1.0"/>
+    <param name="gps/adaptive_noise"        value="true"/>
+    <param name="gps/window_size"           value="15"/>
+    <param name="gps/min_std"               value="0.02"/>
+    <param name="gps/max_reasonable_std"    value="5.0"/>
+    <param name="gps/smoothing_window"      value="1"/>  <!-- 2026-08-09 되돌림: 이동 중 위치를 평균내면 motion blur 편향이 생겨서 오히려 악화됨(0.84m->1.07m 실측) -->
+
+    <param name="imu/orientation_std_rad"   value="0.017"/>
+    <param name="imu/angular_velocity_std"  value="0.02"/>
+    <param name="imu/linear_accel_std"      value="0.1"/>
+
+    <param name="imu/adaptive_noise"        value="true"/>
+    <param name="imu/window_size"           value="15"/>
+    <param name="imu/min_gyro_std"          value="0.0001"/>
+    <param name="imu/max_gyro_std"          value="0.5"/>
+    <param name="imu/min_accel_std"         value="0.001"/>
+    <param name="imu/max_accel_std"         value="2.0"/>
+    <param name="imu/adaptive_noise"        value="true"/>
+    <param name="imu/window_size"           value="15"/>
+    <param name="imu/min_gyro_std"          value="0.0001"/>
+    <param name="imu/max_gyro_std"          value="0.5"/>
+    <param name="imu/min_accel_std"         value="0.001"/>
+    <param name="imu/max_accel_std"         value="2.0"/>
+
+    <param name="speed/speed_std"           value="0.2"/>
+
+    <!-- 일부러 존재하지 않는 경로 - 로드 실패해도 GPS/IMU 전처리+/odom은
+         계속 돌아감. 경로추종 계산만 비활성 상태로 대기(이 launch 목적엔 불필요). -->
+    <param name="waypoint_csv" value="/tmp/__no_such_path_yet__.csv"/>
+
+
+
+
+  </node>
+</launch>

@@ -1,0 +1,74 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- ============================================================
+       autonomous_driving.launch
+         위치추정 파이프라인(GPS/IMU 전처리 + navsat_transform_node +
+         ekf_localization_node) + Pure Pursuit 기반 vehicle_control까지
+         전부 띄우는 메인 launch. (예전 MPC 버전 vehicle_control.cpp는
+         더 이상 안 쓰므로, 파일명을 이거 하나로 통일함 - 2026-08-14)
+
+       사용법:
+         roslaunch autonomous_driving autonomous_driving.launch \
+           waypoint_csv:=/absolute/path/path_smooth_closed.csv
+
+         waypoint_csv 기본값이 실제 경로 파일(path_smooth_closed.csv)을
+         가리키므로 생략해도 되지만, 다른 경로 쓸 거면 인자로 덮어쓸 것.
+         (origin_file은 더 이상 필요 없음 - /odom이 이미 로컬좌표라.)
+  ============================================================ -->
+
+  <arg name="waypoint_csv" default="$(find autonomous_driving)/path/path_smooth_closed.csv"/>
+  <arg name="loop_path" default="true"/>
+
+  <!-- === 위치추정 파이프라인 (localization_test.launch와 동일 구성) === -->
+
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_gps"
+        args="0 0 0 0 0 0 base_link gps"/>
+
+  <node pkg="robot_localization" type="navsat_transform_node" name="navsat_transform_node" output="screen">
+    <rosparam command="load" file="$(find autonomous_driving)/config/navsat_transform.yaml"/>
+    <remap from="imu/data" to="/imu/ekf"/>
+    <remap from="gps/fix" to="/gps/fix"/>
+    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/gps" to="/odometry/gps"/>
+  </node>
+
+  <node pkg="robot_localization" type="ekf_localization_node" name="ekf_localization_node" output="screen">
+    <rosparam command="load" file="$(find autonomous_driving)/config/ekf.yaml"/>
+    <remap from="odometry/filtered" to="/odom"/>
+  </node>
+
+  <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
+    <param name="gps/horizontal_std"        value="0.62"/>
+    <param name="gps/vertical_std"          value="1.0"/>
+    <param name="gps/adaptive_noise"        value="true"/>
+    <param name="gps/window_size"           value="15"/>
+    <param name="gps/min_std"               value="0.02"/>
+    <param name="gps/max_reasonable_std"    value="5.0"/>
+    <param name="gps/smoothing_window"      value="1"/>
+
+    <param name="imu/orientation_std_rad"   value="0.017"/>
+    <param name="imu/angular_velocity_std"  value="0.02"/>
+    <param name="imu/linear_accel_std"      value="0.1"/>
+    <param name="imu/adaptive_noise"        value="true"/>
+    <param name="imu/window_size"           value="15"/>
+    <param name="imu/min_gyro_std"          value="0.0001"/>
+    <param name="imu/max_gyro_std"          value="0.5"/>
+    <param name="imu/min_accel_std"         value="0.001"/>
+    <param name="imu/max_accel_std"         value="2.0"/>
+
+    <param name="speed/speed_std"           value="0.2"/>
+
+    <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
+         자체적으로 경로를 읽어서 하므로 안 씀 - 존재하지 않는 경로로 둬서
+         비활성 상태 유지 -->
+    <param name="waypoint_csv" value="/tmp/__no_such_path_yet__.csv"/>
+  </node>
+
+  <!-- === Pure Pursuit + PID 제어 (친구 코드 기반, 위치추정만 /odom으로 교체,
+       종방향은 물리기반 속도 프로파일 + LongitudinalController) === -->
+
+  <node pkg="autonomous_driving" type="vehicle_control" name="vehicle_control" output="screen">
+    <param name="waypoint_csv" value="$(arg waypoint_csv)"/>
+    <param name="loop_path" value="$(arg loop_path)"/>
+  </node>
+</launch>
