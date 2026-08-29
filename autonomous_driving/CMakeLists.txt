@@ -14,6 +14,10 @@ find_package(catkin REQUIRED COMPONENTS
   message_generation
   cv_bridge
   tf
+  # ---- planning(src/planning) 이 추가로 쓰는 것들 ----
+  rospy                 # path_tracker.py 등 python 노드
+  roslib                # mock_lead_vehicle.cpp 의 ros::package::getPath
+  visualization_msgs    # object_viz.cpp 의 MarkerArray
 )
 
 find_package(Eigen3 REQUIRED)
@@ -41,7 +45,8 @@ generate_messages(
 )
 
 catkin_package(
-  CATKIN_DEPENDS roscpp std_msgs sensor_msgs geometry_msgs nav_msgs morai_msgs message_runtime cv_bridge tf
+  CATKIN_DEPENDS roscpp rospy roslib std_msgs sensor_msgs geometry_msgs nav_msgs
+                 visualization_msgs morai_msgs message_runtime cv_bridge tf
 )
 
 include_directories(
@@ -93,3 +98,58 @@ target_link_libraries(waypoint_recorder_node
 #   ${catkin_LIBRARIES}
 #   ${OpenCV_LIBRARIES}
 # )
+
+# =====================================================================
+# planning 레이어 (src/planning) : 전역경로 추종 + lattice 회피 + ACC/FSM
+# ---------------------------------------------------------------------
+# 원래 별도 catkin 패키지(path_tracking)였던 것을 이 패키지 안으로 병합했다.
+# catkin 은 package.xml 을 찾은 디렉터리 아래로는 더 내려가지 않아서
+# (catkin_pkg 의 find_package_paths 가 찾는 즉시 하위 탐색을 끊는다),
+# 패키지 안에 패키지를 중첩하면 조용히 무시된다.
+#
+# 디렉터리 규칙 - 바꾸면 경로 로딩이 깨진다:
+#   src/planning/scripts/  python 노드. 패키지 루트를 dirname(dirname(__file__))
+#                          으로 잡으므로 path/ 와 반드시 형제여야 한다.
+#   src/planning/path/     전역경로 CSV
+#   src/planning/map/      MGeo (link_set/node_set/global_info)
+#   src/planning/include/planning/  순수 로직 헤더(gtest 대상)
+# =====================================================================
+include_directories(src/planning/include)
+
+add_executable(mock_obstacle_pub src/planning/mock_obstacle_pub.cpp)
+add_dependencies(mock_obstacle_pub ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(mock_obstacle_pub ${catkin_LIBRARIES})
+
+add_executable(object_viz src/planning/object_viz.cpp)
+add_dependencies(object_viz ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(object_viz ${catkin_LIBRARIES})
+
+add_executable(lattice_planner src/planning/lattice_planner.cpp)
+add_dependencies(lattice_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(lattice_planner ${catkin_LIBRARIES})
+
+add_executable(behavior_fsm src/planning/behavior_fsm.cpp)
+add_dependencies(behavior_fsm ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
+
+add_executable(acc_planner src/planning/acc_planner.cpp)
+add_dependencies(acc_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(acc_planner ${catkin_LIBRARIES})
+
+add_executable(mock_lead_vehicle src/planning/mock_lead_vehicle.cpp)
+add_dependencies(mock_lead_vehicle ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(mock_lead_vehicle ${catkin_LIBRARIES})
+
+## ---- planning 순수 로직 단위테스트 (catkin_make run_tests 로 실행) ----
+## catkin_add_gtest 는 이 catkin 버전 기준 core gtest 만 링크하고 gtest_main
+## (=main())은 빼므로, 테스트 파일에 main() 을 안 두는 우리 방식에선
+## gtest_main 을 직접 링크해야 "undefined reference to main" 이 안 난다.
+catkin_add_gtest(acc_core_test src/planning/test/acc_core_test.cpp)
+if(TARGET acc_core_test)
+  target_link_libraries(acc_core_test ${catkin_LIBRARIES} gtest_main)
+endif()
+
+catkin_add_gtest(behavior_core_test src/planning/test/behavior_core_test.cpp)
+if(TARGET behavior_core_test)
+  target_link_libraries(behavior_core_test ${catkin_LIBRARIES} gtest_main)
+endif()

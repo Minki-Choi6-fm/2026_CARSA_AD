@@ -20,6 +20,16 @@
   <!-- lane_detection_node.cpp(카메라 차선인식)용 -->
   <build_depend>cv_bridge</build_depend>
   <build_depend>tf</build_depend>
+  <!-- planning: object_viz.cpp 가 MarkerArray 로 후보경로/장애물을 그린다 -->
+  <build_depend>visualization_msgs</build_depend>
+  <!-- planning: path_tracker.py 등 python 노드. catkin 은 find_package() 한
+       패키지를 build_depend 에도 반드시 요구한다 (없으면 catkin_package() 에서
+       configure 가 실패한다) -->
+  <build_depend>rospy</build_depend>
+  <!-- planning: mock_lead_vehicle.cpp 가 ros::package::getPath 로 path/ 를 찾는다.
+       CMakeLists 의 find_package COMPONENTS 에만 있고 여기 없으면, rosdep 으로
+       환경을 세팅하는 팀원 PC 에서 빌드가 깨진다 -->
+  <build_depend>roslib</build_depend>
 
   <exec_depend>tf</exec_depend>
   <exec_depend>roscpp</exec_depend>
@@ -41,4 +51,8 @@
   <exec_depend>tf2_geometry_msgs</exec_depend>
   <!-- lane_detection_node.cpp(카메라 차선인식)용 -->
   <exec_depend>cv_bridge</exec_depend>
+  <!-- planning: mock_lead_vehicle.cpp 의 ros::package::getPath -->
+  <exec_depend>roslib</exec_depend>
+  <!-- planning: path_tracker.py 등 python 노드 -->
+  <exec_depend>rospy</exec_depend>
 </package>
