@@ -41,6 +41,20 @@ sim_rate_estimator : 시뮬 배속 r 을 GT 없이 온라인으로 추정한다.
   ⚠️ stamp 를 쓴다(도착시각 아님). udp_bridge 가 GPS 전송지연 0.30초만큼
      스탬프를 과거로 찍어준 뒤에야 이 계산이 성립한다.
 
+GPS 가 끊기면 (터널·음영구간)
+  GPS 변위로는 못 잰다. 그런데 MORAI 는 IMU 를 **시뮬 시간 주기**로 내보내므로
+  메시지 도착 빈도 자체가 배속에 비례한다. 실측(2026-08-29, novy1 13개 구간):
+
+      r 과 /imu 도착 Hz 의 상관계수 0.963,  imuHz/r = 25.2 +- 10%
+
+  그래서 GPS 가 있을 때 N = imuHz / r̂ 을 배워 두고, 끊기면 r̂ = imuHz / N 으로
+  이어간다. N 을 상수로 박지 않는 게 중요하다 - MORAI 센서 설정이나 머신이
+  달라도 알아서 맞는다.
+
+  왜 이게 필요한가: 음영구간 드리프트의 지배항이 r 오차다. 속도계는 시뮬이 주는
+  실측값이라 정확하고 헤딩도 0.17도다. 실측에서 두절 직전 r̂ 0.758 이 얼어붙은
+  채 실제 0.640 인 구간을 100m 달려 종방향 23m(=18.5%)가 밀렸다.
+
 왜 비율을 평균하지 않고 분자·분모를 따로 평균하는가
   창마다 나온 r 을 EMA 하면 편향된다. 각 창이 대표하는 이동거리가 다른데
   비율은 그 무게를 안 담기 때문이다(analyze_latency 가 표본 중앙값으로 배속을
@@ -96,6 +110,15 @@ class SimRateEstimator:
         self.raw = []
         self.reject = {'짧은창': 0, 'GPS끊김': 0, '저속': 0, '범위밖': 0}
 
+        # --- GPS 두절 폴백 (IMU 도착 빈도) ---
+        self.gps_stale = rospy.get_param('~gps_stale_sec', 1.5)   # 이만큼 새 표본이 없으면 폴백
+        self.imu_window = rospy.get_param('~imu_window_sec', 2.0)
+        self.imu_times = deque()    # IMU 도착 시각
+        self.n_ratio = None         # imuHz / r  (GPS 있을 때 배운다)
+        self.last_est = None        # 마지막으로 GPS 기반 추정에 성공한 시각
+        self.fallback = False
+        self.fallback_secs = 0.0
+
         self.pub = rospy.Publisher('/sim_rate', Float64, queue_size=1)
         rospy.Subscriber('/imu', Imu, self.cb_imu)
         rospy.Subscriber('/ego_status', EgoVehicleStatus, self.cb_ego)
@@ -109,6 +132,18 @@ class SimRateEstimator:
     def cb_imu(self, m):
         self.yaw = yaw_from_quat(m.orientation)
         self.has_yaw = True
+        # 도착 시각만 쌓는다. 내용은 안 본다 - 빈도 자체가 배속 신호다.
+        now = rospy.Time.now()
+        self.imu_times.append(now.to_sec())
+        cutoff = self.imu_times[-1] - self.imu_window
+        while len(self.imu_times) > 2 and self.imu_times[0] < cutoff:
+            self.imu_times.popleft()
+
+    def _imu_hz(self):
+        if len(self.imu_times) < 5:
+            return None
+        span = self.imu_times[-1] - self.imu_times[0]
+        return (len(self.imu_times) - 1) / span if span > 0.5 else None
 
     def cb_ego(self, m):
         if not self.has_yaw:
@@ -179,14 +214,46 @@ class SimRateEstimator:
         a = self.alpha
         self.ema_n = d_real if self.ema_n is None else a * d_real + (1 - a) * self.ema_n
         self.ema_d = d_pred if self.ema_d is None else a * d_pred + (1 - a) * self.ema_d
-        self.raw.append(self.ema_n / self.ema_d)
+        r_now = self.ema_n / self.ema_d
+        self.raw.append(r_now)
+        self.last_est = rospy.Time.now()
+
+        # GPS 가 있는 동안 "IMU 몇 Hz 가 배속 1 에 해당하는가" 를 배워 둔다.
+        hz = self._imu_hz()
+        if hz and r_now > 0.05:
+            n = hz / r_now
+            self.n_ratio = n if self.n_ratio is None else a * n + (1 - a) * self.n_ratio
 
     # ── 출력 ──────────────────────────────────────────────────────────
     def cb_pub(self, _):
-        # 표본이 없으면 아무것도 안 낸다. 소비자(스케일러)는 값이 없으면
-        # 1.0(무보정)을 써야 한다 - 0 을 쓰면 속도를 0 으로 만들어 버린다.
-        if self.ema_d:
-            self.pub.publish(Float64(data=self.ema_n / self.ema_d))
+        """GPS 기반 값이 신선하면 그것, 아니면 IMU 빈도 폴백.
+
+        표본이 아예 없으면 아무것도 안 낸다. 소비자(스케일러)는 값이 없으면
+        1.0(무보정)을 써야 한다 - 0 을 쓰면 속도를 0 으로 만들어 버린다.
+        """
+        if not self.ema_d:
+            return
+        r_gps = self.ema_n / self.ema_d
+        stale = (self.last_est is None or
+                 (rospy.Time.now() - self.last_est).to_sec() > self.gps_stale)
+
+        r_out = r_gps
+        if stale and self.n_ratio:
+            hz = self._imu_hz()
+            if hz:
+                r_fb = hz / self.n_ratio
+                if self.clamp_lo <= r_fb <= self.clamp_hi:
+                    r_out = r_fb
+                    self.fallback_secs += 0.1
+                    if not self.fallback:
+                        rospy.logwarn('[sim_rate] GPS 두절. IMU 빈도로 전환 '
+                                      '(r %.3f -> %.3f)', r_gps, r_fb)
+                    self.fallback = True
+        if self.fallback and not stale:
+            rospy.loginfo('[sim_rate] GPS 복귀. 다시 GPS 기반으로.')
+            self.fallback = False
+
+        self.pub.publish(Float64(data=r_out))
 
     def finish(self):
         print('')
@@ -199,6 +266,9 @@ class SimRateEstimator:
         else:
             print('  ⚠️ 갱신이 하나도 없다.')
         print('  버린 창: %s' % ', '.join('%s %d' % kv for kv in self.reject.items()))
+        if self.n_ratio:
+            print('  IMU 빈도 환산계수 N = %.1f Hz (배속 1 기준)' % self.n_ratio)
+        print('  GPS 두절 폴백 사용 시간: %.1f초' % self.fallback_secs)
         print('')
         print('  검증: analyze_latency.py --tag <tag> 의 "배속 r" 과 비교할 것.')
 
