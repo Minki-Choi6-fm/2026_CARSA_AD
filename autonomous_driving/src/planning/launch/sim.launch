@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!--
+  planning 개발 스택 한 번에 실행.
+  ※ 먼저 다른 터미널에서 브릿지(udp)를 켜둘 것 (roscore + /ego_status + /ctrl_cmd).
+  실행:  roslaunch autonomous_driving sim.launch
+-->
+<launch>
+  <!-- 차량 시각화 (차 박스 + TF) -->
+  <node pkg="udp_bridge" type="ego_viz.py" name="ego_viz" output="screen"/>
+
+  <!-- 경로 추종 (path_smooth.csv -> /ctrl_cmd) -->
+  <node pkg="autonomous_driving" type="path_tracker.py" name="path_tracker" output="screen"/>
+
+  <!-- 가짜 장애물 (perception 준비되면 이 줄만 지우면 됨) -->
+  <node pkg="autonomous_driving" type="mock_obstacle_pub" name="mock_obstacle_pub" output="screen"/>
+
+  <!-- 장애물 시각화 (실제 perception 와도 계속 사용) -->
+  <node pkg="autonomous_driving" type="object_viz" name="object_viz" output="screen"/>
+
+  <!-- lattice 회피 경로 생성 -->
+  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen"/>
+
+  <!-- ACC: 종방향. /speed_limit 합성 전이라 지금은 이 노드가 /target_velocity 를 직접 낸다.
+       끄면(acc:=false) path_tracker 가 자체 TARGET_SPEED_KMH(20) 로 정속 주행한다.
+       켜면 크루즈 55 + 곡률 감속 + 앞차 추종이 살아난다. -->
+  <arg name="acc"               default="true"/>
+  <arg name="cruise_speed_kmh"  default="55.0"/>
+  <arg name="lookahead"         default="60.0"/>
+  <arg name="accel_rate_limit"  default="1.0"/>
+  <node if="$(arg acc)" pkg="autonomous_driving" type="acc_planner" name="acc_planner" output="screen">
+    <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
+    <param name="lookahead"        value="$(arg lookahead)"/>
+  </node>
+
+  <!-- behavior_fsm: /speed_limit/* 를 min() 으로 합쳐 /target_velocity 를 낸다.
+       상승률 제한(accel_rate_limit)도 여기서 적용한다 - min 뒤에 있어야 신호가
+       녹색으로 바뀌는 순간 같은 급가속까지 막을 수 있기 때문이다.
+       acc:=false 로 끄면 이 노드도 같이 꺼지고 path_tracker 가 자체 속도로 돈다. -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="behavior_fsm" name="behavior_fsm" output="screen">
+    <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
+    <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>
+  </node>
+
+  <!-- RViz -->
+  <node pkg="rviz" type="rviz" name="rviz" args="-d $(find udp_bridge)/rviz/ego.rviz"/>
+</launch>

@@ -1,7 +1,12 @@
 #include <ros/ros.h>
 
 #include <nav_msgs/Odometry.h>
+#include <nav_msgs/Path.h>
+
 #include <sensor_msgs/Imu.h>
+#include <std_msgs/Float64.h>
+
+#include <ros/transport_hints.h>
 
 #include <morai_msgs/CtrlCmd.h>
 
@@ -77,7 +82,7 @@ public:
         pnh_.param<double>(
             "reference_speed_kph",
             reference_speed_kph_,
-            60.0);
+            55.0);
 
         // ====================================================================
         // 3. Pure Pursuit Parameters
@@ -172,17 +177,17 @@ public:
         pnh_.param<double>(
             "pid/kp",
             kp_,
-            0.60);
+            0.55);
 
         pnh_.param<double>(
             "pid/ki",
             ki_,
-            0.04);
+            0.05);
 
         pnh_.param<double>(
             "pid/kd",
             kd_,
-            0.03);
+            0.1);
 
         pnh_.param<double>(
             "pid/integral_limit",
@@ -198,7 +203,7 @@ public:
         pnh_.param<double>(
             "control_rate_hz",
             control_rate_hz,
-            20.0);
+            30.0);
 
         control_period_ =
             1.0 /
@@ -238,7 +243,7 @@ public:
         pnh_.param<std::string>(
             "waypoint_csv",
             csv_path,
-            "/root/catkin_ws/src/autonomous_driving/path/path_smooth.csv");
+            "/root/catkin_ws/src/autonomous_driving/path/path_smooth_closed.csv");
 
         if (!loadPath(csv_path))
         {
@@ -296,7 +301,9 @@ public:
                 << "steering_deg,"
                 << "accel,"
                 << "brake,"
-                << "yaw_rate"
+                << "yaw_rate,"
+                << "path_source,"
+                << "speed_source"
                 << std::endl;
 
             log_start_time_ = ros::Time::now();
@@ -317,13 +324,25 @@ public:
                 &VehicleControllerNode::odomCallback,
                 this);
 
-        // Basic Pure Pursuit에는 yaw rate를 사용하지 않지만
-        // 기존 데이터 수신 구조를 유지하기 위해 IMU도 받아둠
         sub_imu_ =
             nh_.subscribe(
                 "/imu",
                 1,
                 &VehicleControllerNode::imuCallback,
+                this);
+
+        sub_lattice_path_ =
+            nh_.subscribe(
+                "/lattice_path",
+                1,
+                &VehicleControllerNode::latticePathCallback,
+                this);
+
+        sub_target_velocity_ =
+            nh_.subscribe(
+                "/target_velocity",
+                1,
+                &VehicleControllerNode::targetVelocityCallback,
                 this);
 
         // ====================================================================
@@ -398,8 +417,12 @@ private:
     ros::Subscriber sub_odom_;
     ros::Subscriber sub_imu_;
 
+    ros::Subscriber sub_lattice_path_;
+    ros::Subscriber sub_target_velocity_;
+
     ros::Publisher pub_ctrl_;
     ros::Timer timer_;
+
     // ========================================================================
     // CSV Logging
     // ========================================================================
@@ -411,6 +434,8 @@ private:
     // ========================================================================
 
     std::vector<PathPoint> path_;
+    // Planning에서 들어오는 lattice path
+    std::vector<PathPoint> lattice_path_;
 
     size_t current_path_idx_;
 
@@ -497,6 +522,22 @@ private:
 
     bool is_odom_received_;
     bool is_imu_received_;
+
+    // 가장 최근에 받은 lattice path 전체 저장
+    nav_msgs::Path latest_lattice_path_;
+
+    // behavior_fsm이 보내는 목표 속도
+    // 단위: m/s
+    double target_velocity_mps_ = 0.0;
+
+    // planning 데이터가 한 번이라도 들어왔는지 확인
+    bool is_lattice_path_received_ = false;
+    bool is_target_velocity_received_ = false;
+
+    // 마지막으로 데이터가 들어온 시간
+    // 나중에 timeout / fallback 판단에 사용
+    ros::Time last_lattice_path_time_;
+    ros::Time last_target_velocity_time_;
 
     // ========================================================================
     // Utility
@@ -826,74 +867,308 @@ private:
         is_imu_received_ =
             true;
     }
+    // ========================================================================
+    // Lattice Path Callback
+    void calculateLatticeYaw()
+    {
+        if (lattice_path_.size() < 2)
+        {
+            return;
+        }
 
+        for (size_t i = 0; i + 1 < lattice_path_.size(); ++i)
+        {
+            const double dx =
+                lattice_path_[i + 1].x -
+                lattice_path_[i].x;
+
+            const double dy =
+                lattice_path_[i + 1].y -
+                lattice_path_[i].y;
+
+            lattice_path_[i].yaw =
+                std::atan2(dy, dx);
+        }
+
+        lattice_path_.back().yaw =
+            lattice_path_[lattice_path_.size() - 2].yaw;
+    }
+    // ========================================================================
+
+    void calculateLatticeCurvature()
+    {
+        if (lattice_path_.size() < 3)
+        {
+            return;
+        }
+
+        // 양 끝점 초기화
+        lattice_path_.front().raw_kappa = 0.0;
+        lattice_path_.front().signed_kappa = 0.0;
+
+        lattice_path_.back().raw_kappa = 0.0;
+        lattice_path_.back().signed_kappa = 0.0;
+
+        // ------------------------------------------------------------
+        // 1. Raw curvature
+        // ------------------------------------------------------------
+        for (size_t i = 1; i + 1 < lattice_path_.size(); ++i)
+        {
+            const double x1 =
+                lattice_path_[i - 1].x;
+
+            const double y1 =
+                lattice_path_[i - 1].y;
+
+            const double x2 =
+                lattice_path_[i].x;
+
+            const double y2 =
+                lattice_path_[i].y;
+
+            const double x3 =
+                lattice_path_[i + 1].x;
+
+            const double y3 =
+                lattice_path_[i + 1].y;
+
+            const double dx1 =
+                x2 - x1;
+
+            const double dy1 =
+                y2 - y1;
+
+            const double dx2 =
+                x3 - x2;
+
+            const double dy2 =
+                y3 - y2;
+
+            const double a =
+                std::hypot(
+                    x2 - x1,
+                    y2 - y1);
+
+            const double b =
+                std::hypot(
+                    x3 - x2,
+                    y3 - y2);
+
+            const double c =
+                std::hypot(
+                    x3 - x1,
+                    y3 - y1);
+
+            // 중복 waypoint / 너무 짧은 segment 방어
+            if (a < 1e-6 ||
+                b < 1e-6 ||
+                c < 1e-6)
+            {
+                lattice_path_[i].raw_kappa = 0.0;
+                lattice_path_[i].signed_kappa = 0.0;
+
+                continue;
+            }
+
+            const double cross =
+                dx1 * dy2 -
+                dy1 * dx2;
+
+            const double kappa =
+                2.0 * cross /
+                (a * b * c);
+
+            lattice_path_[i].raw_kappa =
+                kappa;
+
+            lattice_path_[i].signed_kappa =
+                kappa;
+        }
+
+        // ------------------------------------------------------------
+        // 2. Curvature smoothing
+        // ------------------------------------------------------------
+
+        const int window_radius = 5;
+
+        std::vector<double> original_kappa(
+            lattice_path_.size());
+
+        for (size_t i = 0;
+             i < lattice_path_.size();
+             ++i)
+        {
+            original_kappa[i] =
+                lattice_path_[i].signed_kappa;
+        }
+
+        for (size_t i = 0;
+             i < lattice_path_.size();
+             ++i)
+        {
+            double sum = 0.0;
+            int count = 0;
+
+            const int start_idx =
+                std::max(
+                    0,
+                    static_cast<int>(i) -
+                        window_radius);
+
+            const int end_idx =
+                std::min(
+                    static_cast<int>(
+                        lattice_path_.size()) -
+                        1,
+                    static_cast<int>(i) +
+                        window_radius);
+
+            for (int j = start_idx;
+                 j <= end_idx;
+                 ++j)
+            {
+                sum +=
+                    original_kappa[j];
+
+                count++;
+            }
+
+            if (count > 0)
+            {
+                lattice_path_[i].signed_kappa =
+                    sum /
+                    static_cast<double>(count);
+            }
+        }
+    }
+    void latticePathCallback(
+        const nav_msgs::Path::ConstPtr &msg)
+    {
+        // ------------------------------------------------------------
+        // 1. 원본 nav_msgs::Path 저장
+        // ------------------------------------------------------------
+
+        latest_lattice_path_ = *msg;
+
+        // ------------------------------------------------------------
+        // 2. 수신 시간 저장
+        // ------------------------------------------------------------
+
+        last_lattice_path_time_ =
+            ros::Time::now();
+
+        is_lattice_path_received_ =
+            true;
+
+        // ------------------------------------------------------------
+        // 3. nav_msgs::Path -> PathPoint 변환
+        // ------------------------------------------------------------
+
+        lattice_path_.clear();
+
+        lattice_path_.reserve(
+            msg->poses.size());
+
+        for (const auto &pose_stamped : msg->poses)
+        {
+            PathPoint point;
+
+            point.x =
+                pose_stamped.pose.position.x;
+
+            point.y =
+                pose_stamped.pose.position.y;
+
+            point.z =
+                pose_stamped.pose.position.z;
+
+            // yaw는 다음 단계에서 XY 경로로 직접 계산
+            point.yaw =
+                0.0;
+
+            // curvature도 다음 단계에서 계산
+            point.raw_kappa =
+                0.0;
+
+            point.signed_kappa =
+                0.0;
+
+            lattice_path_.push_back(
+                point);
+        }
+
+        calculateLatticeYaw();
+        calculateLatticeCurvature();
+        // ------------------------------------------------------------
+        // 4. Debug
+        // ------------------------------------------------------------
+
+        ROS_INFO_THROTTLE(
+            1.0,
+            "[PLANNING] /lattice_path received | poses=%zu | converted=%zu | frame=%s",
+            msg->poses.size(),
+            lattice_path_.size(),
+            msg->header.frame_id.c_str());
+    }
+    // ========================================================================
+    // Target Velocity Callback
+    // ========================================================================
+
+    void targetVelocityCallback(
+        const std_msgs::Float64::ConstPtr &msg)
+    {
+        target_velocity_mps_ =
+            std::max(
+                0.0,
+                msg->data);
+
+        last_target_velocity_time_ =
+            ros::Time::now();
+
+        is_target_velocity_received_ =
+            true;
+
+        ROS_INFO_THROTTLE(
+            1.0,
+            "[PLANNING] /target_velocity received | %.2f m/s (%.2f km/h)",
+            target_velocity_mps_,
+            target_velocity_mps_ * 3.6);
+    }
     // ========================================================================
     // Find Nearest Waypoint
     // ========================================================================
 
-    size_t findNearestIndex()
+    size_t findNearestIndex(
+        const std::vector<PathPoint> &tracking_path)
     {
-        size_t best_idx =
-            current_path_idx_;
+        size_t best_idx = 0;
 
         double min_dist_sq =
             std::numeric_limits<double>::max();
 
-        const int path_size =
-            static_cast<int>(
-                path_.size());
-
-        // 현재 waypoint 주변에서 검색
-        //
-        // waypoint 간격이 매우 작아도 차량이 약간 이탈했을 때
-        // 다시 경로를 찾을 수 있도록 비교적 넉넉하게 설정
-        const int search_window =
-            300;
-
-        for (
-            int offset = -search_window;
-            offset <= search_window;
-            ++offset)
+        for (size_t i = 0; i < tracking_path.size(); ++i)
         {
-            const int idx =
-                static_cast<int>(
-                    current_path_idx_) +
-                offset;
-
-            if (
-                idx < 0 ||
-                idx >= path_size)
-            {
-                continue;
-            }
-
             const double dx =
-                path_[idx].x -
+                tracking_path[i].x -
                 current_x_;
 
             const double dy =
-                path_[idx].y -
+                tracking_path[i].y -
                 current_y_;
 
             const double dist_sq =
                 dx * dx +
                 dy * dy;
 
-            if (
-                dist_sq <
-                min_dist_sq)
+            if (dist_sq < min_dist_sq)
             {
                 min_dist_sq =
                     dist_sq;
 
                 best_idx =
-                    static_cast<size_t>(
-                        idx);
+                    i;
             }
         }
-
-        current_path_idx_ =
-            best_idx;
 
         return best_idx;
     }
@@ -912,12 +1187,13 @@ private:
     // ========================================================================
 
     double updateLookaheadFromCurvature(
+        const std::vector<PathPoint> &tracking_path,
         size_t nearest_idx,
         double &preview_max_kappa)
     {
         preview_max_kappa = 0.0;
 
-        if (path_.empty())
+        if (tracking_path.empty())
         {
             return lookahead_distance_;
         }
@@ -991,10 +1267,10 @@ private:
         double sharp_hold_run = 0.0;
         double max_sharp_hold_run = 0.0;
 
-        for (size_t i = nearest_idx; i < path_.size(); ++i)
+        for (size_t i = nearest_idx; i < tracking_path.size(); ++i)
         {
             const double kappa =
-                std::abs(path_[i].signed_kappa);
+                std::abs(tracking_path[i].signed_kappa);
 
             // 디버깅/로그용 최대 곡률은 기존처럼 유지
             preview_max_kappa =
@@ -1002,7 +1278,7 @@ private:
                     preview_max_kappa,
                     kappa);
 
-            if (i + 1 >= path_.size())
+            if (i + 1 >= tracking_path.size())
             {
                 break;
             }
@@ -1012,12 +1288,12 @@ private:
             // ------------------------------------------------------------
 
             const double dx =
-                path_[i + 1].x -
-                path_[i].x;
+                tracking_path[i + 1].x -
+                tracking_path[i].x;
 
             const double dy =
-                path_[i + 1].y -
-                path_[i].y;
+                tracking_path[i + 1].y -
+                tracking_path[i].y;
 
             const double segment_length =
                 std::hypot(dx, dy);
@@ -1227,38 +1503,38 @@ private:
     // ========================================================================
 
     PathPoint findLookaheadTarget(
+        const std::vector<PathPoint> &tracking_path,
         size_t nearest_idx,
         size_t &target_idx)
     {
         double accumulated_distance =
             0.0;
 
-        // 기본값
         target_idx =
             nearest_idx;
 
         for (
             size_t i = nearest_idx;
-            i + 1 < path_.size();
+            i + 1 < tracking_path.size();
             ++i)
         {
             const double x1 =
-                path_[i].x;
+                tracking_path[i].x;
 
             const double y1 =
-                path_[i].y;
+                tracking_path[i].y;
 
             const double z1 =
-                path_[i].z;
+                tracking_path[i].z;
 
             const double x2 =
-                path_[i + 1].x;
+                tracking_path[i + 1].x;
 
             const double y2 =
-                path_[i + 1].y;
+                tracking_path[i + 1].y;
 
             const double z2 =
-                path_[i + 1].z;
+                tracking_path[i + 1].z;
 
             const double dx =
                 x2 - x1;
@@ -1269,12 +1545,8 @@ private:
             const double dz =
                 z2 - z1;
 
-            // 차량의 좌우 조향은 XY 평면 기준이므로
-            // Look-ahead 거리도 XY 거리 기준
             const double segment_length =
-                std::hypot(
-                    dx,
-                    dy);
+                std::hypot(dx, dy);
 
             if (
                 accumulated_distance +
@@ -1293,10 +1565,6 @@ private:
 
                 PathPoint target;
 
-                // ------------------------------------------------------------
-                // Position interpolation
-                // ------------------------------------------------------------
-
                 target.x =
                     x1 +
                     ratio * dx;
@@ -1309,15 +1577,11 @@ private:
                     z1 +
                     ratio * dz;
 
-                // ------------------------------------------------------------
-                // Yaw interpolation
-                // ------------------------------------------------------------
-
                 const double yaw1 =
-                    path_[i].yaw;
+                    tracking_path[i].yaw;
 
                 const double yaw2 =
-                    path_[i + 1].yaw;
+                    tracking_path[i + 1].yaw;
 
                 const double delta_yaw =
                     normalizeAngle(
@@ -1331,13 +1595,16 @@ private:
                 target_idx =
                     i + 1;
 
-                const double path_offset = 0.20; // [m] 왼쪽 20 cm
+                const double path_offset =
+                    0.20;
 
                 target.x +=
-                    -std::sin(target.yaw) * path_offset;
+                    -std::sin(target.yaw) *
+                    path_offset;
 
                 target.y +=
-                    std::cos(target.yaw) * path_offset;
+                    std::cos(target.yaw) *
+                    path_offset;
 
                 return target;
             }
@@ -1346,11 +1613,10 @@ private:
                 segment_length;
         }
 
-        // 경로 끝까지 Look-ahead target이 없는 경우
         target_idx =
-            path_.size() - 1;
+            tracking_path.size() - 1;
 
-        return path_.back();
+        return tracking_path.back();
     }
 
     // ========================================================================
@@ -1564,19 +1830,44 @@ private:
         // Wait for vehicle state
         // --------------------------------------------------------------------
 
-        if (
-            !is_odom_received_ ||
-            path_.empty())
+        if (!is_odom_received_)
         {
             return;
         }
 
-        // ====================================================================
-        // 1. Find Nearest Waypoint
-        // ====================================================================
+        const ros::Time now =
+            ros::Time::now();
 
+        const double lattice_timeout_sec =
+            0.3;
+
+        const bool lattice_fresh =
+            is_lattice_path_received_ &&
+            lattice_path_.size() >= 2 &&
+            (now - last_lattice_path_time_).toSec() <=
+                lattice_timeout_sec;
+
+        const std::vector<PathPoint> &tracking_path =
+            lattice_fresh
+                ? lattice_path_
+                : path_;
+
+        const char *path_source =
+            lattice_fresh
+                ? "LATTICE"
+                : "CSV";
+
+        if (tracking_path.size() < 2)
+        {
+            ROS_WARN_THROTTLE(
+                1.0,
+                "[CONTROL] No valid tracking path");
+
+            return;
+        }
         const size_t nearest_idx =
-            findNearestIndex();
+            findNearestIndex(
+                tracking_path);
 
         // ====================================================================
         // Path Tracking Error
@@ -1584,17 +1875,18 @@ private:
 
         // nearest waypoint
         const double path_yaw =
-            path_[nearest_idx].yaw;
+            tracking_path[nearest_idx].yaw;
 
-        // Pure Pursuit와 동일하게
-        // 원래 global path 기준 왼쪽 20 cm offset
-        const double path_offset = 0.20;
+        const double path_offset =
+            lattice_fresh ? 0.0 : 0.20;
 
         const double path_x =
-            path_[nearest_idx].x - std::sin(path_yaw) * path_offset;
+            tracking_path[nearest_idx].x -
+            std::sin(path_yaw) * path_offset;
 
         const double path_y =
-            path_[nearest_idx].y + std::cos(path_yaw) * path_offset;
+            tracking_path[nearest_idx].y +
+            std::cos(path_yaw) * path_offset;
 
         // Offset Path -> Vehicle position difference
         const double error_dx =
@@ -1628,6 +1920,7 @@ private:
 
         const double target_lookahead =
             updateLookaheadFromCurvature(
+                tracking_path,
                 nearest_idx,
                 preview_max_kappa);
 
@@ -1678,6 +1971,7 @@ private:
 
         const PathPoint target =
             findLookaheadTarget(
+                tracking_path,
                 nearest_idx,
                 target_idx);
 
@@ -1701,7 +1995,7 @@ private:
 
         // Look-ahead target 지점의 곡률 사용
         const double path_curvature =
-            path_[target_idx].signed_kappa;
+            tracking_path[target_idx].signed_kappa;
 
         // ====================================================================
         // 5. 최종 조향각 계산
@@ -1775,21 +2069,55 @@ private:
         // 6. Curvature Region-based Target Speed
         // ====================================================================
 
-        double target_speed_kph = reference_speed_kph_;
+        double curvature_speed_kph =
+            reference_speed_kph_;
 
         if (lookahead_region_ == LOOKAHEAD_SHARP)
         {
-            // 급곡선
-            target_speed_kph = 15.0;
+            curvature_speed_kph =
+                15.0;
         }
         else if (lookahead_region_ == LOOKAHEAD_CURVE)
         {
-            // 일반 곡선
-            target_speed_kph = 43.0;
+            curvature_speed_kph =
+                43.0;
         }
 
-        const double target_speed =
-            target_speed_kph / 3.6;
+        // km/h -> m/s
+        const double curvature_speed_mps =
+            curvature_speed_kph / 3.6;
+
+        // ====================================================================
+        // 6-1. FSM Target Velocity
+        // ====================================================================
+
+        const double velocity_timeout_sec =
+            0.5;
+
+        const bool target_velocity_fresh =
+            is_target_velocity_received_ &&
+            (now - last_target_velocity_time_).toSec() <=
+                velocity_timeout_sec;
+
+        const char *speed_source =
+            target_velocity_fresh
+                ? "FSM"
+                : "CURVATURE";
+
+        double target_speed =
+            curvature_speed_mps;
+
+        if (target_velocity_fresh)
+        {
+            target_speed =
+                std::min(
+                    curvature_speed_mps,
+                    target_velocity_mps_);
+        }
+
+        // 로그용 km/h
+        const double target_speed_kph =
+            target_speed * 3.6;
 
         // ====================================================================
         // 7. PID
@@ -1881,7 +2209,7 @@ private:
                 << target.y << ","
                 << actual_lookahead << ","
                 << alpha << ","
-                << path_[target_idx].raw_kappa << ","
+                << tracking_path[target_idx].raw_kappa << ","
                 << path_curvature << ","
                 << steering_pp << ","
                 << steering_heading << ","
@@ -1890,7 +2218,9 @@ private:
                 << steering * 180.0 / M_PI << ","
                 << accel << ","
                 << brake << ","
-                << current_yaw_rate_
+                << current_yaw_rate_ << ","
+                << path_source << ","
+                << speed_source
                 << "\n";
         }
         ROS_INFO_THROTTLE(
@@ -1912,7 +2242,9 @@ private:
             "LAT=%.2f deg | "
             "FINAL=%.2f deg | "
             "accel=%.3f | "
-            "brake=%.3f",
+            "brake=%.3f | "
+            "path=%s | "
+            "speed_src=%s",
 
             nearest_idx,
 
@@ -1944,7 +2276,9 @@ private:
             steering * 180.0 / M_PI,
 
             accel,
-            brake);
+            brake,
+            path_source,
+            speed_source);
     }
 };
 
