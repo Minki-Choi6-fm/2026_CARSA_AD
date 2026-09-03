@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """camera1 2D 객체 탐지 (YOLO). 라이다 융합/거리추정은 별도 노드에서 처리."""
+import os
+
 import cv2
 import numpy as np
 import rospy
@@ -7,7 +9,9 @@ from sensor_msgs.msg import CompressedImage
 from autonomous_driving.msg import Detection2D, Detection2DArray
 
 CAMERA_TOPIC = '/camera1/image_jpeg/compressed'
-DEFAULT_MODEL = 'yolo11n.pt'  # 커스텀 학습 가중치 없으면 ultralytics COCO 사전학습 모델 자동 다운로드
+# 커스텀 학습 가중치(car/person, MORAI 화면으로 파인튜닝) - weights/에 없으면 ultralytics가
+# 'yolo11n.pt'를 COCO 사전학습 모델로 자동 다운로드하니, 절대경로로 명시해서 그 폴백을 피함.
+DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'weights', 'best.pt')
 DEFAULT_CONF = 0.4
 DEFAULT_IMG_SIZE = 416  # GPU 없는 CPU 환경 - 해상도 낮춰서 속도 확보
 
