@@ -17,7 +17,7 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(Eigen3 REQUIRED)
-find_package(OsqpEigen REQUIRED)
+#find_package(OsqpEigen REQUIRED)
 find_package(OpenCV REQUIRED)
 
 ## ---- 커스텀 메시지 등록 ----
@@ -31,6 +31,9 @@ add_message_files(
   Detection2DArray.msg    # camera_detection_node -> 카메라 융합 노드 인터페이스
   RecognizedObject.msg    # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
   RecognizedObjectArray.msg
+  LaneLine.msg
+  LaneLineArray.msg
+  LanePixels.msg
 )
 
 ## LocalizationState가 std_msgs/Header를, LidarCluster(Array)가 geometry_msgs(Point/Vector3)를 쓰므로 의존 명시
@@ -52,13 +55,13 @@ include_directories(
 )
 
 # ---- control 레이어: 조향 MPC + 종방향 제어 노드 ----
-add_executable(vehicle_control src/control/vehicle_control.cpp)
+#add_executable(vehicle_control src/control/vehicle_control.cpp)
 # ${PROJECT_NAME}_generate_messages_cpp : 우리 LocalizationState.h가 먼저 생성되도록 보장
-add_dependencies(vehicle_control ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(vehicle_control
-  ${catkin_LIBRARIES}
-  OsqpEigen::OsqpEigen
-)
+#add_dependencies(vehicle_control ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+#target_link_libraries(vehicle_control
+#  ${catkin_LIBRARIES}
+#  OsqpEigen::OsqpEigen
+#)
 
 # ---- control 레이어(대안): 조향 Stanley + 종방향 제어 노드 ----
 # (순수 기하학 제어라 Eigen/OSQP 불필요 - vehicle_control보다 가벼움)
@@ -99,5 +102,9 @@ catkin_install_python(PROGRAMS
   src/perception/traffic_light_yolo.py
   src/perception/traffic_light_decision.py
   src/perception/light_index_locator.py
+  src/perception/lane_binarize.py
+  src/perception/lane_bev.py
+  src/perception/lane_fitting.py
+  src/perception/lane_lines_publisher.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )

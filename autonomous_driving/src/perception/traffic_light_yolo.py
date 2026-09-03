@@ -61,7 +61,13 @@ MIN_VEHICLE_LIGHT_ASPECT_RATIO = 1.15
 # 화살표는 원보다 옆으로 길쭉하고(가로세로비 큼), 원형도(circularity)가 낮음
 ARROW_ASPECT_RATIO_MIN = 1.25   # 가로/세로 비율이 이 값 이상이면 화살표 후보
 ARROW_CIRCULARITY_MAX = 0.72    # 원형도가 이 값 이하면 화살표 후보
-MIN_BLOB_AREA = 6               # 이보다 작은 덩어리는 노이즈로 무시
+MIN_BLOB_AREA = 4               # 이보다 작은 덩어리는 노이즈로 무시 (실측 로그 기준 6->4로 낮춤)
+
+# ---- 위치 기반 교차검증 (MORAI 공식 자료의 "좌/중/우 영역별 판단" 아이디어를 응용) ----
+# 신호등은 항상 빨강=왼쪽, 초록=오른쪽 순서로 배열되므로, 검출된 색 픽셀의
+# 무게중심이 엉뚱한 쪽에 있으면(반사광/오탐 가능성) 인정하지 않음.
+RED_MAX_X_RATIO = 0.55
+GREEN_MIN_X_RATIO = 0.45
 
 # 순간적으로 한두 프레임 놓쳐도(예: 안개 잔여 영향) 바로 NONE으로 안 튀게, 최근 검출값을
 # 잠깐 유지해주는 시간(초). 새로운 색이 검출되면 그 즉시 덮어써지므로, 실제 신호 변경을
@@ -83,6 +89,7 @@ class TrafficLightYolo:
         self._history = []
         self._held_active = []   # 최근에 유효했던 active_colors
         self._held_time = 0.0    # 그 값을 기록한 시각
+        self._arrow_history = []  # 화살표 유무 안정화용 (최근 N프레임 다수결)
         rospy.loginfo("[traffic_light_yolo] started, subscribing to /camera1/image_jpeg/compressed")
 
     def _on_image(self, msg):
@@ -118,7 +125,7 @@ class TrafficLightYolo:
                     continue
 
                 # 색 판단 (동시에 여러 색이 켜져있을 수 있음, 예: 빨간불 + 좌회전 초록 화살표)
-                active_colors = self._classify_colors(crop)
+                active_colors, arrow_debug = self._classify_colors(crop)
 
                 # 교차검증: confidence가 낮은데(LOW_CONF_THRESHOLD~CONF_THRESHOLD 사이)
                 # 색까지 안 잡히면 노이즈일 가능성이 높다고 보고 후보에서 제외.
@@ -131,7 +138,7 @@ class TrafficLightYolo:
 
                 area = w * h
                 center_x = (x1 + x2) / 2.0
-                candidates.append((active_colors, area, center_x, x1, y1, x2, y2, conf))
+                candidates.append((active_colors, area, center_x, x1, y1, x2, y2, conf, arrow_debug))
 
                 label = "+".join(active_colors) if active_colors else "NONE"
                 box_color_bgr = (0, 0, 255) if "RED" in active_colors else \
@@ -148,13 +155,30 @@ class TrafficLightYolo:
             candidates.sort(key=lambda c: -c[1])  # area 내림차순
             chosen = candidates[0]
             active_colors = chosen[0]
+            if chosen[8] is not None:
+                rospy.loginfo_throttle(1.0, "[traffic_light_yolo] SELECTED box arrow_shape: %s", chosen[8])
             # 디버그 화면에 "이게 최종 선택된 박스다"라고 굵은 흰 테두리 + 라벨로 표시
-            _, _, _, cx1, cy1, cx2, cy2, _ = chosen
+            _, _, _, cx1, cy1, cx2, cy2, _, _ = chosen
             cv2.rectangle(debug, (cx1 - 4, cy1 - 4), (cx2 + 4, cy2 + 4), (255, 255, 255), 3)
             cv2.putText(debug, "SELECTED", (cx1 - 4, cy2 + 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         else:
             active_colors = []
+
+        # 화살표 유무는 원/화살표 경계선에서 프레임마다 흔들릴 수 있어서,
+        # 최근 N프레임 다수결로 따로 안정화함 (초록이 꺼지면 히스토리 리셋).
+        if "GREEN" in active_colors:
+            raw_has_arrow = "GREEN_ARROW_LEFT" in active_colors
+            self._arrow_history.append(raw_has_arrow)
+            if len(self._arrow_history) > SMOOTHING_WINDOW:
+                self._arrow_history.pop(0)
+            smoothed_has_arrow = sum(self._arrow_history) > len(self._arrow_history) / 2.0
+            if smoothed_has_arrow and "GREEN_ARROW_LEFT" not in active_colors:
+                active_colors = active_colors + ["GREEN_ARROW_LEFT"]
+            elif not smoothed_has_arrow and "GREEN_ARROW_LEFT" in active_colors:
+                active_colors = [c for c in active_colors if c != "GREEN_ARROW_LEFT"]
+        else:
+            self._arrow_history = []
 
         # 순간적으로 못 잡은 프레임을 메우는 "판단 유지": 이번에 잡혔으면 기억을 갱신하고,
         # 못 잡았어도 HOLD_TIMEOUT_SEC 이내에 잡았던 값이 있으면 그걸로 대체.
@@ -190,16 +214,25 @@ class TrafficLightYolo:
             self.debug_pub.publish(out)
 
     @staticmethod
+    def _lit_centroid_x_ratio(lit_mask, width):
+        """켜진 픽셀들의 가로 무게중심을 박스 폭 대비 비율(0~1)로 반환. 픽셀 없으면 None."""
+        ys, xs = np.where(lit_mask > 0)
+        if len(xs) == 0:
+            return None
+        return float(np.mean(xs)) / float(width)
+
+    @staticmethod
     def _classify_colors(crop):
-        """박스 안에서 켜져있는 색을 전부 찾아서 리스트로 반환한다 (0개, 1개, 여러개 가능).
+        """박스 안에서 켜져있는 색을 전부 찾아서 (active_list, arrow_debug_str) 튜플로 반환한다.
         고정 밝기값 대신, 그 박스 안에서 가장 밝은 픽셀 대비 상대적인 밝기로 판단해서
         장면 전체 밝기(Sunny/Foggy 등)에 흔들리지 않게 한다."""
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         v_channel = hsv[:, :, 2]
+        width = crop.shape[1]
 
         max_v = int(np.max(v_channel))
         if max_v < 30:  # 박스 자체가 거의 새까만 경우 (신호등이 아니거나 너무 멀리 있음)
-            return []
+            return [], None
         v_threshold = max_v * RELATIVE_V_RATIO
 
         bright_mask = (v_channel >= v_threshold).astype(np.uint8) * 255
@@ -212,39 +245,64 @@ class TrafficLightYolo:
 
         active = []
         for name, mask in (("RED", red_mask), ("YELLOW", yellow_mask)):
-            lit_count = int(np.count_nonzero(cv2.bitwise_and(mask, bright_mask)))
-            if lit_count >= MIN_LIT_PIXELS:
-                active.append(name)
+            lit = cv2.bitwise_and(mask, bright_mask)
+            lit_count = int(np.count_nonzero(lit))
+            if lit_count < MIN_LIT_PIXELS:
+                continue
+            if name == "RED":
+                cx_ratio = TrafficLightYolo._lit_centroid_x_ratio(lit, width)
+                if cx_ratio is not None and cx_ratio > RED_MAX_X_RATIO:
+                    continue
+            active.append(name)
 
         # 초록: 켜져있으면 일단 무조건 "GREEN" (모양 상관없이 안정적으로 판단).
         # 그중 화살표 모양이 섞여있으면 "GREEN_ARROW_LEFT"를 추가로 붙임 (둘 다 붙을 수 있음).
+        arrow_debug = None
         lit_green = cv2.bitwise_and(green_mask, bright_mask)
         if int(np.count_nonzero(lit_green)) >= MIN_LIT_PIXELS:
-            active.append("GREEN")
-            if TrafficLightYolo._has_arrow_shape(lit_green):
-                active.append("GREEN_ARROW_LEFT")
+            cx_ratio = TrafficLightYolo._lit_centroid_x_ratio(lit_green, width)
+            if cx_ratio is None or cx_ratio >= GREEN_MIN_X_RATIO:
+                active.append("GREEN")
+                has_arrow, arrow_debug = TrafficLightYolo._has_arrow_shape(lit_green)
+                if has_arrow:
+                    active.append("GREEN_ARROW_LEFT")
 
-        return active
+        return active, arrow_debug
 
     @staticmethod
     def _has_arrow_shape(lit_green_mask):
-        """켜진 초록 덩어리(들) 중에 화살표 모양(길쭉하고 원형도 낮음)이 하나라도 있으면 True."""
+        """켜진 초록 덩어리(들) 중에 화살표 모양(길쭉하고 원형도 낮음)이 하나라도 있으면 True.
+        (found, debug_str) 튜플 반환 - 실제 로그는 호출부에서 SELECTED 박스만 찍음."""
         kernel = np.ones((2, 2), np.uint8)
         cleaned = cv2.morphologyEx(lit_green_mask, cv2.MORPH_CLOSE, kernel)
         contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        valid_contours = []
+        debug_parts = []
         for cnt in contours:
             area = cv2.contourArea(cnt)
             if area < MIN_BLOB_AREA:
+                debug_parts.append("area=%.1f(too_small)" % area)
                 continue
+            valid_contours.append(cnt)
+            x, y, w, h = cv2.boundingRect(cnt)
+            debug_parts.append("area=%.1f wh=%dx%d" % (area, w, h))
+
+        if len(valid_contours) >= 2:
+            return True, "%d blobs (multi-blob) -> found=True" % len(valid_contours)
+
+        found = False
+        for cnt in valid_contours:
+            area = cv2.contourArea(cnt)
             x, y, w, h = cv2.boundingRect(cnt)
             aspect_ratio = w / float(h) if h > 0 else 0
             perimeter = cv2.arcLength(cnt, True)
             circularity = (4 * np.pi * area / (perimeter * perimeter)) if perimeter > 0 else 0
-
             if aspect_ratio >= ARROW_ASPECT_RATIO_MIN or circularity <= ARROW_CIRCULARITY_MAX:
-                return True
-        return False
+                found = True
+
+        debug_str = "%s -> found=%s" % (" | ".join(debug_parts) if debug_parts else "(none)", found)
+        return found, debug_str
 
 
 def main():

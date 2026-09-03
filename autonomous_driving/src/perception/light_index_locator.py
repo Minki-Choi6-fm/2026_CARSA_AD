@@ -10,10 +10,14 @@ light_index_locator.py
 쓰지 않음 (GPS+IMU 기반 EKF 융합 결과인 /odom을 공식 위치 소스로 사용).
 localization_node(EKF)가 먼저 켜져 있어야 /odom이 발행됨.
 
-중복 쌍(같은 정보를 표시하는 신호등 2개, light_index=4)은
-Planning 팀이 정리한 좌표표(경로 위치 기준)로 확정됨:
-  550.6m(C1256W000123)와 609.9m(C1256W000052)는 같은 교차로,
-  둘 다 light_index=4로 매핑됨. (직선거리 52m로 다른 쌍보다 압도적으로 가까움)
+중복 쌍(같은 permit을 가진 신호등 2개, light_index=3)은
+Planning 팀의 permit 표(2026-08) 재확인으로 정정됨:
+  436.8m(C1256W000016)와 550.6m(C1256W000123)가 permit={GREEN, GREEN_ARROW_LEFT}로
+  동일 - 둘 다 light_index=3으로 매핑됨.
+  609.9m(C1256W000052)는 permit={GREEN_ARROW_LEFT}만 허용(GREEN 단독은 정지)이라
+  서로 다른 신호이므로 독립된 light_index=4.
+  (처음엔 550.6m/609.9m가 직선거리 52m로 제일 가까운 쌍이라 같은 교차로로 추측했었으나,
+  permit 표 기준으로는 틀린 추측이었음 - 물리적 거리가 아니라 permit 일치 여부가 기준.)
 
 light_index 1~4의 실제 판단 규칙(permit)은 이 파일이 아니라
 traffic_light_decision.py에 실측으로 검증된 내용 그대로 사용함.
@@ -31,8 +35,12 @@ STOP_LINES = [
     (609.9, "C1256W000052", -12.69, 98.93),
 ]
 
-# 확정됨: 550.6m(C1256W000123)와 609.9m(C1256W000052)가 같은 교차로의 중복 신호등
-DUPLICATE_PAIR = ("C1256W000123", "C1256W000052")
+# 정정됨: 550.6m(C1256W000123)와 609.9m(C1256W000052)는 permit이 서로 달라서
+# 중복이 아니었음. 실제 중복(같은 permit={GREEN, GREEN_ARROW_LEFT})은
+# 436.8m(C1256W000016)와 550.6m(C1256W000123) 쌍임 - 가까운 436.8m(=3번) 하나만
+# 인식하면 됨. 609.9m(C1256W000052)는 permit이 다른({GREEN_ARROW_LEFT}만) 독립된
+# 4번 신호등.
+DUPLICATE_PAIR = ("C1256W000123", "C1256W000016")
 
 # STOP_LINES 순서(경로 위치 오름차순) 기준으로, 중복 쌍을 하나의 light_index로 묶어서
 # 1, 2, 3, 4로 매핑. 중복 쌍이 아닌 지점은 순서대로 번호 매김.
