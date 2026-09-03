@@ -1,0 +1,16 @@
+<launch>
+  <arg name="waypoint_csv"
+       default="$(find autonomous_driving)/path/path_smooth_closed.csv"/>
+
+  <arg name="loop_path" default="true"/>
+
+  <node pkg="autonomous_driving"
+        type="vehicle_control"
+        name="vehicle_control"
+        output="screen">
+
+    <param name="waypoint_csv" value="$(arg waypoint_csv)"/>
+    <param name="loop_path" value="$(arg loop_path)"/>
+
+  </node>
+</launch>
