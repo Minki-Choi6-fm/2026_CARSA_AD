@@ -7,6 +7,17 @@
          전부 띄우는 메인 launch. (예전 MPC 버전 vehicle_control.cpp는
          더 이상 안 쓰므로, 파일명을 이거 하나로 통일함 - 2026-08-14)
 
+       [2026-09-02 추가] sim_rate_estimator 노드 추가.
+         localization_node.cpp의 EgoSpeedPreprocessor 안에 시뮬 배속(r) 보정
+         로직을 흡수시켰는데(구 wheel_speed_scaler.py), 그 로직은 /sim_rate
+         토픽을 구독해서 동작한다. 이 노드가 안 떠 있으면 /sim_rate가 안 와서
+         cpp 안의 보정 코드는 조용히 r=1.0(무보정)으로만 통과한다 - 에러도
+         경고도 없이 그냥 안 먹히니 주의.
+         ⚠️ wheel_speed_scaler.py 는 여기 넣지 않는다. 배속 보정이 이미
+            localization_node.cpp 안에서 끝나기 때문에, 그 노드를 같이 띄우면
+            이미 스케일된 /odom/wheel_speed 를 또 스케일해서 r 이 두 번
+            곱해지는 이중 스케일링 버그가 난다.
+
        사용법:
          roslaunch autonomous_driving autonomous_driving.launch \
            waypoint_csv:=/absolute/path/path_smooth_closed.csv
@@ -14,10 +25,17 @@
          waypoint_csv 기본값이 실제 경로 파일(path_smooth_closed.csv)을
          가리키므로 생략해도 되지만, 다른 경로 쓸 거면 인자로 덮어쓸 것.
          (origin_file은 더 이상 필요 없음 - /odom이 이미 로컬좌표라.)
+
+         배속 보정만 끄고 원인 격리하고 싶으면:
+         roslaunch autonomous_driving autonomous_driving.launch sim_rate:=false
   ============================================================ -->
 
   <arg name="waypoint_csv" default="$(find autonomous_driving)/path/path_smooth_closed.csv"/>
   <arg name="loop_path" default="true"/>
+  <!-- 시뮬 배속(r) 추정+보정 스택을 띄울지. localization_node.cpp 쪽 보정
+       로직 자체는 항상 켜져 있으므로, 이 인자는 sim_rate_estimator 노드만
+       껐다 켰다 한다 (꺼지면 /sim_rate 가 안 와서 자동으로 r=1.0 무보정). -->
+  <arg name="sim_rate" default="true"/>
 
   <!-- === 위치추정 파이프라인 (localization_test.launch와 동일 구성) === -->
 
@@ -57,12 +75,26 @@
     <param name="imu/max_accel_std"         value="2.0"/>
 
     <param name="speed/speed_std"           value="0.2"/>
+    <!-- ★ 2026-09-02 추가 - localization_node.cpp에 흡수된 배속 보정 파라미터.
+         구 wheel_speed_scaler.py의 기본값과 동일하게 맞춰둠. -->
+    <param name="speed/sim_rate_rel_std"        value="0.072"/>
+    <param name="speed/sim_rate_stale_warn_sec" value="5.0"/>
+    <param name="speed/sim_rate_clamp_lo"       value="0.2"/>
+    <param name="speed/sim_rate_clamp_hi"       value="1.5"/>
 
     <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
          자체적으로 경로를 읽어서 하므로 안 씀 - 존재하지 않는 경로로 둬서
          비활성 상태 유지 -->
     <param name="waypoint_csv" value="/tmp/__no_such_path_yet__.csv"/>
   </node>
+
+  <!-- ★ 2026-09-02 추가 - 시뮬 배속(r) 추정. GPS + 속도계 + IMU 로 GT 없이
+       추정해서 /sim_rate 로 발행한다 (다른 팀원 코드, 수정 없이 그대로 사용).
+       패키지명은 이전에 받은 launch 기준으로 "sim_rate"라고 가정했음 -
+       실제 워크스페이스에서 sim_rate_estimator.py가 들어있는 패키지명과
+       다르면 pkg 값만 맞게 고칠 것. -->
+  <node if="$(arg sim_rate)" pkg="autonomous_driving" type="sim_rate_estimator"
+        name="sim_rate_estimator" output="screen"/>
 
   <!-- === Pure Pursuit + PID 제어 (친구 코드 기반, 위치추정만 /odom으로 교체,
        종방향은 물리기반 속도 프로파일 + LongitudinalController) === -->
