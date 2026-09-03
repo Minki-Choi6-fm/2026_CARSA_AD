@@ -79,9 +79,11 @@ class CalibrationCheckNode:
         if msg is None or not msg.objects:
             return
 
+        # global_transform_node.py와 같은 이유로 정확한 메시지 타임스탬프 대신 최신 tf 사용
+        # (2026-08-14 - 파이프라인 지연 때문에 정확한 타임스탬프 조회가 계속 실패했음).
         try:
             tf = self.tf_buffer.lookup_transform(
-                LIDAR_FRAME, msg.header.frame_id, msg.header.stamp,
+                LIDAR_FRAME, msg.header.frame_id, rospy.Time(0),
                 rospy.Duration(TF_TIMEOUT_SEC))
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                 tf2_ros.ExtrapolationException) as e:

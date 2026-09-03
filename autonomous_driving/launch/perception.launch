@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- ============================================================
+       perception.launch
+         localization_test.launch로 base_link/odom이 이미 떠 있다는 전제 하에,
+         인지 파이프라인 노드들을 순서대로(라이다->카메라->융합->전역좌표->
+         트래킹->Object_topic 발행) 한 번에 띄움. calibration_check_node는
+         디버그용 시각화라 기본은 꺼둠(enable_calibration_check:=true로 켤 수 있음).
+
+       사용법:
+         roslaunch autonomous_driving localization_test.launch   (터미널 1)
+         roslaunch autonomous_driving perception.launch          (터미널 2)
+         roslaunch autonomous_driving perception.launch enable_calibration_check:=true
+  ============================================================ -->
+
+  <arg name="enable_calibration_check" default="false"/>
+
+  <node pkg="autonomous_driving" type="lidar_node.py" name="lidar_node" output="screen"/>
+  <node pkg="autonomous_driving" type="camera_detection_node.py" name="camera_detection_node" output="screen"/>
+  <node pkg="autonomous_driving" type="object_fusion_node.py" name="object_fusion_node" output="screen"/>
+  <node pkg="autonomous_driving" type="global_transform_node.py" name="global_transform_node" output="screen"/>
+  <node pkg="autonomous_driving" type="tracking_node.py" name="tracking_node" output="screen"/>
+  <node pkg="autonomous_driving" type="object_topic_node.py" name="object_topic_node" output="screen"/>
+
+  <node if="$(arg enable_calibration_check)" pkg="autonomous_driving" type="calibration_check_node.py"
+        name="calibration_check_node" output="screen"/>
+</launch>
