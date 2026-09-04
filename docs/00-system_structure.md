@@ -37,6 +37,22 @@ autonomous_driving/
 > `src/planning/scripts/` 는 패키지 루트를 `dirname(dirname(__file__))` 로 잡으므로
 > `src/planning/path/` 와 반드시 형제여야 한다.
 
+### 1.1 `src` 만으로는 실행이 안 된다
+
+패키지를 옮기거나 재구성할 때 놓치기 쉬운 부분이다. 아래 다섯 갈래가 `src` 밖에 있고,
+이게 없으면 빌드도 주행도 안 된다.
+
+| 필요한 것 | 위치 | 없으면 |
+| --- | --- | --- |
+| 빌드 설정 | `CMakeLists.txt`, `package.xml`, `autonomous_driving/msg/*.msg` | catkin 이 패키지로 인식 못 함. 메시지 헤더가 없어 컴파일부터 실패 |
+| 노드 기동 | `autonomous_driving/launch/*.launch` (일부만 `src/planning/launch/`) | 노드 여러 개를 순서·파라미터·remap·TF 맞춰 띄울 방법이 없음. **`base_link→lidar` TF 는 launch 에만 정의돼 있고 소스 코드 어디에도 없다** |
+| 런타임 데이터 | `config/*.yaml`(EKF 튜닝), `path/*.csv`(경로), `map/*`(MGeo·차로표) | 빌드는 되지만 갈 경로도, EKF 튜닝값도 없음 |
+| MORAI 연동 패키지 | `udp_bridge/` 전체 — 이 패키지의 `src/` 는 빈 플레이스홀더고 실코드는 `scripts/` 에 있다 | MORAI 와 통신할 방법 자체가 없음 |
+| 배속 보정 패키지 | `sim_rate/` 전체 — 이 패키지는 `src/` 디렉터리가 아예 없다 | 실행은 되지만 GPS 음영·배속 보정이 통째로 빠짐. 6.1 참고 |
+
+즉 `autonomous_driving/src/{control,localization,perception,planning}` 만 떼어가면
+이 다섯 갈래가 전부 함께 빠진다.
+
 ---
 
 ## 2. 전체 데이터 흐름
@@ -309,6 +325,22 @@ flowchart LR
 ## 6. 중복·미사용 정리 (변경 최소화 안)
 
 개발 중 갈라진 것들이다. **지금 동작을 바꾸지 않으면서** 정리하는 순서로 적었다.
+
+### 6.0 항목별 요약 — `src/{control,localization,perception,planning}` 안에서 고쳐지는가
+
+먼저 확인할 것: **아래 문제들을 "src 4개 폴더만 고치면 된다"고 오해하면 안 된다.**
+가장 급한 두 항목(6.1, 6.2)은 다른 패키지의 `launch/`·`config/` 에서 일어난다.
+
+| # | 문제 | 실제로 고칠 위치 | src 4곳 안인가 |
+| --- | --- | --- | --- |
+| 6.1 | 배속 이중 스케일링 | `sim_rate/launch/`, `sim_rate/config/` | **아니오** — 다른 패키지 전체 (`sim_rate` 는 src 자체가 없음) |
+| 6.2 | TF 누락으로 인지가 조용히 멈춤 | `autonomous_driving/launch/` | **아니오** — launch 는 src 와 형제 디렉터리 |
+| 6.3 | config 두 벌 (ekf.yaml, navsat) | `autonomous_driving/config/`, `sim_rate/config/` | **아니오** |
+| 6.4 | `/Object_topic` 생산자 중복 | `src/perception/object_topic_node.py` | **예** |
+| 6.5 | 빌드 안 되는 소스 3개 | 소스 자체는 `src/control/`(예)지만, 살리려면 `CMakeLists.txt`(아니오) 도 고쳐야 함 | 반반 |
+| 6.6 | 전역경로 CSV 두 벌 | 하나는 `src/planning/path/`(예), 하나는 최상위 `autonomous_driving/path/`(아니오) | 반반 |
+| 6.7 | install 규칙 없음 | `CMakeLists.txt` | **아니오** |
+| 6.8 | 낡은 주석 | 대부분 `src/planning/*.cpp,py`(예). `udp_bridge.py` 의 `DEST_IP` 는 그 패키지 자체가 src 개념이 없어 해당 없음 | 대부분 예 |
 
 ### 6.1 [최우선] 배속 보정이 두 번 걸리는 조합
 
