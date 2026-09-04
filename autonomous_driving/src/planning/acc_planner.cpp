@@ -10,11 +10,13 @@
 //       계산은 순수 로직 acc_core.hpp가 담당, 이 노드는 구독/발행 배관만.
 #include <ros/ros.h>
 #include <nav_msgs/Path.h>
+#include <nav_msgs/Odometry.h>
 #include <std_msgs/Float64.h>
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <morai_msgs/ObjectStatusList.h>
 #include <morai_msgs/ObjectStatus.h>
 #include <string>
+#include <algorithm>   // std::max (radius 계산)
 
 #include "planning/acc_core.hpp"
 
@@ -64,6 +66,7 @@ public:
     sub_local_   = nh.subscribe("/local_path",   1, &AccPlanner::localCb,   this);
     sub_lattice_ = nh.subscribe("/lattice_path", 1, &AccPlanner::latticeCb, this);
     sub_ego_     = nh.subscribe("/ego_status",   1, &AccPlanner::egoCb,     this);
+    sub_odom_ = nh.subscribe("/odom", 1, &AccPlanner::odomCb, this);
     sub_obj_     = nh.subscribe("/Object_topic", 1, &AccPlanner::objCb,     this);
     // 발행 토픽. behavior_fsm 이 종방향 단일 권한을 가지므로 기본값은 제약 토픽이다.
     //
@@ -91,10 +94,20 @@ private:
   morai_msgs::ObjectStatusList objs_;
   ros::Time lattice_stamp_;
   bool has_local_ = false, has_ego_ = false, has_obj_ = false;
+  nav_msgs::Odometry odom_;
+  bool has_odom_ = false;
+  ros::Subscriber sub_odom_;
 
 
   void localCb(const nav_msgs::Path::ConstPtr& m)   { local_path_ = *m; has_local_ = true; }
+  // 속도만 쓴다. 위치는 odomCb 에서 받는다 - 대회 규정 채널(9109)은 position 을
+  // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
   void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
+
+  // 위치는 /odom(GPS+IMU 융합)에서 받는다.
+  // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
+  //   바꿔놓은 값이라 실제 주행속도가 아니다. 속도는 계속 /ego_status 에서 받는다.
+  void odomCb(const nav_msgs::Odometry::ConstPtr& m) { odom_ = *m; has_odom_ = true; }
   void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m) { objs_ = *m; has_obj_ = true; }
   void latticeCb(const nav_msgs::Path::ConstPtr& m) { lattice_path_ = *m; lattice_stamp_ = ros::Time::now(); }
 
@@ -112,13 +125,33 @@ private:
   }
 
   // npc_list + obstacle_list → ObjIn (속도 km/h → m/s). 보행자는 제외(behavior FSM 몫).
+  //
+  // 크기 표현은 lattice_planner 의 gatherObstacles 와 "같은 식" 이어야 한다.
+  // 두 모듈이 같은 물체를 다르게 판정하면 2026-09-02 같은 일이 생긴다 - lattice 는
+  // 통과시키는 도로변 가로등을 ACC 만 앞차로 잡아 차가 길 한복판에 섰다.
+  //   ⚠️ 여기를 고치면 lattice_planner.cpp 의 gatherObstacles 도 같이 봐야 한다.
+  //
+  // 2026-09-03: 원 근사(0.5*max(x,y)) 를 방향 있는 상자로 바꿨다. 원은 가드레일의
+  // 길이를 옆으로 부풀려 경로 밖 2.51m 물체를 앞차로 잡았고 차가 멈췄다.
+  // 자세한 이유는 acc_core.hpp 의 lateralHalfExtent 주석 참고.
   std::vector<acc::ObjIn> gatherObjects()
   {
     std::vector<acc::ObjIn> v;
     auto add = [&](const std::vector<morai_msgs::ObjectStatus>& list) {
-      for (const auto& o : list)
-        v.push_back({ {o.position.x, o.position.y},
-                      acc::speedKmhToMps(o.velocity.x, o.velocity.y) });
+      for (const auto& o : list) {
+        acc::ObjIn in;
+        in.pos       = { o.position.x, o.position.y };
+        in.speed_mps = acc::speedKmhToMps(o.velocity.x, o.velocity.y);
+        // size 규약: x=length(주축), y=width(부축). heading 은 도 단위.
+        in.length    = o.size.x;
+        in.width     = o.size.y;
+        in.yaw       = o.heading * M_PI / 180.0;
+        // 인지가 크기를 아주 작게(또는 0으로) 주는 경우 대비. 상자 쪽이 비어 있으면
+        // acc_core 가 radius 로 폴백한다.
+        double r = 0.5 * std::max(o.size.x, o.size.y);
+        in.radius  = (r < 0.3) ? 0.3 : r;
+        v.push_back(in);
+      }
     };
     add(objs_.npc_list);
     add(objs_.obstacle_list);
@@ -134,12 +167,12 @@ private:
     // 안 떠 있으면 ACC 가 아무것도 발행하지 않았다 - 대회에서 perception 이 늦게
     // 뜨면 그동안 종방향 제어가 통째로 비는 셈이다. 객체가 없으면 크루즈 + 곡률
     // 제한만으로 목표속도를 낸다.
-    if (!(has_local_ && has_ego_)) return;
+    if (!(has_local_ && has_ego_ && has_odom_)) return;
 
     std::vector<acc::Vec2> path = followPath();
     if (path.empty()) return;
 
-    acc::Vec2 ego{ego_.position.x, ego_.position.y};
+    acc::Vec2 ego{odom_.pose.pose.position.x, odom_.pose.pose.position.y};
     // /ego_status 의 velocity 는 UDP 원본 그대로라 단위가 km/h 다(브릿지가 변환 안 함).
     // 객체와 똑같이 m/s 로 바꿔야 한다. 안 그러면 실제보다 3.6배 빠른 줄 알고 계산한다.
     double ego_vel = acc::speedKmhToMps(ego_.velocity.x, ego_.velocity.y);  // m/s

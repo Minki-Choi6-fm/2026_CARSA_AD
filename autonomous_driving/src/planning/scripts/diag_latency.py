@@ -40,8 +40,8 @@ diag_latency : localization 파이프라인의 단계별 지연을 재기 위한
   발행하는 노드 이야기다.
 
 사용법
-  rosrun path_tracking diag_latency.py
-  rosrun path_tracking diag_latency.py _tag:=lap1
+  rosrun autonomous_driving diag_latency.py
+  rosrun autonomous_driving diag_latency.py _tag:=lap1
 
   _out_dir : CSV 저장 폴더 (기본은 lib/logdir.py 가 환경 보고 고른다)
   _tag     : 파일명 꼬리표.  lat_<토픽별이름>_<tag>.csv
@@ -211,7 +211,7 @@ class DiagLatency:
             print('  ⚠️ 0줄인 토픽: %s' % ', '.join(dead))
             print('     그 단계가 안 돌고 있다. localization.launch / udp_bridge 확인.')
         print('')
-        print('  다음: rosrun path_tracking analyze_latency.py --tag <tag>')
+        print('  다음: rosrun autonomous_driving analyze_latency.py --tag <tag>')
 
 
 if __name__ == '__main__':
