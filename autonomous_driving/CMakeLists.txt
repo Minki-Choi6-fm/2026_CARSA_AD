@@ -21,7 +21,12 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 find_package(Eigen3 REQUIRED)
-find_package(OsqpEigen REQUIRED)
+# OsqpEigen 을 뺐다 (2026-09-04).
+#   vehicle_control.cpp 는 Eigen 은 쓰지만 OsqpEigen 은 include 조차 하지 않는다.
+#   repo 전체에 osqp 를 쓰는 코드가 없다. 그런데 REQUIRED 라 이 패키지가 없는 PC 는
+#   cmake configure 단계에서 실패해 planning/perception 까지 통째로 못 빌드했다.
+#   팀원이 도커가 아니라 로컬에서 돌리므로 그대로 두면 아무도 빌드를 못 한다.
+#   MPC 로 다시 갈 때 되살릴 것:  find_package(OsqpEigen REQUIRED)
 find_package(OpenCV REQUIRED)
 
 ## ---- 커스텀 메시지 등록 ----
@@ -62,7 +67,6 @@ add_executable(vehicle_control src/control/vehicle_control.cpp)
 add_dependencies(vehicle_control ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(vehicle_control
   ${catkin_LIBRARIES}
-  OsqpEigen::OsqpEigen
 )
 
 # ---- control 레이어(대안): 조향 Stanley + 종방향 제어 노드 ----
