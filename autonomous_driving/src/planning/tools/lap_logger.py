@@ -27,14 +27,20 @@ CTE 가 작은데도 실선을 밟는다면 경로 쪽을 의심해야 한다.
   _limit     : 위험 판정 기준 [m] (기본 0.654 = 차로 3.2m - 차폭 1.892m 의 편도 여유)
 """
 import os
+import sys
 import csv
 
 import rospy
 from morai_msgs.msg import EgoVehicleStatus
 
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from lib.point import Point
 from lib.vehicle_state import VehicleState
 from lib.path_manager import PathManager
+from lib.pkg_paths import global_path_csv
 
 LOCAL_PATH_SIZE, IS_CLOSED_PATH = 140, False
 LOG_HZ = 10.0
@@ -42,8 +48,9 @@ LOG_HZ = 10.0
 
 class LapLogger:
     def __init__(self):
-        pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        csv_path = os.path.join(pkg, 'path', 'path_smooth.csv')
+        # path_tracker.py/vehicle_control.cpp와 같은 공식 배포 경로(path_smooth_closed.csv)
+        # 하나로 통일 (2026-09-05) - 다른 경로로 재면 CTE가 실제 주행 기준과 어긋난다.
+        csv_path = global_path_csv(__file__)
 
         self.path = []
         with open(csv_path) as f:

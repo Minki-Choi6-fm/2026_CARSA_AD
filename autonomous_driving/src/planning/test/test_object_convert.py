@@ -10,9 +10,11 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from autonomous_driving.msg import RecognizedObject, RecognizedObjectArray
+from morai_msgs.msg import RecognizedObject, RecognizedObjectArray
 from lib.object_convert import (MAX_STATIC_LENGTH_M, MAX_STATIC_WIDTH_M,
                                 empty_object_status_list, is_plausible_static,
                                 to_object_status_list)

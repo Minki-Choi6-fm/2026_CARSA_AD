@@ -13,6 +13,7 @@ RViz 확인용:  /global_path (전체 경로),  /local_path (지금 따라가는
 ※ 조향 정밀 튜닝(lfd, 게인 등)은 control팀 몫. 여기선 "경로 잘 따라가나" 확인용.
 """
 import os
+import sys
 import csv
 import time
 import signal
@@ -24,10 +25,16 @@ from nav_msgs.msg import Path, Odometry
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Float64
 
+# lib/ 는 이 파일(planning/nodes/)의 부모(planning/) 밑에 있다 (2026-09-05,
+# planning/scripts/ 를 nodes/tools/test/path_archive 로 재분류하며 lib 도
+# planning/ 바로 밑으로 옮김) - 그래서 한 단계 위 디렉터리를 sys.path 에 넣는다.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from lib.point import Point
 from lib.vehicle_state import VehicleState
 from lib.path_manager import PathManager
 from lib.pure_pursuit import PurePursuit
+from lib.pkg_paths import global_path_csv
 
 # ---- 파라미터 (control팀이 나중에 조정할 값들) ----
 TARGET_SPEED_KMH = 20.0     # 검증용 (더 올리려면 이 값만 키우기)
@@ -97,13 +104,16 @@ MAX_CTE          = 6.0      # 경로 이탈 한계 [m]. 넘으면 정지.
 
 class PathTracker:
     def __init__(self):
-        # 1) path.csv 로드
-        pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        # 스무딩된 경로(path_smooth.csv)가 있으면 그걸 우선 사용
-        smooth_path = os.path.join(pkg_dir, 'path', 'path_smooth.csv')
-        raw_path = os.path.join(pkg_dir, 'path', 'path.csv')
-        csv_path = smooth_path if os.path.exists(smooth_path) else raw_path
-        rospy.loginfo('[path_tracker] 경로 파일: %s', os.path.basename(csv_path))
+        # 1) 전역경로 로드
+        # path/path_smooth_closed.csv(대회 공식 배포 경로, 폐루프) 하나로 통일한다
+        # (2026-09-05). 예전엔 이 노드만 src/planning/path/path_smooth.csv(손기록
+        # 시절 경로)를 따로 봤는데, vehicle_control.cpp가 보는 공식 경로와 최대
+        # 0.24m 어긋나 있었다. controller:=external 조합에서도 이 노드가 여전히
+        # /local_path(lattice_planner·acc_planner의 판단 기준)를 공급하므로,
+        # "회피/ACC가 보는 경로"와 "차가 실제로 따라가는 경로"가 서로 달라
+        # 코너에서 그 차이가 눈에 띄게 벌어지는 원인이었다.
+        csv_path = global_path_csv(__file__)
+        rospy.loginfo('[path_tracker] 경로 파일: %s', csv_path)
         self.path = self._load_path(csv_path)
         if len(self.path) < LOCAL_PATH_SIZE:
             rospy.logwarn('waypoint가 %d개뿐. LOCAL_PATH_SIZE보다 적음', len(self.path))

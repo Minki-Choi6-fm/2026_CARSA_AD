@@ -33,6 +33,10 @@ publish_acceleration: false
 # 별도 확인 필요 - 없어도 이 옵션 자체는 안전하며, 늦게 도착하는 데이터를
 # 버리지 않고 재처리하게 해주는 것뿐이라 부작용 없음.)
 smooth_lagged_data: true
+# sim_rate 패키지 config에서 이관 (2026-08-27, 패키지 통합). 되감기 폭(gps_lag_sec=0.30)
+# 보다 커야 한다 - smooth_lagged_data가 켜져 있어도 EKF가 들고 있는 과거 상태 버퍼
+# 길이가 이보다 짧으면 되감기 자체를 못 한다.
+history_length: 0.5
 
 map_frame: map
 odom_frame: odom
@@ -55,7 +59,10 @@ imu0_config: [false, false, false,   # x,y,z position (IMU는 위치 정보 없�
               false, false, true,    # roll,pitch,yaw orientation - yaw만 신뢰
               false, false, false,   # x,y,z velocity
               false, false, true,    # roll,pitch,yaw velocity - angular_velocity.z(요레이트)
-              true,  true,  false]   # x,y,z acceleration - linear_acceleration.x,y(종횡가속도)
+              false, false, false]   # x,y,z acceleration - 꺼둠 (sim_rate 패키지 config에서
+              # 이관, 2026-08-29). IMU 가속도는 "시뮬 1초당 m/s^2"인데 EKF는 벽시계 dt로
+              # 적분해서 이 경로도 위치 과전진의 원인이 됨. 속도는 이미 odom1(속도계 실측)이
+              # 주고 있어 이 경로의 값어치가 낮음 - 되돌리려면 [true, true, false]로.
 imu0_differential: false
 imu0_relative: false
 imu0_queue_size: 10
@@ -82,8 +89,10 @@ odom0_queue_size: 10
 odom1: /odom/wheel_speed
 odom1_config: [false, false, false,
                false, false, false,
-               true,  true,  false,  # vx(종방향)+vy(횡방향/슬립각) - 조향각 클수록
-               # 오차가 커지는 실측 패턴 확인돼서 vy(슬립각)도 같이 융합
+               true,  false, false,  # vx(종방향)만 사용. vy(횡방향/슬립각)는 꺼둠
+               # (sim_rate 패키지 config에서 이관, 2026-08-29). vy는 EgoSpeedPreprocessor가
+               # (ay - vx*yaw_rate)를 적분해 만든 추정치라 편향이 있음 - 실측으로 꺼보니
+               # 횡 RMS 0.99m -> 0.10m 로 개선됨. 되돌리려면 [true, true, false]로.
                false, false, false,
                false, false, false]
 odom1_differential: false
