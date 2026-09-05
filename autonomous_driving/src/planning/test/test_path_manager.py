@@ -3,8 +3,8 @@
 """
 test_path_manager : 최근접 waypoint 탐색이 자기겹침 구간에서 안 튀는지 검증.
 ------------------------------------------------------------------
-실제 path_smooth.csv 위를 차가 순서대로 지나간다고 가정하고,
-매 지점에서 PathManager 가 고른 인덱스가 맞는지 본다.
+실제 path_smooth_closed.csv(공식 배포 경로) 위를 차가 순서대로 지나간다고
+가정하고, 매 지점에서 PathManager 가 고른 인덱스가 맞는지 본다.
 
 옛 방식(전역 최근접)과 새 방식(직전 인덱스 주변 탐색)을 나란히 비교한다.
 실행:  python3 test_path_manager.py   (ROS 불필요)
@@ -14,21 +14,22 @@ import csv
 import sys
 from math import hypot, atan2
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lib.point import Point
 from lib.vehicle_state import VehicleState
 from lib.path_manager import PathManager
+from lib.pkg_paths import global_path_csv
 
 LOCAL_PATH_SIZE = 50
 LATERAL_OFFSET = 1.0        # 차가 경로 중앙에서 이만큼 벗어난 채 주행한다고 가정 [m]
 
 
 def load_path():
-    path_dir = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'path')
     pts = []
-    with open(os.path.join(path_dir, 'path_smooth.csv')) as f:
+    with open(global_path_csv(__file__)) as f:
         r = csv.reader(f)
         next(r)
         for row in r:

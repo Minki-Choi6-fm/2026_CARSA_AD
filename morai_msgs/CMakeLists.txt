@@ -100,6 +100,16 @@ find_package(catkin REQUIRED COMPONENTS
    ShipState.msg
    ShipCtrlCmd.msg
    ManipulatorControl.msg
+   # ---- autonomous_driving 팀 자체 인지 메시지 (2026-09-05 이관) ----
+   # 원래 autonomous_driving/msg/ 에 있었다. MORAI 공식 메시지는 아니고 이 팀의
+   # perception 파이프라인 내부 인터페이스지만, "우리 메시지끼리 모아둔다"는
+   # 방침에 따라 여기로 옮겼다.
+   Detection2D.msg          # camera_detection_node(YOLO) 2D 탐지 결과 하나
+   Detection2DArray.msg     # camera_detection_node -> 카메라 융합 노드 인터페이스
+   LidarCluster.msg         # lidar_node 클러스터링 결과 하나
+   LidarClusterArray.msg    # lidar_node -> 카메라 융합 노드 인터페이스
+   RecognizedObject.msg     # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
+   RecognizedObjectArray.msg
  )
 
  add_service_files(

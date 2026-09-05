@@ -9,7 +9,7 @@ import rospy
 import tf2_ros
 import tf2_geometry_msgs  # noqa: F401 - PointStamped용 do_transform_point 등록
 from geometry_msgs.msg import PointStamped
-from autonomous_driving.msg import RecognizedObjectArray
+from morai_msgs.msg import RecognizedObjectArray
 
 TARGET_FRAME = 'odom'
 TF_TIMEOUT_SEC = 0.1

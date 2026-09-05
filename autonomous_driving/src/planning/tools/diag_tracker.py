@@ -4,16 +4,23 @@
 diag_tracker : path_tracker 와 똑같이 계산하되 /ctrl_cmd 는 발행하지 않는 진단 노드.
 어디서 어긋나는지(최근접 인덱스, 경로까지 거리, 조향 목표점)를 찍어본다.
 """
-import os, csv
+import os
+import sys
+import csv
 from math import hypot, radians, degrees, atan2, sin, cos
 
 import rospy
 from morai_msgs.msg import EgoVehicleStatus
 
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from lib.point import Point
 from lib.vehicle_state import VehicleState
 from lib.path_manager import PathManager
 from lib.pure_pursuit import PurePursuit
+from lib.pkg_paths import global_path_csv
 
 # path_tracker.py 와 같은 값을 써야 진단이 의미가 있다 (LFD_GAIN 0.7 -> 0.5 반영)
 WHEELBASE, LFD_GAIN, MIN_LFD, MAX_LFD = 3.0, 0.5, 4.0, 20.0
@@ -22,8 +29,8 @@ LOCAL_PATH_SIZE, IS_CLOSED_PATH = 140, False
 
 class Diag:
     def __init__(self):
-        pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        csv_path = os.path.join(pkg, 'path', 'path_smooth.csv')
+        # path_tracker.py와 같은 공식 배포 경로(path_smooth_closed.csv) 사용 (2026-09-05)
+        csv_path = global_path_csv(__file__)
         self.path = []
         with open(csv_path) as f:
             r = csv.reader(f); next(r)

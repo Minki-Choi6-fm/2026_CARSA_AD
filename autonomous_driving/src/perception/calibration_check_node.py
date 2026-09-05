@@ -15,7 +15,7 @@ import tf2_ros
 import tf2_geometry_msgs  # noqa: F401 - PointStamped용 do_transform_point 등록
 from geometry_msgs.msg import PointStamped
 from sensor_msgs.msg import CompressedImage
-from autonomous_driving.msg import RecognizedObjectArray, Detection2DArray
+from morai_msgs.msg import RecognizedObjectArray, Detection2DArray
 
 import calibration
 

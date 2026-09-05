@@ -9,12 +9,11 @@ find_package(catkin REQUIRED COMPONENTS
   geometry_msgs
   nav_msgs
   morai_msgs
-  message_generation
   cv_bridge
   tf
   # ---- planning(src/planning) 이 추가로 쓰는 것들 ----
   rospy                 # path_tracker.py 등 python 노드
-  roslib                # mock_lead_vehicle.cpp 의 ros::package::getPath
+  roslib                # lattice_planner.cpp(lane_table.csv)/vehicle_control.cpp(waypoint_csv 기본값)의 ros::package::getPath
   visualization_msgs    # object_viz.cpp 의 MarkerArray
 )
 find_package(Eigen3 REQUIRED)
@@ -25,27 +24,16 @@ find_package(Eigen3 REQUIRED)
 #   팀원이 도커가 아니라 로컬에서 돌리므로 그대로 두면 아무도 빌드를 못 한다.
 #   MPC 로 다시 갈 때 되살릴 것:  find_package(OsqpEigen REQUIRED)
 find_package(OpenCV REQUIRED)
-## ---- 커스텀 메시지 등록 ----
-add_message_files(
-  FILES
-  LocalizationState.msg   # localization_node -> vehicle_control 인터페이스
-  # LaneState.msg          # lane_detection_node -> vehicle_control 인터페이스 (TODO: msg 파일 아직 로컬에 없음, 받으면 주석 해제)
-  LidarCluster.msg        # lidar_node 클러스터링 결과 하나
-  LidarClusterArray.msg   # lidar_node -> 카메라 융합 노드 인터페이스
-  Detection2D.msg         # camera_detection_node(YOLO) 2D 탐지 결과 하나
-  Detection2DArray.msg    # camera_detection_node -> 카메라 융합 노드 인터페이스
-  RecognizedObject.msg    # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
-  RecognizedObjectArray.msg
-)
-## LocalizationState가 std_msgs/Header를, LidarCluster(Array)가 geometry_msgs(Point/Vector3)를 쓰므로 의존 명시
-generate_messages(
-  DEPENDENCIES
-  std_msgs
-  geometry_msgs
-)
+## ---- 커스텀 메시지 (2026-09-05 이관) ----
+## 예전엔 여기서 LocalizationState/LidarCluster(Array)/Detection2D(Array)/
+## RecognizedObject(Array) 를 이 패키지 자체 메시지로 등록했다. LocalizationState는
+## 실제로 쓰는 곳이 없어(발행/구독 코드가 이미 삭제된 죽은 메시지) 통째로 지웠고,
+## 나머지 6개는 "우리 메시지끼리 모아둔다" 방침에 따라 morai_msgs/msg/ 로 옮겼다
+## (morai_msgs 는 이미 의존 중이라 이 패키지가 message_generation/message_runtime을
+## 직접 가질 필요가 없어졌다 - morai_msgs 가 export 하는 걸 그대로 받는다).
 catkin_package(
   CATKIN_DEPENDS roscpp rospy roslib std_msgs sensor_msgs geometry_msgs nav_msgs
-                 visualization_msgs morai_msgs message_runtime cv_bridge tf
+                 visualization_msgs morai_msgs cv_bridge tf
 )
 include_directories(
   ${catkin_INCLUDE_DIRS}
@@ -55,7 +43,6 @@ include_directories(
 )
 # ---- control 레이어: 조향 MPC + 종방향 제어 노드 ----
 add_executable(vehicle_control src/control/vehicle_control.cpp)
-# ${PROJECT_NAME}_generate_messages_cpp : 우리 LocalizationState.h가 먼저 생성되도록 보장
 add_dependencies(vehicle_control ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(vehicle_control
   ${catkin_LIBRARIES}
@@ -73,12 +60,6 @@ target_link_libraries(vehicle_control
 add_executable(localization_node src/localization/localization_node.cpp)
 add_dependencies(localization_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(localization_node
-  ${catkin_LIBRARIES}
-)
-# ---- localization 레이어: GPS 기반 waypoint 기록 노드 (기존 유지) ----
-add_executable(waypoint_recorder_node src/localization/waypoint_recorder_node.cpp)
-add_dependencies(waypoint_recorder_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(waypoint_recorder_node
   ${catkin_LIBRARIES}
 )
 # ---- localization 레이어: 시뮬 배속(r) 추정 노드 (원래 팀원 파이썬 노드를 C++로 이식,
@@ -109,11 +90,14 @@ target_link_libraries(sim_rate_estimator
 # 패키지 안에 패키지를 중첩하면 조용히 무시된다.
 #
 # 디렉터리 규칙 - 바꾸면 경로 로딩이 깨진다:
-#   src/planning/scripts/  python 노드. 패키지 루트를 dirname(dirname(__file__))
-#                          으로 잡으므로 path/ 와 반드시 형제여야 한다.
-#   src/planning/path/     전역경로 CSV
-#   src/planning/map/      MGeo (link_set/node_set/global_info)
+#   src/planning/nodes/         실제 rosrun/roslaunch 되는 python 노드
+#   src/planning/tools/         진단/분석용 python 스크립트 (launch에는 안 걸림)
+#   src/planning/test/          C++ gtest + ROS 없이 도는 python 단위테스트
+#   src/planning/lib/           위 python 들이 공유하는 순수 로직 모듈. nodes/tools/test
+#                               의 스크립트가 dirname(dirname(__file__)) 로 이 폴더를
+#                               찾으므로, 넷 다 반드시 planning/ 바로 밑 형제여야 한다.
 #   src/planning/include/planning/  순수 로직 헤더(gtest 대상)
+#   (2026-09-05: 원래 여기 있던 launch/ 는 autonomous_driving/launch/ 로 통합됐다)
 # =====================================================================
 include_directories(src/planning/include)
 
@@ -136,10 +120,6 @@ target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
 add_executable(acc_planner src/planning/acc_planner.cpp)
 add_dependencies(acc_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(acc_planner ${catkin_LIBRARIES})
-
-add_executable(mock_lead_vehicle src/planning/mock_lead_vehicle.cpp)
-add_dependencies(mock_lead_vehicle ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(mock_lead_vehicle ${catkin_LIBRARIES})
 
 ## ---- planning 순수 로직 단위테스트 (catkin_make run_tests 로 실행) ----
 ## catkin_add_gtest 는 이 catkin 버전 기준 core gtest 만 링크하고 gtest_main

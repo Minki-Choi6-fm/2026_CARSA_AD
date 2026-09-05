@@ -3,9 +3,9 @@
   <!-- ============================================================
        localization_test.launch
          위치추정 파이프라인만 따로 켜서 /odom이 잘 나오는지 테스트할 때 쓰는
-         launch. vehicle_control/lane_detection_node/경로기록(waypoint_recorder_node)
-         전부 빼고, GPS/IMU 전처리 + navsat_transform_node + ekf_localization_node만
-         띄움 - /odom 발행까지만 확인하는 용도.
+         launch. vehicle_control/lane_detection_node 전부 빼고, GPS/IMU 전처리 +
+         navsat_transform_node + ekf_localization_node만 띄움 - /odom 발행까지만
+         확인하는 용도.
 
          localization_node의 waypoint_csv는 존재하지 않는 경로를 기본값으로 줘서
          (경로 로드 실패해도 안 죽고 GPS/IMU 전처리+/odom은 계속 돌아감) 경로추종

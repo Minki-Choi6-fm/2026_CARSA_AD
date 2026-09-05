@@ -6,7 +6,7 @@ from sensor_msgs.msg import PointCloud2, Imu
 from geometry_msgs.msg import Point, Vector3
 from visualization_msgs.msg import Marker, MarkerArray
 from sklearn.cluster import DBSCAN
-from autonomous_driving.msg import LidarCluster, LidarClusterArray
+from morai_msgs.msg import LidarCluster, LidarClusterArray
 
 # ---- ROI crop (라이다 좌표계 기준, m) ----
 # x=전방, y=좌측(+)/우측(-), z=위 (REP-103 오른손좌표계 표준, udp_bridge.py에서 2026-08-05

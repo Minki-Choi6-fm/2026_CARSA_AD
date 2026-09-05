@@ -1,4 +1,5 @@
 #include <ros/ros.h>
+#include <ros/package.h>
 
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
@@ -37,6 +38,11 @@ struct PathPoint
     // - : 우회전
     // 0에 가까움 : 직선
     double signed_kappa = 0.0;
+
+    // 곡률 기반 연속 속도 프로파일에서 계산된 이 지점의 목표속도 [m/s]
+    // (computeVelocityProfile() 참고 - 기존 SHARP/CURVE 2단계 하드코딩(18.0)을
+    //  대체하는, 곡률에 비례해 연속적으로 정해지는 값)
+    double target_v = 0.0;
 };
 
 // ============================================================================
@@ -82,7 +88,57 @@ public:
         pnh_.param<double>(
             "reference_speed_kph",
             reference_speed_kph_,
-            55.0);
+            25.0);
+
+        // --------------------------------------------------------------------
+        // 속도 상한 (2026-09-03 planning 추가)
+        //
+        // 왜 reference_speed_kph 를 낮추는 것으로는 안 되는가:
+        //   곡률 구간별 목표속도(15 / 43 / reference)가 하드코딩돼 있어서,
+        //   reference 만 40 으로 낮추면 곡선 구간(43)이 직선(40)보다 빨라진다.
+        //   그래서 구간 판정이 끝난 "최종 목표속도" 에 상한을 씌운다.
+        //
+        // 이 상한은 FSM(/target_velocity)보다도 위에 있다. planning 이 무엇을
+        // 요구하든 이 값을 넘지 않는다 - 검증 단계에서 차를 천천히 돌리기 위한
+        // 안전장치다.
+        // --------------------------------------------------------------------
+        pnh_.param<double>(
+            "max_speed_kph",
+            max_speed_kph_,
+            25.0);
+
+        max_speed_mps_ =
+            max_speed_kph_ / 3.6;
+
+        // --------------------------------------------------------------------
+        // 곡률 기반 연속 속도 프로파일 파라미터 (2026-09-05 추가)
+        //
+        // 기존에는 SHARP/CURVE 구간이면 무조건 18.0km/h 고정이었음 - 곡률이
+        // 살짝만 넘어도, 아주 심하게 굽어도 똑같이 18km/h로 취급됨. 대신
+        // "곡률에 정확히 비례해서 연속적으로" 속도를 정하는 방식으로 교체함
+        // (v = sqrt(횡가속도한계/곡률), 코너 진입 전 미리 감속하는 backward
+        // pass까지 포함) - 예전에 다른 프로젝트에서 실측 검증했던 것과 동일한
+        // 방식. computeVelocityProfile()에서 사용.
+        // --------------------------------------------------------------------
+        pnh_.param<double>(
+            "max_lateral_accel",
+            max_lateral_accel_,
+            1.8);
+
+        pnh_.param<double>(
+            "min_speed_kph",
+            min_speed_kph_,
+            10.0);
+
+        pnh_.param<double>(
+            "profile_max_decel",
+            profile_max_decel_,
+            2.5);
+
+        pnh_.param<double>(
+            "profile_max_accel",
+            profile_max_accel_,
+            1.5);
 
         // ====================================================================
         // 3. Pure Pursuit Parameters
@@ -240,10 +296,16 @@ public:
 
         std::string csv_path;
 
+        // 기본값은 /root/catkin_ws/... 로 박혀 있었다(도커에서 root로 개발하던
+        // 시절 흔적, 2026-09-06 정리) - 유저 계정으로 돌리면 존재하지 않는
+        // 경로라 launch 없이 rosrun만 하면 바로 ROS_FATAL로 죽었다.
+        // ros::package::getPath 로 패키지 위치를 런타임에 구하면 계정/설치
+        // 위치가 달라도 항상 맞는 기본값이 된다.
         pnh_.param<std::string>(
             "waypoint_csv",
             csv_path,
-            "/root/catkin_ws/src/autonomous_driving/path/path_smooth_closed.csv");
+            ros::package::getPath("autonomous_driving") +
+                "/path/path_smooth_closed.csv");
 
         if (!loadPath(csv_path))
         {
@@ -256,16 +318,20 @@ public:
         }
         // waypoint 전체의 경로 곡률 계산
         calculatePathCurvature();
+        // 곡률 기반 연속 속도 프로파일 계산 (SHARP/CURVE 18.0 고정 대체)
+        computeVelocityProfile();
         // ====================================================================
         // CSV Logging
         // ====================================================================
 
         std::string log_path;
 
+        // 마찬가지로 /root/... 흔적 정리 (2026-09-06). /tmp 는 계정과 무관하게
+        // 항상 쓸 수 있어서 launch 인자를 안 넘기고 rosrun만 해도 안전하다.
         pnh_.param<std::string>(
             "log_csv_path",
             log_path,
-            "/root/catkin_ws/basic_controller_log.csv");
+            "/tmp/vehicle_control_log.csv");
 
         csv_log_.open(log_path);
 
@@ -373,6 +439,10 @@ public:
         ROS_INFO("======================================================");
 
         ROS_INFO(
+            "[SPEED] max_speed_kph=%.1f (hard cap above curvature profile and FSM)",
+            max_speed_kph_);
+
+        ROS_INFO(
             "Waypoint count       : %zu",
             path_.size());
 
@@ -452,6 +522,16 @@ private:
     // ========================================================================
 
     double reference_speed_kph_;
+
+    // 최종 목표속도의 절대 상한. 곡률 프로파일과 FSM 요구를 모두 덮는다.
+    double max_speed_kph_;
+    double max_speed_mps_;
+
+    // 곡률 기반 연속 속도 프로파일 파라미터
+    double max_lateral_accel_;
+    double min_speed_kph_;
+    double profile_max_decel_;
+    double profile_max_accel_;
 
     // ========================================================================
     // Pure Pursuit Parameters
@@ -677,7 +757,7 @@ private:
         return true;
     }
     // ========================================================================
-    // 경로 곡률 계산
+    // 경로 곡률 계산 (공용 구현)
     //
     // 연속된 3개의 waypoint를 이용해서
     // 각 waypoint의 부호 있는 곡률을 계산한다.
@@ -687,34 +767,43 @@ private:
     // signed_kappa ≈ 0 : 직선
     //
     // 단위 : [1/m]
+    //
+    // (2026-09-06 정리: 원본경로(path_)/lattice 회피경로(lattice_path_)용으로
+    //  따로 있던 거의 동일한 두 구현 - calculatePathCurvature / calculateLatticeCurvature
+    //  각각의 본문 - 을 이 함수 하나로 합쳤다. 두 곳이 각자 곡률식을 고치다
+    //  한쪽만 놓치는 사고를 막기 위함 - 대상 벡터만 인자로 받는다.)
     // ========================================================================
 
-    void calculatePathCurvature()
+    static void calculateCurvature(
+        std::vector<PathPoint> &points)
     {
         // 최소 3개의 waypoint가 있어야 곡률 계산 가능
-        if (path_.size() < 3)
+        if (points.size() < 3)
         {
             return;
         }
 
         // 첫 번째 점과 마지막 점은
         // 양쪽 점을 모두 사용할 수 없으므로 일단 0으로 설정
-        path_.front().signed_kappa = 0.0;
-        path_.back().signed_kappa = 0.0;
+        points.front().raw_kappa = 0.0;
+        points.front().signed_kappa = 0.0;
 
-        for (size_t i = 1; i + 1 < path_.size(); ++i)
+        points.back().raw_kappa = 0.0;
+        points.back().signed_kappa = 0.0;
+
+        for (size_t i = 1; i + 1 < points.size(); ++i)
         {
             // 이전 waypoint
-            const double x1 = path_[i - 1].x;
-            const double y1 = path_[i - 1].y;
+            const double x1 = points[i - 1].x;
+            const double y1 = points[i - 1].y;
 
             // 현재 waypoint
-            const double x2 = path_[i].x;
-            const double y2 = path_[i].y;
+            const double x2 = points[i].x;
+            const double y2 = points[i].y;
 
             // 다음 waypoint
-            const double x3 = path_[i + 1].x;
-            const double y3 = path_[i + 1].y;
+            const double x3 = points[i + 1].x;
+            const double y3 = points[i + 1].y;
 
             // 이전 점 -> 현재 점 벡터
             const double dx1 = x2 - x1;
@@ -733,7 +822,8 @@ private:
             // 0으로 나누는 문제 방지
             if (a < 1e-6 || b < 1e-6 || c < 1e-6)
             {
-                path_[i].signed_kappa = 0.0;
+                points[i].raw_kappa = 0.0;
+                points[i].signed_kappa = 0.0;
                 continue;
             }
 
@@ -744,24 +834,24 @@ private:
                 dy1 * dx2;
 
             // 세 점을 지나는 원을 이용한 signed curvature 계산
-            path_[i].raw_kappa =
+            const double kappa =
                 2.0 * cross /
                 (a * b * c);
 
-            // 처음에는 원본 곡률을 그대로 복사
-            path_[i].signed_kappa =
-                path_[i].raw_kappa;
+            points[i].raw_kappa = kappa;
+            points[i].signed_kappa = kappa;
         }
+
         const int window_radius = 5;
 
-        std::vector<double> original_kappa(path_.size());
+        std::vector<double> original_kappa(points.size());
 
-        for (size_t i = 0; i < path_.size(); ++i)
+        for (size_t i = 0; i < points.size(); ++i)
         {
-            original_kappa[i] = path_[i].signed_kappa;
+            original_kappa[i] = points[i].signed_kappa;
         }
 
-        for (size_t i = 0; i < path_.size(); ++i)
+        for (size_t i = 0; i < points.size(); ++i)
         {
             double sum = 0.0;
             int count = 0;
@@ -773,7 +863,7 @@ private:
 
             const int end_idx =
                 std::min(
-                    static_cast<int>(path_.size()) - 1,
+                    static_cast<int>(points.size()) - 1,
                     static_cast<int>(i) + window_radius);
 
             for (int j = start_idx; j <= end_idx; ++j)
@@ -784,11 +874,116 @@ private:
 
             if (count > 0)
             {
-                path_[i].signed_kappa =
+                points[i].signed_kappa =
                     sum / static_cast<double>(count);
             }
         }
+    }
+
+    // path_ 용 진입점 (생성자에서 1회 호출) - 실제 계산은 calculateCurvature 공유.
+    void calculatePathCurvature()
+    {
+        calculateCurvature(path_);
         ROS_INFO("[PATH] 경로 곡률 계산 완료.");
+    }
+
+    // ========================================================================
+    // 곡률 기반 연속 속도 프로파일 (2026-09-05 추가)
+    //
+    // 기존 SHARP/CURVE -> 18.0km/h 고정 방식을, 곡률 크기에 정확히 비례하는
+    // 연속 속도로 대체함. 예전에 다른 프로젝트(MATLAB/C++ 양쪽)에서 실측
+    // 검증했던 것과 동일한 3단계 방식:
+    //   1) 각 점의 곡률 기반 순간 최대속도: v = sqrt(횡가속도한계 / |kappa|)
+    //   2) Backward pass: 코너 진입 전 미리 감속할 거리 확보(뒤에서부터 역산)
+    //   3) Forward pass: 코너 탈출 후 급가속 방지
+    //
+    // 경로가 폐루프(closed loop)라는 전제로 인덱스를 순환(mod) 처리함 - 지금
+    // 쓰는 path_smooth_closed.csv가 실제로 폐루프임을 이미 확인했음.
+    // ========================================================================
+
+    void computeVelocityProfile()
+    {
+        const size_t n = path_.size();
+
+        if (n < 3)
+        {
+            return;
+        }
+
+        // 점 사이 거리(ds) 미리 계산 (i -> i+1, 마지막 점은 첫 점으로 순환)
+        std::vector<double> ds(n);
+
+        for (size_t i = 0; i < n; ++i)
+        {
+            const size_t next = (i + 1) % n;
+
+            ds[i] = std::hypot(
+                path_[next].x - path_[i].x,
+                path_[next].y - path_[i].y);
+        }
+
+        const double v_min_mps = min_speed_kph_ / 3.6;
+        const double v_max_mps = max_speed_kph_ / 3.6;
+
+        // 1) 곡률 기반 순간 최대속도
+        for (size_t i = 0; i < n; ++i)
+        {
+            const double kappa = std::abs(path_[i].signed_kappa);
+
+            double v_curve = v_max_mps;
+
+            if (kappa > 1e-4)
+            {
+                v_curve = std::sqrt(max_lateral_accel_ / kappa);
+            }
+
+            path_[i].target_v =
+                clampValue(v_curve, v_min_mps, v_max_mps);
+        }
+
+        // 2) Backward pass: 코너 진입 전 사전 감속 (폐루프라 2바퀴 돌려서 수렴)
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            for (int i = static_cast<int>(n) - 1; i >= 0; --i)
+            {
+                const size_t idx = static_cast<size_t>(i);
+                const size_t next = (idx + 1) % n;
+
+                const double v_allow = std::sqrt(
+                    path_[next].target_v * path_[next].target_v +
+                    2.0 * profile_max_decel_ * ds[idx]);
+
+                if (v_allow < path_[idx].target_v)
+                {
+                    path_[idx].target_v = v_allow;
+                }
+            }
+        }
+
+        // 3) Forward pass: 코너 탈출 후 안정적인 가속 한계
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            for (size_t i = 0; i < n; ++i)
+            {
+                const size_t prev = (i + n - 1) % n;
+
+                const double v_allow = std::sqrt(
+                    path_[prev].target_v * path_[prev].target_v +
+                    2.0 * profile_max_accel_ * ds[prev]);
+
+                if (v_allow < path_[i].target_v)
+                {
+                    path_[i].target_v = v_allow;
+                }
+            }
+        }
+
+        ROS_INFO(
+            "[PATH] 곡률기반 속도 프로파일 계산 완료 (횡가속도한계=%.2fm/s^2, "
+            "범위 %.1f~%.1fkm/h)",
+            max_lateral_accel_,
+            min_speed_kph_,
+            max_speed_kph_);
     }
     // ========================================================================
     // Odometry Callback
@@ -895,151 +1090,11 @@ private:
     }
     // ========================================================================
 
+    // lattice_path_ 용 진입점 (latticePathCallback 에서 매 수신마다 호출) -
+    // 실제 계산은 calculateCurvature 공유.
     void calculateLatticeCurvature()
     {
-        if (lattice_path_.size() < 3)
-        {
-            return;
-        }
-
-        // 양 끝점 초기화
-        lattice_path_.front().raw_kappa = 0.0;
-        lattice_path_.front().signed_kappa = 0.0;
-
-        lattice_path_.back().raw_kappa = 0.0;
-        lattice_path_.back().signed_kappa = 0.0;
-
-        // ------------------------------------------------------------
-        // 1. Raw curvature
-        // ------------------------------------------------------------
-        for (size_t i = 1; i + 1 < lattice_path_.size(); ++i)
-        {
-            const double x1 =
-                lattice_path_[i - 1].x;
-
-            const double y1 =
-                lattice_path_[i - 1].y;
-
-            const double x2 =
-                lattice_path_[i].x;
-
-            const double y2 =
-                lattice_path_[i].y;
-
-            const double x3 =
-                lattice_path_[i + 1].x;
-
-            const double y3 =
-                lattice_path_[i + 1].y;
-
-            const double dx1 =
-                x2 - x1;
-
-            const double dy1 =
-                y2 - y1;
-
-            const double dx2 =
-                x3 - x2;
-
-            const double dy2 =
-                y3 - y2;
-
-            const double a =
-                std::hypot(
-                    x2 - x1,
-                    y2 - y1);
-
-            const double b =
-                std::hypot(
-                    x3 - x2,
-                    y3 - y2);
-
-            const double c =
-                std::hypot(
-                    x3 - x1,
-                    y3 - y1);
-
-            // 중복 waypoint / 너무 짧은 segment 방어
-            if (a < 1e-6 ||
-                b < 1e-6 ||
-                c < 1e-6)
-            {
-                lattice_path_[i].raw_kappa = 0.0;
-                lattice_path_[i].signed_kappa = 0.0;
-
-                continue;
-            }
-
-            const double cross =
-                dx1 * dy2 -
-                dy1 * dx2;
-
-            const double kappa =
-                2.0 * cross /
-                (a * b * c);
-
-            lattice_path_[i].raw_kappa =
-                kappa;
-
-            lattice_path_[i].signed_kappa =
-                kappa;
-        }
-
-        // ------------------------------------------------------------
-        // 2. Curvature smoothing
-        // ------------------------------------------------------------
-
-        const int window_radius = 5;
-
-        std::vector<double> original_kappa(
-            lattice_path_.size());
-
-        for (size_t i = 0;
-             i < lattice_path_.size();
-             ++i)
-        {
-            original_kappa[i] =
-                lattice_path_[i].signed_kappa;
-        }
-
-        for (size_t i = 0;
-             i < lattice_path_.size();
-             ++i)
-        {
-            double sum = 0.0;
-            int count = 0;
-
-            const int start_idx =
-                std::max(
-                    0,
-                    static_cast<int>(i) -
-                        window_radius);
-
-            const int end_idx =
-                std::min(
-                    static_cast<int>(
-                        lattice_path_.size()) -
-                        1,
-                    static_cast<int>(i) +
-                        window_radius);
-
-            for (int j = start_idx;
-                 j <= end_idx;
-                 ++j)
-            {
-                sum +=
-                    original_kappa[j];
-
-                count++;
-            }
-
-            if (count > 0)
-            {
-                lattice_path_[i].signed_kappa =
-                    sum /
-                    static_cast<double>(count);
-            }
-        }
+        calculateCurvature(lattice_path_);
     }
     void latticePathCallback(
         const nav_msgs::Path::ConstPtr &msg)
@@ -2066,26 +2121,31 @@ private:
         // ====================================================================
 
         // ====================================================================
-        // 6. Curvature Region-based Target Speed
+        // 6. Curvature-based Target Speed (연속 프로파일 조회)
+        //
+        // !!! 2026-09-05 수정 !!! SHARP/CURVE 구간이면 무조건 18.0km/h로
+        // 고정하던 걸 없애고, computeVelocityProfile()이 미리 계산해둔
+        // 지점별 target_v를 그대로 씀 - 곡률이 살짝 넘든 심하게 굽든 뭉뚱그려
+        // 18km/h로 취급되던 문제가 없어지고, 코너 진입 전 미리 감속(backward
+        // pass)까지 반영됨. lookahead_region_(SHARP/CURVE 분류)은 이제 이
+        // 속도 결정에는 안 쓰이고, 여전히 조향 lookahead 거리 조절에만 쓰임.
+        //
+        // !!! CONFIRM 중요 !!! target_v는 원본 path_에서만 계산해뒀음
+        // (lattice_path_는 매번 새로 생기는 회피용 임시 경로라 target_v가
+        // 없음 - 항상 0). 조향은 회피 중이면 tracking_path(=lattice_path_)를
+        // 따라가지만, 속도는 그거랑 무관하게 항상 원본 path_ 기준으로 별도
+        // 조회함 - 안 그러면 회피 중에 target_v=0이 돼서 차가 멈춰버림.
         // ====================================================================
 
-        double curvature_speed_kph =
-            reference_speed_kph_;
+        const size_t speed_ref_idx =
+            findNearestIndex(path_);
 
-        if (lookahead_region_ == LOOKAHEAD_SHARP)
-        {
-            curvature_speed_kph =
-                15.0;
-        }
-        else if (lookahead_region_ == LOOKAHEAD_CURVE)
-        {
-            curvature_speed_kph =
-                43.0;
-        }
+        const double curvature_speed_kph =
+            path_[speed_ref_idx].target_v * 3.6;
 
         // km/h -> m/s
         const double curvature_speed_mps =
-            curvature_speed_kph / 3.6;
+            path_[speed_ref_idx].target_v;
 
         // ====================================================================
         // 6-1. FSM Target Velocity
@@ -2113,6 +2173,21 @@ private:
                 std::min(
                     curvature_speed_mps,
                     target_velocity_mps_);
+        }
+
+        // --------------------------------------------------------------------
+        // 속도 상한 (max_speed_kph). 곡률 프로파일과 FSM 요구 위에 있다.
+        //
+        // 상한이 실제로 걸린 프레임은 speed_source 를 "CAP" 으로 바꿔 남긴다.
+        // 조용히 자르면 "왜 안 빨라지지" 를 로그로 추적할 수 없다.
+        // --------------------------------------------------------------------
+        if (target_speed > max_speed_mps_)
+        {
+            target_speed =
+                max_speed_mps_;
+
+            speed_source =
+                "CAP";
         }
 
         // 로그용 km/h

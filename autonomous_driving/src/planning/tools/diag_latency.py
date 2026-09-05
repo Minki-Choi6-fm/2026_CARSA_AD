@@ -52,6 +52,11 @@ Ctrl+C 로 끝내면 토픽별 줄 수와 실측 Hz 를 요약한다. 여기서 
 import csv
 import math
 import os
+import sys
+
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from lib.logdir import default_log_dir
 

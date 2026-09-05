@@ -58,15 +58,18 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# lib/ 는 planning/ 바로 밑에 있다 (2026-09-05, scripts/ 를 nodes/tools/test/
+# path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import rospy
 from nav_msgs.msg import Odometry
 from morai_msgs.msg import EgoVehicleStatus, ObjectStatusList
-from autonomous_driving.msg import RecognizedObjectArray
+from morai_msgs.msg import RecognizedObjectArray
 
 from lib.logdir import default_log_dir
 from lib.perception_stats import Detection, summarize
+from lib.pkg_paths import global_path_csv
 
 KMH_TO_MPS = 1.0 / 3.6
 
@@ -78,11 +81,10 @@ def yaw_deg(q):
     return math.degrees(math.atan2(s, c))
 
 
-def load_path(pkg_dir):
-    """전역경로 CSV 를 (x, y) 목록으로. path_tracker.py 와 같은 우선순위를 쓴다."""
-    smooth = os.path.join(pkg_dir, 'path', 'path_smooth.csv')
-    raw = os.path.join(pkg_dir, 'path', 'path.csv')
-    csv_path = smooth if os.path.exists(smooth) else raw
+def load_path():
+    """전역경로 CSV 를 (x, y) 목록으로. path_tracker.py 와 같은 공식 배포 경로
+    (path_smooth_closed.csv) 를 쓴다 (2026-09-05)."""
+    csv_path = global_path_csv(__file__)
     pts = []
     with open(csv_path) as f:
         reader = csv.reader(f)
@@ -98,8 +100,7 @@ class DiagPerception:
         tag = rospy.get_param('~tag', 'perc')
         self.max_dets = int(rospy.get_param('~max_dets', 300000))
 
-        pkg_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        csv_path, self.path = load_path(pkg_dir)
+        csv_path, self.path = load_path()
 
         self.f_obj = open(os.path.join(out_dir, 'percobj_%s.csv' % tag), 'w')
         self.f_odom = open(os.path.join(out_dir, 'percodom_%s.csv' % tag), 'w')

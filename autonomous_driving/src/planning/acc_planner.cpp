@@ -40,9 +40,11 @@ public:
     // 실측이 60.1~60.2 km/h 로 넘어갔다. 규정상 60 초과는 15초 + 3초당 15초
     // 패널티라 오버슈트 여유를 둔다. max(하드캡)는 규정값 그대로 60 이다.
     //
-    // acc.launch 의 cruise_speed_kmh 기본값과 반드시 같아야 한다. 예전에는 여기가
-    // 60, launch 가 55 여서 rosrun 으로 띄우면 60, roslaunch 로 띄우면 55 로
-    // 조용히 달라졌다. 기준값 비교 주행에서 조건이 어긋나는 원인이 된다.
+    // autonomous_driving.launch 의 cruise_speed_kmh 기본값과 반드시 같아야 한다.
+    // 예전에는 여기가 60, launch 가 55 여서 rosrun 으로 띄우면 60, roslaunch 로
+    // 띄우면 55 로 조용히 달라졌다. 기준값 비교 주행에서 조건이 어긋나는 원인이 된다.
+    // (2026-09-06: 이 값 비교 검증용이던 acc.launch/mock_lead_vehicle.cpp 는
+    // 삭제됨 - 실제 대회 조합인 autonomous_driving.launch 만 남았다.)
     double cruise_kmh = 55.0, max_kmh = 60.0;
     pnh.param("time_gap",           params_.time_gap,           params_.time_gap);
     pnh.param("default_space",      params_.default_space,      params_.default_space);
