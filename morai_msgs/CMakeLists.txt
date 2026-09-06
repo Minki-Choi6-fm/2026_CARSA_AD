@@ -110,6 +110,11 @@ find_package(catkin REQUIRED COMPONENTS
    LidarClusterArray.msg    # lidar_node -> 카메라 융합 노드 인터페이스
    RecognizedObject.msg     # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
    RecognizedObjectArray.msg
+   # ---- 차선인지 파이프라인 (yeonsoo 브랜치에서 이식) ----
+   # 원래 autonomous_driving/msg/ 에 있었다. 위와 같은 이유로 여기로 옮겨서 추가.
+   LanePixels.msg           # lane_binarize -> lane_lines_publisher 픽셀 좌표 인터페이스
+   LaneLine.msg             # 좌/우 차선 하나(3차 다항식 피팅 결과)
+   LaneLineArray.msg        # lane_lines_publisher 최종 발행 (Planning 팀 스펙)
  )
 
  add_service_files(
