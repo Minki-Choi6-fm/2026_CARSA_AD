@@ -76,14 +76,14 @@
        기본값을 실주행 조합(controller=external, perception=true)으로 맞춰서,
        인자 없이 이 launch만 실행해도 대회 구성이 뜨게 한다. -->
   <arg name="controller"        default="external"/>  <!-- internal(path_tracker 자체 제어) | external(vehicle_control) -->
-  <arg name="max_speed_kph"       default="60.0"/>
-  <arg name="reference_speed_kph" default="60.0"/>
+  <arg name="max_speed_kph"       default="55.0"/>
+  <arg name="reference_speed_kph" default="55.0"/>
   <arg name="control_log"         default="$(env HOME)/catkin_ws/logs/vehicle_control.csv"/>
   <arg name="perception"    default="true"/>   <!-- false면 mock_obstacle_pub(가짜 장애물) -->
   <arg name="camera"        default="true"/>   <!-- perception:=true 일 때만 의미 있음 -->
   <arg name="calib_check"   default="false"/>  <!-- 카메라-라이다 캘리브레이션 확인용 디버그 -->
   <arg name="acc"               default="true"/>   <!-- false면 path_tracker 자체 속도(20km/h 고정)로 주행 -->
-  <arg name="cruise_speed_kmh"  default="60.0"/>
+  <arg name="cruise_speed_kmh"  default="55.0"/>
   <arg name="lookahead"         default="60.0"/>
   <arg name="accel_rate_limit"  default="1.0"/>
 
