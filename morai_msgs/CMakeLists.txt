@@ -110,6 +110,10 @@ find_package(catkin REQUIRED COMPONENTS
    LidarClusterArray.msg    # lidar_node -> 카메라 융합 노드 인터페이스
    RecognizedObject.msg     # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
    RecognizedObjectArray.msg
+   # ---- 차선 인지 (2026-09-07, yeonsoo 브랜치 병합) ----
+   LanePixels.msg           # lane_binarize -> lane_lines_publisher (픽셀 좌표)
+   LaneLine.msg             # 차량좌표계 3차 다항식 한 줄 (planning 스펙)
+   LaneLineArray.msg        # lane_lines_publisher -> planning
  )
 
  add_service_files(
