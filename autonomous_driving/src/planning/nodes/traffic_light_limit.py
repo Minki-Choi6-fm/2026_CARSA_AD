@@ -46,11 +46,20 @@ from lib.traffic_light_limit import (
 )
 from lib.vehicle_state import VehicleState
 
-# 신호등이 연결된 정지선의 경로위치 [m].
+# 신호 제약을 걸 정지선의 경로위치 [m].
 #   출처 docs/52-stopline_table.txt 의 "이격 0.00" (= 우리 차선) 행.
 #   path_smooth_closed.csv 로 역산해서 최대 0.2m 차이인 것을 확인했다(2026-09-07).
 #   경로를 다시 따면 이 값도 다시 뽑아야 한다.
-STOP_LINE_S = [208.5, 315.9, 436.8, 550.6, 609.9]
+#
+# ⚠️ 550.6m (C1256W000123) 는 뺐다 (2026-09-07).
+#    그 교차로에서 우리 경로는 직진이 아니라 우회전이다. 근거 둘이 일치한다:
+#      MGeo  : 우리가 타는 링크의 related_signal 이 right_unprotected
+#              (전용 신호가 없는 우회전. 직진 15.4m / 좌회전 16.9m 로 명확히 갈린다)
+#      경로  : 정지선 20m 전 +90.7deg -> 40m 후 +0.1deg. 방향이 -90.6deg 꺾인다
+#    직진 초록을 기다리게 하면 신호 주기만큼 서 있게 되고 완주 시간을 잃는다.
+#    인지 쪽(traffic_light_decision)은 여기서도 STOP 을 내지만, 이 목록에 없으면
+#    우리가 그 자리에 제약을 걸지 않는다.
+STOP_LINE_S = [208.5, 315.9, 436.8, 609.9]
 
 PUBLISH_HZ = 20.0
 LOCAL_PATH_SIZE = 140      # PathManager 생성자용. 이 노드는 local path 를 안 쓴다
