@@ -3,17 +3,28 @@
 //   [2026-08-08 전면 정리] 순수 "로컬라이제이션" 전용 노드.
 //
 //   Planning 팀 인터페이스 명세에 맞춰, 이 노드의 책임은 딱 하나다:
-//     "GPS/IMU/차량속도계를 robot_localization이 먹을 수 있는 형태로 전처리한다."
-//   실제 융합(위경도->UTM 변환 + EKF)은 robot_localization의 두 노드가 하고,
-//   최종 산출물 /odom(nav_msgs/Odometry, map 프레임 ENU)이 Planning으로 나간다.
+//     "GPS/IMU/차량속도계를 robot_localization이 먹을 수 있는 형태로 전처리하고,
+//      최종 /odom(nav_msgs/Odometry, map 프레임 ENU)을 만들어 Planning에 낸다."
 //
-//   전체 파이프라인:
-//     /gps        -> GpsPreprocessor       -> /gps/fix          (sensor_msgs/NavSatFix)
-//     /imu        -> ImuPreprocessor       -> /imu/ekf          (covariance 채운 Imu)
-//     /ego_status -> EgoSpeedPreprocessor  -> /odom/wheel_speed (종방향 속도만, 배속 보정 완료)
+//   전체 파이프라인 [2026-09-09 재설계 - 위치와 자세/속도를 분리]:
+//     /gps        -> GpsPreprocessor       -> /gps/fix               (NavSatFix)
+//                                           -> /localization/gps_shadow (음영구간 신호)
+//     /imu        -> ImuPreprocessor       -> /imu/ekf               (covariance 채운 Imu)
+//     /ego_status -> EgoSpeedPreprocessor  -> /odom/wheel_speed      (종방향 속도, 배속보정)
 //         |
-//         +-> navsat_transform_node -> /odometry/gps
-//         +-> ekf_localization_node -> /odom   <-- Planning이 소비하는 최종 출력
+//         +-> navsat_transform_node -> /odometry/gps  ─────────┐
+//         +-> ekf_localization_node -> /odom/ekf_internal ─────┤ (자세/속도만 씀,
+//                                       (내부용, launch에서 remap)│  위치는 버림)
+//                                                                 v
+//                                                          OdomBlender -> /odom
+//   OdomBlender: GPS 정상이면 /odometry/gps 위치를 속도적분 없이 그대로 쓰고
+//   (급가감속 스파이크가 애초에 낄 자리가 없어짐 - 2026-09-08 실측: 60~100km/h
+//   급제동시 EKF 위치적분 방식이 1~2.5m씩 튀는 문제, Q튜닝/IMU가속도fusion으로도
+//   근본 해결 안 됨), 음영구간(/localization/gps_shadow)일 땐 마지막 GPS 위치에서
+//   ekf_internal의 twist+yaw로 추측항법. 복귀시엔 순간이동 없이 부드럽게 수렴.
+//   자세(yaw)/속도(twist)는 그대로 ekf_localization_node 융합 결과를 씀 - 그건
+//   원래 잘 맞았고 이번 문제의 원인도 아니었음. 상세 설계 근거는 OdomBlender
+//   클래스 주석 참고.
 //
 //   !!! 이 파일에서 제거된 것들 (2026-08-08) !!!
 //   1) WaypointPath 클래스 전체 + /localization/state 발행
@@ -50,9 +61,11 @@
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <sensor_msgs/NavSatFix.h>
 #include <sensor_msgs/Imu.h>
+#include <std_msgs/Bool.h>
 #include <std_msgs/Float64.h>
 
 #include <algorithm>
+#include <boost/array.hpp>
 #include <cmath>
 #include <deque>
 #include <memory>
@@ -180,10 +193,18 @@ public:
         smoothing_window_ = std::max(1, smoothing_window);
 
         pub_ = nh.advertise<sensor_msgs::NavSatFix>("/gps/fix", 1);
+        // !!! 2026-09-09 추가 !!! GPS 음영구역(터널 등) 대응. MORAI는 음영구간에서
+        // GPS를 끊는 게 아니라 "위경도를 (0,0)으로 찍으면서 status는 계속 FIX(정상)라고
+        // 우기는" 방식으로 동작함(bag 실측으로 확인, 10초 가까이 지속됨). 이걸 그냥
+        // 통과시키면 EKF/후단이 (0,0)을 진짜 위치로 믿어버려 순간이동/속도폭주가 남.
+        // 그래서 위경도가 정확히 (0,0)이면 msg->status와 무관하게 NO_FIX로 강제하고,
+        // 별도 신호(/localization/gps_shadow)로 음영 여부를 후단(OdomBlender)에 알림 -
+        // 후단은 이 신호를 보고 GPS 직접반영 대신 추측항법으로 전환한다.
+        shadow_pub_ = nh.advertise<std_msgs::Bool>("/localization/gps_shadow", 1, true);
         sub_ = nh.subscribe("/gps", 1, &GpsPreprocessor::callback, this);
         speed_sub_ = nh.subscribe("/ego_status", 1, &GpsPreprocessor::speedCallback, this);
         ROS_INFO("[localization/gps] 시작 - adaptive_noise=%s(window=%d), 초기/고정값=%.2fm, "
-                 "smoothing_window=%d(√%d≈%.2f배 노이즈감소 기대)",
+                 "smoothing_window=%d(√%d≈%.2f배 노이즈감소 기대), 음영구역((0,0)) 감지 켬",
                  adaptive_noise_ ? "true" : "false", window_size, horiz_std,
                  smoothing_window_, smoothing_window_, std::sqrt(double(smoothing_window_)));
     }
@@ -200,9 +221,26 @@ private:
         // frame_id가 비어 있으면 tf lookup이 빈 프레임을 찾다가 실패해 경고가 쏟아짐
         if (out.header.frame_id.empty()) out.header.frame_id = "gps";
 
-        out.status.status = (msg->status >= 1) ? sensor_msgs::NavSatStatus::STATUS_FIX
-                                                : sensor_msgs::NavSatStatus::STATUS_NO_FIX;
+        // 음영구역 감지 - 위 생성자 주석 참고. status 필드를 못 믿으므로 위경도
+        // 자체로 판정한다(정상 GPS라면 위경도가 정확히 0.0이 될 일이 없음).
+        const bool is_shadow = (msg->latitude == 0.0 && msg->longitude == 0.0);
+        std_msgs::Bool shadow_msg;
+        shadow_msg.data = is_shadow;
+        shadow_pub_.publish(shadow_msg);
+
+        out.status.status = (!is_shadow && msg->status >= 1)
+                                 ? sensor_msgs::NavSatStatus::STATUS_FIX
+                                 : sensor_msgs::NavSatStatus::STATUS_NO_FIX;
         out.status.service = sensor_msgs::NavSatStatus::SERVICE_GPS;
+
+        if (is_shadow) {
+            // (0,0)을 그대로 내보내면 navsat_transform_node가 이걸로 UTM 변환을 시도해서
+            // 말도 안 되는 좌표를 만들어낼 수 있음 - 후단(OdomBlender)이 gps_shadow 신호를
+            // 보고 이 /gps/fix 값 자체를 아예 안 쓰게 설계했지만, 방어적으로 여기서도
+            // 최소한 NO_FIX로 표시해 다른 잠재적 구독자가 있어도 안전하게 함.
+            pub_.publish(out);
+            return;
+        }
 
         // 이동평균 스무딩 - 원본 노이즈 추정(residual 계산)은 스무딩 전 원본으로 하고,
         // 실제 EKF에 나가는 위경도만 스무딩된 값을 씀. (원본으로 추정해야 "진짜
@@ -249,6 +287,7 @@ private:
     int smoothing_window_ = 5;
     std::deque<double> lat_window_, lon_window_;
     ros::Publisher pub_;
+    ros::Publisher shadow_pub_;
     ros::Subscriber sub_;
     ros::Subscriber speed_sub_;
 };
@@ -631,23 +670,219 @@ private:
 };
 
 // ============================================================================
+// 4) 최종 /odom 발행 - GPS 직접반영 + 음영구간 추측항법 폴백
+//    [2026-09-09 재설계] 기존엔 ekf_localization_node가 GPS/IMU/속도계를 전부
+//    하나의 상태공간(위치+자세+속도+가속도)으로 융합해서 /odom을 직접 냈음.
+//    근데 이 방식은 "위치를 속도상태의 적분으로 만드는" 구조라, 급가감속처럼
+//    속도가 빠르게 변하는 순간 속도추정이 살짝만 늦어도 그게 그대로 위치오차로
+//    적분돼 쌓이는 문제가 실측으로 확인됨(2026-09-08, 60~100km/h 급제동에서
+//    1~2.5m 스파이크, Q 튜닝/IMU가속도 fusion으로도 근본 해결 안 됨).
+//
+//    새 구조: "위치"와 "자세+속도"를 분리한다.
+//      - 자세(yaw)+속도(twist)는 그대로 ekf_localization_node에 맡김 - 이건
+//        원래 잘 맞았고 오늘 문제의 원인도 아니었음. 단, 그 노드의 위치
+//        출력은 이제 안 씀(내부용으로만, /odom/ekf_internal로 remap).
+//      - 위치는 GPS가 정상일 땐 navsat_transform_node가 낸 /odometry/gps를
+//        그대로 씀(속도적분을 안 거치니 급가감속 스파이크 자체가 생길 수가
+//        없음). GPS 스무딩(이동평균)은 일부러 안 함 - GpsPreprocessor에서
+//        이미 시도했다가 이동중 motion blur 편향으로 악화 확인됨(2026-08-09).
+//      - GPS 음영구간(/localization/gps_shadow)일 땐 마지막으로 믿을 만했던
+//        GPS 위치에서 시작해서 twist+yaw로 추측항법(dead reckoning)함.
+//      - 음영구간이 끝나 GPS가 돌아오면, 그 사이 쌓인 추측항법 오차 때문에
+//        새 GPS 위치와 어긋나 있을 수 있음 - 순간이동(discontinuity)으로
+//        보이지 않게 blend_duration 동안 부드럽게 섞어서 새 위치로 수렴시킴.
+//
+//    Planning 인터페이스 명세 준수: frame_id="map", child_frame_id="base_link",
+//    pose.position(전역 ENU)/pose.orientation(yaw)/twist.linear(속도) 채움,
+//    covariance는 평상시엔 GPS 분산, 음영구간엔 경과시간에 비례해 키움(참고용).
+// ============================================================================
+class OdomBlender {
+public:
+    explicit OdomBlender(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
+        pnh.param("blend_duration", blend_duration_, 1.5);
+        // 음영구간 경과시간의 제곱에 비례해 분산을 키움(추측항법 드리프트가
+        // 시간이 갈수록 가속도로 누적되는 걸 대략적으로 반영 - 엄밀한 모델은
+        // 아니고 "보수 주행 판단의 참고값" 정도로 충분하다는 인터페이스 명세에 맞춤).
+        pnh.param("shadow_growth_var_per_s2", shadow_growth_var_per_s2_, 0.09);
+
+        pub_ = nh.advertise<nav_msgs::Odometry>("/odom", 1);
+        gps_sub_ = nh.subscribe("/odometry/gps", 5, &OdomBlender::gpsCallback, this);
+        shadow_sub_ = nh.subscribe("/localization/gps_shadow", 1,
+                                    &OdomBlender::shadowCallback, this);
+        ekf_sub_ = nh.subscribe("/odom/ekf_internal", 1, &OdomBlender::ekfCallback, this);
+
+        ROS_INFO("[localization/odom_blender] 시작 - GPS 정상시 위치 직접반영, "
+                 "음영구간엔 추측항법(복귀시 %.1fs에 걸쳐 부드럽게 수렴)",
+                 blend_duration_);
+    }
+
+private:
+    static double yawFromQuat(const geometry_msgs::Quaternion& q) {
+        return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    }
+
+    void shadowCallback(const std_msgs::Bool::ConstPtr& msg) {
+        in_shadow_ = msg->data;
+    }
+
+    void gpsCallback(const nav_msgs::Odometry::ConstPtr& msg) {
+        // 음영구간 중엔 navsat_transform_node가 (0,0) 위경도를 변환해서 만든
+        // 값이 들어올 수 있음 - shadowCallback이 in_shadow_를 켜뒀을 것이므로
+        // 여기선 그냥 무시(추측항법 쪽에서 처리). in_shadow_가 아직 안 켜진
+        // 첫 프레임의 경합은 있을 수 있지만, 다음 GPS 콜백에서 바로 걸러짐.
+        if (in_shadow_) return;
+
+        if (was_dead_reckoning_) {
+            // 음영구간을 막 빠져나온 순간 - 추측항법 마지막 추정치에서 이
+            // 새 GPS 위치로 부드럽게 섞어가기 시작.
+            blend_from_x_ = dr_x_;
+            blend_from_y_ = dr_y_;
+            blend_start_time_ = ros::Time::now();
+            in_blend_ = true;
+            was_dead_reckoning_ = false;
+            ROS_INFO("[localization/odom_blender] GPS 복귀 - 추측항법(%.1f,%.1f) -> "
+                     "GPS(%.1f,%.1f), %.1fs에 걸쳐 수렴",
+                     dr_x_, dr_y_, msg->pose.pose.position.x, msg->pose.pose.position.y,
+                     blend_duration_);
+        }
+
+        last_gps_x_ = msg->pose.pose.position.x;
+        last_gps_y_ = msg->pose.pose.position.y;
+        last_gps_cov_ = msg->pose.covariance;
+        has_fix_ = true;
+    }
+
+    void ekfCallback(const nav_msgs::Odometry::ConstPtr& msg) {
+        ros::Time now = ros::Time::now();
+        double dt = last_ekf_time_.isZero() ? 0.0 : (now - last_ekf_time_).toSec();
+        last_ekf_time_ = now;
+
+        const double yaw = yawFromQuat(msg->pose.pose.orientation);
+        const double vx = msg->twist.twist.linear.x;
+        const double vy = msg->twist.twist.linear.y;
+
+        if (!has_fix_) {
+            // 시작하자마자 터널 안이라 GPS를 한 번도 못 믿어본 경우 - 추측항법을
+            // 시작할 기준점 자체가 없으므로 발행을 보류한다(엉뚱한 원점에서
+            // 추측항법을 시작하는 것보다 안전).
+            if (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 5.0) {
+                ROS_WARN("[localization/odom_blender] 유효 GPS 위치를 아직 한 번도 "
+                         "못 받음 - /odom 발행 보류");
+                last_warn_time_ = now;
+            }
+            return;
+        }
+
+        double out_x, out_y;
+        double var_x, var_y;
+
+        if (in_shadow_) {
+            if (!was_dead_reckoning_) {
+                // 방금 음영구간에 진입 - 마지막 GPS 위치를 추측항법 시작점으로.
+                dr_x_ = last_gps_x_;
+                dr_y_ = last_gps_y_;
+                shadow_start_time_ = now;
+                was_dead_reckoning_ = true;
+                in_blend_ = false;  // 음영구간 재진입시 이전 blend는 무효화
+                ROS_WARN("[localization/odom_blender] GPS 음영구간 진입(%.1f,%.1f) - "
+                         "추측항법으로 전환", dr_x_, dr_y_);
+            }
+            if (dt > 0.0 && dt < 0.5) {
+                // 차체좌표 속도(vx,vy) -> 맵(ENU) 프레임으로 회전시켜 적분.
+                dr_x_ += (vx * std::cos(yaw) - vy * std::sin(yaw)) * dt;
+                dr_y_ += (vx * std::sin(yaw) + vy * std::cos(yaw)) * dt;
+            }
+            out_x = dr_x_;
+            out_y = dr_y_;
+
+            const double t_shadow = (now - shadow_start_time_).toSec();
+            const double grown = shadow_growth_var_per_s2_ * t_shadow * t_shadow;
+            var_x = last_gps_cov_[0] + grown;
+            var_y = last_gps_cov_[7] + grown;
+        } else if (in_blend_) {
+            const double t = (now - blend_start_time_).toSec();
+            const double alpha = std::clamp(t / blend_duration_, 0.0, 1.0);
+            out_x = blend_from_x_ + alpha * (last_gps_x_ - blend_from_x_);
+            out_y = blend_from_y_ + alpha * (last_gps_y_ - blend_from_y_);
+            // 분산도 같이 수렴시킴 - 블렌드 중엔 아직 추측항법 불확실성이 안 가셨다고 봄.
+            const double t_shadow_end = (blend_start_time_ - shadow_start_time_).toSec();
+            const double grown_at_end = shadow_growth_var_per_s2_ * t_shadow_end * t_shadow_end;
+            var_x = last_gps_cov_[0] + (1.0 - alpha) * grown_at_end;
+            var_y = last_gps_cov_[7] + (1.0 - alpha) * grown_at_end;
+            if (alpha >= 1.0) in_blend_ = false;
+        } else {
+            out_x = last_gps_x_;
+            out_y = last_gps_y_;
+            var_x = last_gps_cov_[0];
+            var_y = last_gps_cov_[7];
+        }
+
+        nav_msgs::Odometry out;
+        out.header.stamp = now;
+        out.header.frame_id = "map";  // Planning 인터페이스 명세: 전역 ENU는 map 프레임
+        out.child_frame_id = "base_link";
+
+        out.pose.pose.position.x = out_x;
+        out.pose.pose.position.y = out_y;
+        out.pose.pose.position.z = 0.0;
+        out.pose.pose.orientation = msg->pose.pose.orientation;
+
+        std::fill(out.pose.covariance.begin(), out.pose.covariance.end(), 0.0);
+        out.pose.covariance[0] = var_x;
+        out.pose.covariance[7] = var_y;
+        // 자세(orientation) 쪽 분산은 ekf_internal(자세 담당) 값을 그대로 승계.
+        for (int i : {21, 28, 35}) out.pose.covariance[i] = msg->pose.covariance[i];
+
+        out.twist = msg->twist;  // 속도/각속도는 그대로 ekf_internal 승계(오늘 문제의 원인 아니었음)
+
+        pub_.publish(out);
+    }
+
+    double blend_duration_ = 1.5;
+    double shadow_growth_var_per_s2_ = 0.09;
+
+    bool has_fix_ = false;
+    double last_gps_x_ = 0.0, last_gps_y_ = 0.0;
+    boost::array<double, 36> last_gps_cov_{};
+
+    bool in_shadow_ = false;
+    bool was_dead_reckoning_ = false;
+    double dr_x_ = 0.0, dr_y_ = 0.0;
+    ros::Time shadow_start_time_;
+
+    bool in_blend_ = false;
+    double blend_from_x_ = 0.0, blend_from_y_ = 0.0;
+    ros::Time blend_start_time_;
+
+    ros::Time last_ekf_time_;
+    ros::Time last_warn_time_;
+
+    ros::Publisher pub_;
+    ros::Subscriber gps_sub_, shadow_sub_, ekf_sub_;
+};
+
+// ============================================================================
 int main(int argc, char** argv) {
     ros::init(argc, argv, "localization_node");
     ros::NodeHandle nh;
     ros::NodeHandle pnh("~");
 
-    // 파라미터 이름 충돌 방지용 서브 네임스페이스 (~gps/..., ~imu/..., ~speed/...)
+    // 파라미터 이름 충돌 방지용 서브 네임스페이스 (~gps/..., ~imu/..., ~speed/..., ~odom/...)
     ros::NodeHandle gps_pnh(pnh, "gps");
     ros::NodeHandle imu_pnh(pnh, "imu");
     ros::NodeHandle speed_pnh(pnh, "speed");
+    ros::NodeHandle odom_pnh(pnh, "odom");
 
     GpsPreprocessor      gps(nh, gps_pnh);
     ImuPreprocessor      imu(nh, imu_pnh);
     EgoSpeedPreprocessor speed(nh, speed_pnh);
+    OdomBlender          odom_blender(nh, odom_pnh);
 
     ROS_INFO("[localization] 센서 전처리 준비 완료 - "
-             "최종 출력 /odom은 ekf_localization_node가 발행함. "
-             "/odom/wheel_speed 는 이제 시뮬 배속(/sim_rate) 보정까지 마친 값임 "
+             "최종 출력 /odom은 이제 OdomBlender가 냄(GPS 직접반영 + 음영구간 추측항법). "
+             "ekf_localization_node는 자세/속도 융합용으로만 쓰이고 그 위치 출력은 "
+             "/odom/ekf_internal로 내부용(launch에서 remap 필요). "
+             "/odom/wheel_speed 는 시뮬 배속(/sim_rate) 보정까지 마친 값임 "
              "(별도 wheel_speed_scaler 노드 불필요).");
 
     ros::spin();
