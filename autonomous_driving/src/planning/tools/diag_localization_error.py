@@ -10,21 +10,31 @@ diag_localization_error : /odom(추정) vs /ego_status(GT) 위치오차를 실�
   싶다"는 반복이 많을 땐 bag 파일 왔다갔다 하는 게 느림 - 그래서 라이브로
   구독하면서 바로 오차를 재는 버전.
 
-원리 (analyze_tunnel_blackout.py와 동일 - 단 라이브라서 한 가지 다름)
-  /odom과 /ego_status는 파이프라인상 서로 다른 지연(실측 약 0.28초)을 갖고
-  있어서, 그냥 같은 시각끼리 비교하면 속도에 비례해 가짜 오차가 낀다(정지시
-  0m, 60km/h면 4m대로 부풀려짐). analyze_tunnel_blackout.py는 사후분석이라
-  "odom 시각 + shift"의 GT를 그냥 배열에서 찾으면 됐는데(shift가 양수라 미래
-  시점이라도 bag에 이미 다 들어있음), 라이브는 그게 안 됨 - odom이 막 도착한
-  시점엔 그 shift만큼 미래의 GT가 아직 존재하질 않는다(실측: 이렇게 짜니
-  샘플 100% "시간범위 밖"으로 버려짐). 그래서 odom을 도착 즉시 처리하지 않고
-  대기열에 넣어뒀다가, GT가 그 미래시각을 덮을 만큼 쌓인 뒤에(약 shift초
-  후) 그제서야 꺼내서 비교한다 - 결과가 shift초만큼 늦게 나올 뿐, 오차 계산
-  자체는 사후분석과 동일하다.
+원리 (analyze_tunnel_blackout.py와 동일 - 단 라이브라서 두 가지 다름)
+  /odom과 /ego_status는 파이프라인상 서로 다른 지연을 갖고 있어서, 그냥 같은
+  시각끼리 비교하면 속도에 비례해 가짜 오차가 낀다(정지시 0m, 빠를수록
+  커짐). analyze_tunnel_blackout.py는 사후분석이라 "odom 시각 + shift"의
+  GT를 그냥 배열에서 찾으면 됐는데(shift가 양수라 미래 시점이라도 bag에
+  이미 다 들어있음), 라이브는 그게 안 됨 - odom이 막 도착한 시점엔 그
+  shift만큼 미래의 GT가 아직 존재하질 않는다(실측: 이렇게 짜니 샘플 100%
+  "시간범위 밖"으로 버려짐). 그래서 odom을 도착 즉시 처리하지 않고 대기열에
+  넣어뒀다가, GT가 그 미래시각을 덮을 만큼 쌓인 뒤에(약 shift초 후) 그제서야
+  꺼내서 비교한다 - 결과가 shift초만큼 늦게 나올 뿐, 오차 계산 자체는
+  사후분석과 동일하다.
+
+  !!! 2026-09-09 추가: shift 자동보정 !!! shift 고정값(처음엔 0.284로 시작)을
+  쓰면, 파이프라인 구조가 바뀔 때마다(예: OdomBlender 도입으로 GPS-직접-반영
+  구간의 지연이 예전 EKF 경로랑 달라짐) 값이 안 맞게 됨 - 실측으로 확인:
+  속도 비례로 커지고 정지하면 사라지는 오차가 나타나면 백이면 백 shift가
+  틀린 것. 그래서 최근 recalib_window_sec초 데이터로 analyze_tunnel_blackout.py
+  와 똑같은 방식(coarse+fine grid search)의 재탐색을 recalib_interval초마다
+  자동으로 돌려서 shift를 계속 갱신한다. 시작값(_shift)은 첫 재보정 전까지만
+  쓰이는 fallback이다.
 
 사용법
   python3 diag_localization_error.py
-  python3 diag_localization_error.py _shift:=0.284
+  python3 diag_localization_error.py _shift:=0.284            # 첫 재보정 전까지 쓸 초기값
+  python3 diag_localization_error.py _auto_shift:=false        # 자동보정 끄고 고정값만 쓰기
   python3 diag_localization_error.py _live_interval:=5.0   # 5초마다 중간집계 출력(0이면 끔)
 
 Ctrl+C로 끝내면 전체 구간 평균/중앙값/최대/RMS오차와 스파이크(중앙값의 3배 또는
@@ -34,6 +44,7 @@ import bisect
 import collections
 import math
 
+import numpy as np
 import rospy
 from nav_msgs.msg import Odometry
 from morai_msgs.msg import EgoVehicleStatus
@@ -43,9 +54,14 @@ class LocalizationErrorMonitor:
     def __init__(self):
         self.shift = rospy.get_param('~shift', 0.284)
         self.live_interval = rospy.get_param('~live_interval', 5.0)
-        # GT 버퍼 - 보간에 쓸 앞뒤 샘플을 찾을 수 있을 만큼만 들고 있으면 되니까
-        # 넉넉히 몇 초치만 쌓고 오래된 건 버린다(무한정 쌓으면 메모리/탐색시간 낭비).
-        self.gt_buf_sec = 5.0
+        self.auto_shift = rospy.get_param('~auto_shift', True)
+        self.recalib_interval = rospy.get_param('~recalib_interval', 8.0)
+        self.recalib_window_sec = rospy.get_param('~recalib_window_sec', 20.0)
+        self.recalib_min_samples = rospy.get_param('~recalib_min_samples', 100)
+
+        # GT 버퍼 - 보간(오차 계산)과 shift 재탐색(자동보정) 둘 다에 씀. 재탐색이
+        # recalib_window_sec초 분량을 봐야 하니 버퍼 보관기간도 그만큼 잡는다.
+        self.gt_buf_sec = max(5.0, self.recalib_window_sec)
         self.gt_t = []   # 오름차순 유지(구독 순서가 곧 시간 순서라 append만 하면 됨)
         self.gt_x = []
         self.gt_y = []
@@ -53,6 +69,13 @@ class LocalizationErrorMonitor:
         # odom은 도착 즉시 처리하지 않고 여기 쌓아둔다 - cb_gt가 새 GT를 받을 때마다
         # "그 GT 시각 - shift"보다 오래된(=이제 GT로 덮이는) 것부터 꺼내 처리한다.
         self.pending_odom = collections.deque()  # (t_arrival, ox, oy)
+
+        # !!! 2026-09-09 추가 !!! shift 자동보정용 raw 버퍼. pending_odom은 처리되면
+        # 바로 없어지는 소모성 큐라 재탐색에 못 씀 - 따로 안 지워지는 누적 버퍼를 둠.
+        self.raw_odom_t = []
+        self.raw_odom_x = []
+        self.raw_odom_y = []
+        self.last_recalib_time = None
 
         self.errs = []          # 처리된 매 /odom마다의 오차 - 종료시 평균/중앙값/최대/RMS 계산용
         self.err_t = []         # 오차가 난 시각(스파이크 구간 찾을 때 씀)
@@ -68,10 +91,11 @@ class LocalizationErrorMonitor:
                           queue_size=50, tcp_nodelay=True)
 
         rospy.on_shutdown(self.finish)
-        rospy.loginfo('[diag_localization_error] 시작 - shift=%.3fs, %.0f초마다 중간집계'
-                       ' (live_interval=0이면 끔). 결과는 %.2f초 지연되어 나옵니다. '
-                       'Ctrl+C로 끝내면 요약이 나옵니다.',
-                       self.shift, self.live_interval, self.shift)
+        rospy.loginfo('[diag_localization_error] 시작 - shift 초기값=%.3fs(자동보정=%s, '
+                       '%.0f초마다 최근 %.0f초로 재탐색), %.0f초마다 중간집계'
+                       ' (live_interval=0이면 끔). Ctrl+C로 끝내면 요약이 나옵니다.',
+                       self.shift, self.auto_shift, self.recalib_interval,
+                       self.recalib_window_sec, self.live_interval)
 
     # ── 콜백 ──────────────────────────────────────────────────────────
     # 둘 다 header.stamp 대신 "메시지가 실제로 도착한 시각"(rospy.Time.now())을
@@ -104,11 +128,73 @@ class LocalizationErrorMonitor:
             t_odom, ox, oy = self.pending_odom.popleft()
             self._process_odom(t_odom, ox, oy)
 
+        if self.auto_shift:
+            if self.last_recalib_time is None:
+                self.last_recalib_time = t  # 시작 직후엔 그냥 기준시각만 잡고 넘어감
+            elif (t - self.last_recalib_time) >= self.recalib_interval:
+                self.last_recalib_time = t
+                self._recalibrate_shift()
+
     def cb_odom(self, msg):
         if self.t_start is None:
             self.t_start = rospy.Time.now().to_sec()
         t = rospy.Time.now().to_sec()
-        self.pending_odom.append((t, msg.pose.pose.position.x, msg.pose.pose.position.y))
+        ox, oy = msg.pose.pose.position.x, msg.pose.pose.position.y
+        self.pending_odom.append((t, ox, oy))
+
+        # 자동보정용 raw 버퍼(소모 안 되고 계속 쌓였다 오래된 것만 버려짐).
+        self.raw_odom_t.append(t)
+        self.raw_odom_x.append(ox)
+        self.raw_odom_y.append(oy)
+        cutoff = t - self.gt_buf_sec
+        i = 0
+        while i < len(self.raw_odom_t) and self.raw_odom_t[i] < cutoff:
+            i += 1
+        if i > 0:
+            del self.raw_odom_t[:i]
+            del self.raw_odom_x[:i]
+            del self.raw_odom_y[:i]
+
+    def _recalibrate_shift(self):
+        """analyze_tunnel_blackout.py의 find_best_time_shift와 동일한 방식(coarse+fine
+        grid search)을 최근 recalib_window_sec초 데이터에 돌려서 self.shift를 갱신한다."""
+        if len(self.raw_odom_t) < self.recalib_min_samples or len(self.gt_t) < self.recalib_min_samples:
+            return  # 아직 데이터가 모자람 - 다음 주기에 다시 시도
+
+        odom_t = np.array(self.raw_odom_t)
+        odom_x = np.array(self.raw_odom_x)
+        odom_y = np.array(self.raw_odom_y)
+        gt_t = np.array(self.gt_t)
+        gt_x = np.array(self.gt_x)
+        gt_y = np.array(self.gt_y)
+
+        # 겹치는 구간만, 탐색범위(±1초)만큼 여유를 두고 자른다 - 안 그러면 shift
+        # 적용시 gt_t 범위를 벗어나는 지점에서 외삽값이 섞여 들어감.
+        t0 = max(odom_t[0], gt_t[0]) + 1.0
+        t1 = min(odom_t[-1], gt_t[-1]) - 1.0
+        mask = (odom_t >= t0) & (odom_t <= t1)
+        if mask.sum() < self.recalib_min_samples:
+            return
+        tt, ox, oy = odom_t[mask], odom_x[mask], odom_y[mask]
+
+        def rms_at(shift):
+            gx = np.interp(tt + shift, gt_t, gt_x)
+            gy = np.interp(tt + shift, gt_t, gt_y)
+            return np.sqrt(np.mean((ox - gx) ** 2 + (oy - gy) ** 2))
+
+        coarse = np.arange(-1.0, 1.0001, 0.02)
+        coarse_rms = [rms_at(s) for s in coarse]
+        best_coarse = coarse[int(np.argmin(coarse_rms))]
+        fine = np.arange(best_coarse - 0.03, best_coarse + 0.0301, 0.002)
+        fine_rms = [rms_at(s) for s in fine]
+        new_shift = float(fine[int(np.argmin(fine_rms))])
+        new_rms = float(min(fine_rms))
+
+        if abs(new_shift - self.shift) > 0.01:
+            rospy.loginfo('[diag_localization_error] shift 재보정: %.3fs -> %.3fs '
+                           '(최근 %.0f초, RMS %.3fm)',
+                           self.shift, new_shift, self.recalib_window_sec, new_rms)
+        self.shift = new_shift
 
     def _process_odom(self, t_odom, ox, oy):
         t_query = t_odom + self.shift
