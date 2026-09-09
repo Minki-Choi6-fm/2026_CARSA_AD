@@ -60,7 +60,7 @@ CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해
 #   손으로 9111 <-> 9109 를 오가면 언젠가 9111 인 채로 제출하게 된다.
 #   기본값을 규정 채널(9109)로 두고, 측정할 때만 넘긴다:
 #       rosrun udp_bridge udp_bridge.py _ego_info_port:=9111
-EGO_INFO_RECV_PORT_DEFAULT = 9111
+EGO_INFO_RECV_PORT_DEFAULT = 9109
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
 CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511, 4: 2513}
