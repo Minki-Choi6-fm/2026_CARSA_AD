@@ -52,7 +52,12 @@ from morai_msgs.msg import EgoVehicleStatus
 
 class LocalizationErrorMonitor:
     def __init__(self):
-        self.shift = rospy.get_param('~shift', 0.284)
+        # !!! 2026-09-09 재설정 !!! OdomBlender 도입 후 실측: 최적 shift가 -0.038s로
+        # 거의 0 - 예전 EKF 경로의 0.284s는 이제 안 맞음(파이프라인이 짧아져서
+        # 지연도 줄어든 것으로 보임). 자동보정이 있어도 시작 직후 재탐색 전
+        # (recalib_interval초 동안)엔 이 초기값을 쓰니, 실제에 가까운 값으로
+        # 맞춰서 그 구간 헛값도 줄임.
+        self.shift = rospy.get_param('~shift', 0.0)
         self.live_interval = rospy.get_param('~live_interval', 5.0)
         self.auto_shift = rospy.get_param('~auto_shift', True)
         self.recalib_interval = rospy.get_param('~recalib_interval', 8.0)
