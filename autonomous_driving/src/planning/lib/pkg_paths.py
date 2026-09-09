@@ -54,3 +54,11 @@ def global_path_csv(start_file):
     if not os.path.exists(p):
         raise FileNotFoundError('전역경로 파일이 없다: %s' % p)
     return p
+
+
+def config_path(start_file, filename):
+    """config/ 밑 파일의 절대경로. 파일이 없으면 FileNotFoundError."""
+    p = os.path.join(package_root(start_file), 'config', filename)
+    if not os.path.exists(p):
+        raise FileNotFoundError('config 파일이 없다: %s' % p)
+    return p

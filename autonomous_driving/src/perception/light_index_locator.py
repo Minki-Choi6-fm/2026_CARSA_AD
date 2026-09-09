@@ -22,18 +22,50 @@ Planning 팀의 permit 표(2026-08) 재확인으로 정정됨:
 light_index 1~4의 실제 판단 규칙(permit)은 이 파일이 아니라
 traffic_light_decision.py에 실측으로 검증된 내용 그대로 사용함.
 """
+import csv
 import math
+import os
 import rospy
 from nav_msgs.msg import Odometry
 
-# (경로 위치, 신호등 ID, x, y) - Planning 팀 좌표표와 동일
-STOP_LINES = [
-    (208.5, "C1256W000077", -93.97, -255.75),
-    (315.9, "C1256W000091", -59.83, -155.39),
-    (436.8, "C1256W000016", -60.16, -34.51),
-    (550.6, "C1256W000123", -60.88, 79.31),
-    (609.9, "C1256W000052", -12.69, 98.93),
-]
+
+def _package_root(start_file):
+    """start_file 이 속한 catkin 패키지의 루트. package.xml 을 찾을 때까지 위로 올라간다.
+
+    planning/lib/pkg_paths.py 의 package_root() 와 동일한 방식 - perception/ 은
+    planning/ 과 다른 서브트리라 그 모듈을 직접 import 하지 않고 여기 그대로 둔다
+    (이 함수 자체는 레이아웃에 안 흔들리는 일반 유틸이라 복붙 비용이 싸다).
+    """
+    d = os.path.dirname(os.path.abspath(start_file))
+    while True:
+        if os.path.exists(os.path.join(d, 'package.xml')):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            raise FileNotFoundError(
+                'package.xml 을 못 찾았다 (%s 에서 위로 탐색)' % start_file)
+        d = parent
+
+
+def _load_stop_lines():
+    """config/stopline_table.csv 에서 (경로위치, 신호등 ID, x, y) 전부를 읽는다.
+
+    planning 쪽 traffic_light_limit.py 와 좌표를 공유한다 - 예전엔 두 파일에 따로
+    하드코딩돼 있어 경로가 바뀌면 한쪽만 갱신되는 위험이 있었다 (2026-09-09 정리).
+    enforce_stop 열은 여기서는 안 쓴다 - 정지 여부와 무관하게 신호등이 어디 있는지
+    (light_index 판별)는 알아야 하기 때문. 정지 여부 필터링은 traffic_light_limit.py 몫.
+    """
+    csv_path = os.path.join(_package_root(__file__), 'config', 'stopline_table.csv')
+    rows = []
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            rows.append((float(row['route_pos_m']), row['tl_id'],
+                         float(row['x']), float(row['y'])))
+    return rows
+
+
+# (경로 위치, 신호등 ID, x, y) - config/stopline_table.csv 가 원본
+STOP_LINES = _load_stop_lines()
 
 # 정정됨: 550.6m(C1256W000123)와 609.9m(C1256W000052)는 permit이 서로 달라서
 # 중복이 아니었음. 실제 중복(같은 permit={GREEN, GREEN_ARROW_LEFT})은
