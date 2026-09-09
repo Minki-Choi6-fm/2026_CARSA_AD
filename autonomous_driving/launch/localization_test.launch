@@ -48,7 +48,16 @@
   <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
     <!-- GPS/IMU/속도계 노이즈 (실측 기반 고정값). 예전의 adaptive_noise(온라인
          노이즈 추정)는 코너링을 노이즈로 오인하는 문제로 폐기, 코드에서도 삭제됨 -->
-    <param name="gps/horizontal_std"        value="0.62"/>
+    <!-- !!! 2026-09-09 갱신 !!! 0.62 -> 0.08. /odometry/gps(스무딩 전 GPS 원본)를
+         diag_localization_error.py로 76초 조용한 구간(급가감속/음영구간 없음) 실측:
+         평균오차 0.109m, 중앙값 0.086m. 2D 등방 가우시안이면 반경오차는 레일리분포를
+         따르므로 표준편차 σ ≈ 평균/1.2533 ≈ 0.087m, σ ≈ 중앙값/1.1774 ≈ 0.073m -
+         중간값으로 0.08 채택. 예전 0.62는 다른 시점/조건에 잰 값이라 지금(대회가
+         노이즈 추가 안 하기로 한 이후)엔 7배 이상 과장돼있었음 - 위치 계산 자체엔
+         영향 없었지만(GPS를 직접 반영해서 씀, 이 값은 안 거침) /odom의 covariance
+         (Planning이 보수 주행 판단에 참고)가 부정확하게 과대평가되고 있었음.
+         ⚠️ 이 값은 이 PC/이 시점 실측치라 실제 대회장 환경에서 재확인 필요. -->
+    <param name="gps/horizontal_std"        value="0.08"/>
     <param name="gps/vertical_std"          value="1.0"/>
     <param name="gps/adaptive_noise"        value="false"/>  <!-- 2026-09-08: 급가속/제동시 expected_dist(등속가정)가
          깨져서 GPS를 잘못 의심하는 문제 확인 -> 끔. 노이즈 안 건다는 대회 발표도 나왔으니
@@ -83,6 +92,8 @@
     <!-- OdomBlender(최종 /odom 발행) 파라미터 - 2026-09-09 추가 -->
     <param name="odom/blend_duration"              value="1.5"/>  <!-- 음영구간 복귀시 GPS로 수렴하는 시간[s] -->
     <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>  <!-- 음영구간 경과시간^2 비례 분산 증가율 -->
+    <param name="odom/cross_track_clamp"           value="2.5"/>   <!-- 음영구간 횡방향 적분값 클램프[m] - 차선폭 정도 -->
+    <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
 
     <!-- 일부러 존재하지 않는 경로 - 로드 실패해도 GPS/IMU 전처리+/odom은
          계속 돌아감. 경로추종 계산만 비활성 상태로 대기(이 launch 목적엔 불필요). -->

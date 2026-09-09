@@ -135,7 +135,11 @@
   </node>
 
   <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
-    <param name="gps/horizontal_std"        value="0.62"/>
+    <!-- !!! 2026-09-09 갱신 !!! 0.62 -> 0.08 - localization_test.launch와 동일 근거
+         (실측: /odometry/gps 원본 76초 조용한 구간 평균 0.109m/중앙값 0.086m ->
+         레일리분포 σ 환산 0.073~0.087m). 상세 근거는 그쪽 주석 참고. 위치 계산엔
+         영향 없고(GPS 직접반영이라 이 값 안 거침) /odom covariance 정확도만 개선. -->
+    <param name="gps/horizontal_std"        value="0.08"/>
     <param name="gps/vertical_std"          value="1.0"/>
     <param name="gps/adaptive_noise"        value="false"/>  <!-- 2026-09-08: 급가속/제동시 expected_dist(등속가정)가
          깨져서 GPS를 잘못 의심하는 문제 확인 -> 끔(localization_test.launch와 동일하게 맞춤).
@@ -169,6 +173,8 @@
     <!-- OdomBlender(최종 /odom 발행) 파라미터 - 2026-09-09 추가 -->
     <param name="odom/blend_duration"              value="1.5"/>
     <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>
+    <param name="odom/cross_track_clamp"           value="2.5"/>   <!-- 음영구간 횡방향 적분값 클램프[m] - 차선폭 정도 -->
+    <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
 
     <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
          자체적으로 경로를 읽어서 하므로 안 씀 - 존재하지 않는 경로로 둬서

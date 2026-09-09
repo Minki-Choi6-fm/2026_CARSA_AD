@@ -166,7 +166,10 @@ private:
 class GpsPreprocessor {
 public:
     explicit GpsPreprocessor(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
-        double horiz_std = 0.62;  // 실측 기반(수평 노이즈 표준편차 [m]) - adaptive_noise=false일
+        // !!! 2026-09-09 갱신 !!! 0.62 -> 0.08 - launch 파라미터와 동일 근거(실측:
+        // /odometry/gps 원본 76초 조용한 구간 평균 0.109m/중앙값 0.086m -> 레일리분포
+        // σ 환산 0.073~0.087m). 0.62는 낡은 값(대회 노이즈 발표 이전 다른 조건 실측).
+        double horiz_std = 0.08;  // 실측 기반(수평 노이즈 표준편차 [m]) - adaptive_noise=false일
                                   // 때 고정값, 또는 adaptive_noise=true일 때 추정 시작 전 fallback
         double vert_std = 1.0;
         pnh.param("horizontal_std", horiz_std, horiz_std);
@@ -704,6 +707,12 @@ public:
         // 시간이 갈수록 가속도로 누적되는 걸 대략적으로 반영 - 엄밀한 모델은
         // 아니고 "보수 주행 판단의 참고값" 정도로 충분하다는 인터페이스 명세에 맞춤).
         pnh.param("shadow_growth_var_per_s2", shadow_growth_var_per_s2_, 0.09);
+        // !!! 2026-09-09 추가 !!! 음영구간 진입시 헤딩을 고정하고 진행/횡방향을
+        // 나눠 적분함(직선구간 특화, ekfCallback의 in_shadow_ 블록 주석 참고).
+        // cross_track_clamp: 횡방향 적분값의 절댓값 상한 - 이보다 크게 새면 센서
+        // 편향으로 보고 여기서 멈춤(실제 회피주행의 횡이동은 대개 이 안에 들어옴).
+        pnh.param("cross_track_clamp", cross_track_clamp_, 2.5);
+        pnh.param("gps_outlier_speed_thresh", gps_outlier_speed_thresh_, 55.0);
 
         pub_ = nh.advertise<nav_msgs::Odometry>("/odom", 1);
         gps_sub_ = nh.subscribe("/odometry/gps", 5, &OdomBlender::gpsCallback, this);
@@ -732,6 +741,34 @@ private:
         // 첫 프레임의 경합은 있을 수 있지만, 다음 GPS 콜백에서 바로 걸러짐.
         if (in_shadow_) return;
 
+        const double new_x = msg->pose.pose.position.x;
+        const double new_y = msg->pose.pose.position.y;
+        const ros::Time now = ros::Time::now();
+
+        // !!! 2026-09-09 추가 !!! GPS 이상치 방어. 실측 확인: GPS를 EKF 스무딩 없이
+        // 그대로 통과시키니, 원본에 딱 한 번 튄 값이 그대로 /odom에 실려서 118m급
+        // 스파이크가 났다가 다음 정상 GPS로 한 프레임 만에 원복됨(블렌드가 아니라
+        // "원본 자체가 나빴다"는 신호 - 블렌드였으면 1.5초에 걸쳐 서서히 돌아왔어야
+        // 함). EKF를 빼면서 그게 암묵적으로 걸러주던 이상치 방어까지 같이 없어진
+        // 것 - 직전 위치 대비 "말이 안 되는 속도"(기본 55m/s≈198km/h, 대회 어떤
+        // 속도보다도 넉넉히 위)로 튀면 이번 샘플은 버리고 이전 값을 유지한다.
+        if (has_fix_ && !last_gps_time_.isZero()) {
+            const double dt_gps = (now - last_gps_time_).toSec();
+            if (dt_gps > 1e-3) {
+                const double implied_speed = std::hypot(new_x - last_gps_x_, new_y - last_gps_y_) / dt_gps;
+                if (implied_speed > gps_outlier_speed_thresh_) {
+                    if (last_outlier_warn_.isZero() || (now - last_outlier_warn_).toSec() > 1.0) {
+                        ROS_WARN("[localization/odom_blender] GPS 이상치 거부: (%.1f,%.1f) -> "
+                                 "(%.1f,%.1f)가 %.0fm/s 내포 - 직전값 유지",
+                                 last_gps_x_, last_gps_y_, new_x, new_y, implied_speed);
+                        last_outlier_warn_ = now;
+                    }
+                    return;
+                }
+            }
+        }
+        last_gps_time_ = now;
+
         if (was_dead_reckoning_) {
             // 음영구간을 막 빠져나온 순간 - 추측항법 마지막 추정치에서 이
             // 새 GPS 위치로 부드럽게 섞어가기 시작.
@@ -742,12 +779,11 @@ private:
             was_dead_reckoning_ = false;
             ROS_INFO("[localization/odom_blender] GPS 복귀 - 추측항법(%.1f,%.1f) -> "
                      "GPS(%.1f,%.1f), %.1fs에 걸쳐 수렴",
-                     dr_x_, dr_y_, msg->pose.pose.position.x, msg->pose.pose.position.y,
-                     blend_duration_);
+                     dr_x_, dr_y_, new_x, new_y, blend_duration_);
         }
 
-        last_gps_x_ = msg->pose.pose.position.x;
-        last_gps_y_ = msg->pose.pose.position.y;
+        last_gps_x_ = new_x;
+        last_gps_y_ = new_y;
         last_gps_cov_ = msg->pose.covariance;
         has_fix_ = true;
     }
@@ -758,8 +794,14 @@ private:
         last_ekf_time_ = now;
 
         const double yaw = yawFromQuat(msg->pose.pose.orientation);
-        const double vx = msg->twist.twist.linear.x;
-        const double vy = msg->twist.twist.linear.y;
+        // !!! 2026-09-09 추가 !!! 추측항법 적분에만 쓰는 방어용 클램프 - ekf_internal의
+        // twist가 한 프레임 이상치를 내도(예: 위 Q를 키운 뒤로 튀는 값에 더 민감해짐)
+        // along_track_이 자기교정 없이 그 값을 영구히 먹어버리는 걸 막음. 출력
+        // twist(out.twist, Planning이 받는 속도)는 이 클램프 영향 안 받음 - 위치
+        // 적분용 로컬 변수만 방어.
+        const double vx = std::clamp(msg->twist.twist.linear.x,
+                                      -gps_outlier_speed_thresh_, gps_outlier_speed_thresh_);
+        const double vy = std::clamp(msg->twist.twist.linear.y, -10.0, 10.0);
 
         if (!has_fix_) {
             // 시작하자마자 터널 안이라 GPS를 한 번도 못 믿어본 경우 - 추측항법을
@@ -779,18 +821,49 @@ private:
         if (in_shadow_) {
             if (!was_dead_reckoning_) {
                 // 방금 음영구간에 진입 - 마지막 GPS 위치를 추측항법 시작점으로.
+                // !!! 2026-09-09 개선 !!! 진입 순간의 헤딩을 "고정 기준방향"으로
+                // 얼려두고, 그 뒤로는 진행방향(along-track)/횡방향(cross-track)을
+                // 나눠서 적분함(아래 dt>0 블록 참고) - 실측 확인: 7초짜리 음영구간
+                // 에서 기존(매 순간 요를 그대로 써서 회전) 방식이 5.4m 튐. 원인은
+                // "진행거리 x 헤딩오차각"으로 오차가 누적되는 구조라 - 직선구간
+                // (대회 터널이 완전 직선 100m라고 확인됨) 특성을 살려서, 헤딩을
+                // 고정하고 횡방향만 차선폭 정도로 클램프하면 이 누적 자체가
+                // 원천 차단됨.
                 dr_x_ = last_gps_x_;
                 dr_y_ = last_gps_y_;
+                shadow_bearing_ = yaw;
+                along_track_ = 0.0;
+                cross_track_ = 0.0;
                 shadow_start_time_ = now;
                 was_dead_reckoning_ = true;
                 in_blend_ = false;  // 음영구간 재진입시 이전 blend는 무효화
-                ROS_WARN("[localization/odom_blender] GPS 음영구간 진입(%.1f,%.1f) - "
-                         "추측항법으로 전환", dr_x_, dr_y_);
+                ROS_WARN("[localization/odom_blender] GPS 음영구간 진입(%.1f,%.1f), "
+                         "기준헤딩=%.1f도로 고정 - 추측항법으로 전환",
+                         dr_x_, dr_y_, shadow_bearing_ * 180.0 / M_PI);
             }
             if (dt > 0.0 && dt < 0.5) {
-                // 차체좌표 속도(vx,vy) -> 맵(ENU) 프레임으로 회전시켜 적분.
-                dr_x_ += (vx * std::cos(yaw) - vy * std::sin(yaw)) * dt;
-                dr_y_ += (vx * std::sin(yaw) + vy * std::cos(yaw)) * dt;
+                // 차체좌표 속도(vx,vy) -> 월드(ENU) 순간속도로 회전(요 드리프트가
+                // 있어도 이 자체는 정확 - 그 다음 "고정 기준방향" 기준 along/cross로
+                // 다시 분해하는 단계에서 드리프트 영향을 차단함).
+                const double world_vx = vx * std::cos(yaw) - vy * std::sin(yaw);
+                const double world_vy = vx * std::sin(yaw) + vy * std::cos(yaw);
+
+                // 고정 기준방향(shadow_bearing_) 기준으로 분해 - along은 클램프 없이
+                // (진행거리는 속도계가 직접 재는 값이라 신뢰), cross는 차선폭 정도로
+                // 클램프(회피주행으로 실제 옆으로 빠지는 건 반영하되, 센서 편향으로
+                // 무한정 새는 건 막음).
+                const double v_along = world_vx * std::cos(shadow_bearing_)
+                                      + world_vy * std::sin(shadow_bearing_);
+                const double v_cross = -world_vx * std::sin(shadow_bearing_)
+                                      + world_vy * std::cos(shadow_bearing_);
+                along_track_ += v_along * dt;
+                cross_track_ = std::clamp(cross_track_ + v_cross * dt,
+                                           -cross_track_clamp_, cross_track_clamp_);
+
+                dr_x_ = last_gps_x_ + along_track_ * std::cos(shadow_bearing_)
+                                     - cross_track_ * std::sin(shadow_bearing_);
+                dr_y_ = last_gps_y_ + along_track_ * std::sin(shadow_bearing_)
+                                     + cross_track_ * std::cos(shadow_bearing_);
             }
             out_x = dr_x_;
             out_y = dr_y_;
@@ -844,11 +917,18 @@ private:
     bool has_fix_ = false;
     double last_gps_x_ = 0.0, last_gps_y_ = 0.0;
     boost::array<double, 36> last_gps_cov_{};
+    ros::Time last_gps_time_;
+    double gps_outlier_speed_thresh_ = 55.0;  // m/s - 이보다 빠른 "이동"을 내포하면 이상치로 거부
+    ros::Time last_outlier_warn_;
 
     bool in_shadow_ = false;
     bool was_dead_reckoning_ = false;
     double dr_x_ = 0.0, dr_y_ = 0.0;
     ros::Time shadow_start_time_;
+    // 음영구간 진입시 고정하는 기준헤딩 + along/cross-track 적분값(위 ekfCallback 참고)
+    double shadow_bearing_ = 0.0;
+    double along_track_ = 0.0, cross_track_ = 0.0;
+    double cross_track_clamp_ = 2.5;  // m - 대략 차선 하나 폭 정도
 
     bool in_blend_ = false;
     double blend_from_x_ = 0.0, blend_from_y_ = 0.0;

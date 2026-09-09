@@ -31,6 +31,15 @@ diag_localization_error : /odom(추정) vs /ego_status(GT) 위치오차를 실�
   자동으로 돌려서 shift를 계속 갱신한다. 시작값(_shift)은 첫 재보정 전까지만
   쓰이는 fallback이다.
 
+  !!! 2026-09-09 추가: 음영구간 전환 구간 제외 !!! 실측 확인: GPS 음영구간
+  진입/복귀 순간(OdomBlender가 GPS-직접반영 <-> 추측항법 <-> blend를 오가는
+  바로 그 시점)에 118m급 가짜 스파이크가 남 - 실제 위치점프(로그로 직접 대조
+  확인함, 8~9m)보다 훨씬 큰 값이라 실제 위치추정 문제가 아니라 "위치가 원래
+  의도적으로 불연속인 순간을 억지로 하나의 시간축으로 비교"하다 diag 도구
+  계산이 깨진 것으로 판단됨. 그래서 /localization/gps_shadow를 같이 구독해서
+  전환 전후 shadow_suppress_sec초(기본 3초, blend_duration 1.5s보다 넉넉히)는
+  오차 통계/재보정 둘 다에서 제외한다.
+
 사용법
   python3 diag_localization_error.py
   python3 diag_localization_error.py _shift:=0.284            # 첫 재보정 전까지 쓸 초기값
@@ -47,6 +56,7 @@ import math
 import numpy as np
 import rospy
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool
 from morai_msgs.msg import EgoVehicleStatus
 
 
@@ -63,6 +73,12 @@ class LocalizationErrorMonitor:
         self.recalib_interval = rospy.get_param('~recalib_interval', 8.0)
         self.recalib_window_sec = rospy.get_param('~recalib_window_sec', 20.0)
         self.recalib_min_samples = rospy.get_param('~recalib_min_samples', 100)
+        self.shadow_suppress_sec = rospy.get_param('~shadow_suppress_sec', 3.0)
+
+        # 음영구간 전환 감지용 - 위 docstring 참고.
+        self.in_shadow = False
+        self.last_shadow_transition = None  # rospy.Time.now() 기준, None=아직 전환 없음
+        self.n_suppressed = 0
 
         # GT 버퍼 - 보간(오차 계산)과 shift 재탐색(자동보정) 둘 다에 씀. 재탐색이
         # recalib_window_sec초 분량을 봐야 하니 버퍼 보관기간도 그만큼 잡는다.
@@ -90,22 +106,40 @@ class LocalizationErrorMonitor:
         self.last_live_print = None
         self.t_start = None
 
+        # !!! 2026-09-09 추가 !!! 기본은 /odom(최종 출력)이지만, _odom_topic으로 다른
+        # nav_msgs/Odometry 토픽도 같은 방식으로 잴 수 있게 함 - 예: /odometry/gps를
+        # 지정하면 "GPS 원본 정확도"(스무딩/추측항법 전) 자체를 잴 수 있음. 지금 GPS를
+        # 얼마나 더 다듬을 수 있는지(스무딩 필터를 만들 가치가 있는지) 판단할 때 씀.
+        odom_topic = rospy.get_param('~odom_topic', '/odom')
         rospy.Subscriber('/ego_status', EgoVehicleStatus, self.cb_gt,
                           queue_size=50, tcp_nodelay=True)
-        rospy.Subscriber('/odom', Odometry, self.cb_odom,
+        rospy.Subscriber(odom_topic, Odometry, self.cb_odom,
                           queue_size=50, tcp_nodelay=True)
+        rospy.Subscriber('/localization/gps_shadow', Bool, self.cb_shadow,
+                          queue_size=5, tcp_nodelay=True)
 
         rospy.on_shutdown(self.finish)
-        rospy.loginfo('[diag_localization_error] 시작 - shift 초기값=%.3fs(자동보정=%s, '
-                       '%.0f초마다 최근 %.0f초로 재탐색), %.0f초마다 중간집계'
+        rospy.loginfo('[diag_localization_error] 시작 - %s vs /ego_status, shift 초기값=%.3fs'
+                       '(자동보정=%s, %.0f초마다 최근 %.0f초로 재탐색), %.0f초마다 중간집계'
                        ' (live_interval=0이면 끔). Ctrl+C로 끝내면 요약이 나옵니다.',
-                       self.shift, self.auto_shift, self.recalib_interval,
+                       odom_topic, self.shift, self.auto_shift, self.recalib_interval,
                        self.recalib_window_sec, self.live_interval)
 
     # ── 콜백 ──────────────────────────────────────────────────────────
     # 둘 다 header.stamp 대신 "메시지가 실제로 도착한 시각"(rospy.Time.now())을
     # 씀 - analyze_tunnel_blackout.py(bag 기록 시각)/diag_latency.py(t_arr) 둘 다
     # 이 시스템에서 header.stamp를 안 믿고 이렇게 하고 있어서 그대로 따름.
+
+    def cb_shadow(self, msg):
+        if msg.data != self.in_shadow:
+            self.in_shadow = msg.data
+            self.last_shadow_transition = rospy.Time.now().to_sec()
+
+    def _in_suppress_window(self, t):
+        """t가 최근 음영구간 전환 시점 근처(±shadow_suppress_sec)인지."""
+        if self.last_shadow_transition is None:
+            return False
+        return abs(t - self.last_shadow_transition) <= self.shadow_suppress_sec
 
     def cb_gt(self, msg):
         # 9109(대회 제한 채널)로 띄우면 position이 전부 (0,0)으로 와서 못 씀 -
@@ -166,6 +200,14 @@ class LocalizationErrorMonitor:
         if len(self.raw_odom_t) < self.recalib_min_samples or len(self.gt_t) < self.recalib_min_samples:
             return  # 아직 데이터가 모자람 - 다음 주기에 다시 시도
 
+        now = rospy.Time.now().to_sec()
+        if self.last_shadow_transition is not None and \
+                (now - self.last_shadow_transition) < self.recalib_window_sec:
+            # 이번 탐색 창(최근 recalib_window_sec초) 안에 음영구간 전환이 껴있음 -
+            # "하나의 고정 shift로 전체를 설명한다"는 탐색 전제가 그 구간에서 깨지므로
+            # 이번 주기는 건너뛰고 다음에 다시 시도(전환 시점이 창 밖으로 밀려날 때까지).
+            return
+
         odom_t = np.array(self.raw_odom_t)
         odom_x = np.array(self.raw_odom_x)
         odom_y = np.array(self.raw_odom_y)
@@ -202,6 +244,12 @@ class LocalizationErrorMonitor:
         self.shift = new_shift
 
     def _process_odom(self, t_odom, ox, oy):
+        if self._in_suppress_window(t_odom):
+            # 음영구간 전환 근처 - 위치가 원래 불연속적으로 바뀌는 구간이라
+            # "오차"로 재는 게 의미 없음(118m 가짜 스파이크의 원인이었음). 통계/
+            # 재보정 둘 다에서 뺀다.
+            self.n_suppressed += 1
+            return
         t_query = t_odom + self.shift
         if len(self.gt_t) < 2 or t_query < self.gt_t[0] or t_query > self.gt_t[-1]:
             # GT가 잠깐 끊겼거나 막 시작한 참이라 아직 그 시각을 못 덮음 - 억지로
@@ -269,9 +317,10 @@ class LocalizationErrorMonitor:
         print('  스파이크 문턱값 %.3fm(중앙값의 3배 또는 0.5m 중 큰 값) 초과 샘플 %d개'
               % (thresh, n_spike))
 
-        if self.n_skipped_gt_zero or self.n_skipped_no_bracket:
-            print('  참고: gt_zero로 버려진 것 %d개, 시간범위 밖이라 버려진 것 %d개'
-                  % (self.n_skipped_gt_zero, self.n_skipped_no_bracket))
+        if self.n_skipped_gt_zero or self.n_skipped_no_bracket or self.n_suppressed:
+            print('  참고: gt_zero로 버려진 것 %d개, 시간범위 밖이라 버려진 것 %d개, '
+                  '음영구간 전환 근처라 제외한 것 %d개'
+                  % (self.n_skipped_gt_zero, self.n_skipped_no_bracket, self.n_suppressed))
         print('')
 
 
