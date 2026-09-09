@@ -42,7 +42,11 @@
          노이즈 추정)는 코너링을 노이즈로 오인하는 문제로 폐기, 코드에서도 삭제됨 -->
     <param name="gps/horizontal_std"        value="0.62"/>
     <param name="gps/vertical_std"          value="1.0"/>
-    <param name="gps/adaptive_noise"        value="true"/>
+    <param name="gps/adaptive_noise"        value="false"/>  <!-- 2026-09-08: 급가속/제동시 expected_dist(등속가정)가
+         깨져서 GPS를 잘못 의심하는 문제 확인 -> 끔. 노이즈 안 건다는 대회 발표도 나왔으니
+         고정값(실측 0.62m)만으로 충분. 문제면 여기 되돌리면 됨. -->
+    <!-- imu/adaptive_noise는 그대로 둠 - 지금 EKF fusion에 영향 없음(ekf.yaml이 IMU 가속도
+         자체를 꺼놔서, imu 쪽 adaptive_noise variance는 안 쓰임). 변수 하나만 바꿔서 비교하려고 안 건드림. -->
     <param name="gps/window_size"           value="15"/>
     <param name="gps/min_std"               value="0.02"/>
     <param name="gps/max_reasonable_std"    value="5.0"/>

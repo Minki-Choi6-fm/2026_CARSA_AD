@@ -288,11 +288,19 @@ public:
         fixed_gyro_var_ = gyro_std * gyro_std;
         fixed_accel_var_ = accel_std * accel_std;
 
+        // ★ 2026-09-08 추가 !!! 종가속도(x) EKF 재활성화용 배속(sim_rate) 보정 파라미터.
+        // EgoSpeedPreprocessor의 vx 보정과 똑같은 패턴/기본값 재사용.
+        pnh.param("sim_rate_rel_std", sim_rate_rel_std_, sim_rate_rel_std_);
+        pnh.param("sim_rate_stale_warn_sec", sim_rate_stale_warn_sec_, sim_rate_stale_warn_sec_);
+        pnh.param("sim_rate_clamp_lo", sim_rate_clamp_lo_, sim_rate_clamp_lo_);
+        pnh.param("sim_rate_clamp_hi", sim_rate_clamp_hi_, sim_rate_clamp_hi_);
+
         pub_ = nh.advertise<sensor_msgs::Imu>("/imu/ekf", 1);
         sub_ = nh.subscribe("/imu", 1, &ImuPreprocessor::callback, this);
         speed_sub_ = nh.subscribe("/ego_status", 1, &ImuPreprocessor::speedCallback, this);
+        rate_sub_ = nh.subscribe("/sim_rate", 1, &ImuPreprocessor::rateCallback, this);
         ROS_INFO("[localization/imu] 시작 - adaptive_noise=%s(window=%d), ori=%.3frad(고정) "
-                 "gyro/accel 초기값=%.3f/%.2f",
+                 "gyro/accel 초기값=%.3f/%.2f, 종가속도(x) EKF 반영(배속보정 포함, /sim_rate 대기중)",
                  adaptive_noise_ ? "true" : "false", window_size, ori_std, gyro_std, accel_std);
     }
 
@@ -352,6 +360,31 @@ private:
         double gyro_var = adaptive_noise_ ? std::pow(gyro_est_->stdDev(), 2) : fixed_gyro_var_;
         double accel_var = adaptive_noise_ ? std::pow(accel_est_->stdDev(), 2) : fixed_accel_var_;
 
+        // ★ 2026-09-08 추가 !!! 종가속도(x) 배속보정 후 EKF로 내보냄. 급가속/제동시
+        // EKF가 "다음 측정치가 올 때까지 등속이라고 예측"하던 문제(속도계 보정을 기다려야만
+        // 반응했음)를 예측 단계에서부터 바로 알게 해서 줄이려는 목적 - 상세 배경은
+        // ekf.yaml imu0_config 주석 참고. vx와 같은 패턴(직접 측정된 순간값이라 r을 한 번만
+        // 곱함 - vy처럼 우리가 벽시계 dt로 직접 적분해서 만든 값이 아니므로 r² 아님).
+        // /sim_rate 아직 없으면 r=1.0(무보정)으로 통과.
+        double ax_raw = out.linear_acceleration.x;
+        double ax_pub = ax_raw;
+        double accel_var_x = accel_var;
+        if (has_sim_rate_) {
+            ros::Time now = ros::Time::now();
+            double age = (now - sim_rate_time_).toSec();
+            if (age > sim_rate_stale_warn_sec_ &&
+                (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 10.0)) {
+                ROS_WARN("[localization/imu] /sim_rate 가 %.1f초째 없다. r=%.3f 을 유지한다",
+                         age, sim_rate_);
+                last_warn_time_ = now;
+            }
+            double r = sim_rate_;
+            double var_r = std::pow(r * sim_rate_rel_std_, 2);
+            ax_pub = r * ax_raw;
+            accel_var_x = r * r * accel_var + ax_raw * ax_raw * var_r;
+        }
+        out.linear_acceleration.x = ax_pub;
+
         std::fill(out.orientation_covariance.begin(), out.orientation_covariance.end(), 0.0);
         out.orientation_covariance[0] = ori_var_;
         out.orientation_covariance[4] = ori_var_;
@@ -365,11 +398,21 @@ private:
 
         std::fill(out.linear_acceleration_covariance.begin(),
                   out.linear_acceleration_covariance.end(), 0.0);
-        out.linear_acceleration_covariance[0] = accel_var;
-        out.linear_acceleration_covariance[4] = accel_var;
+        out.linear_acceleration_covariance[0] = accel_var_x;  // x만 fusion에 씀(ekf.yaml imu0_config)
+        out.linear_acceleration_covariance[4] = accel_var;    // y/z는 config에서 안 씀 - 참고용
         out.linear_acceleration_covariance[8] = accel_var;
 
         pub_.publish(out);
+    }
+
+    // ★ sim_rate_estimator.py 가 GPS로 추정해 발행하는 배속 r̂ 구독.
+    //   클램프 범위 밖 값(이상치)은 무시하고 직전 값을 그대로 유지한다.
+    void rateCallback(const std_msgs::Float64::ConstPtr& msg) {
+        if (msg->data >= sim_rate_clamp_lo_ && msg->data <= sim_rate_clamp_hi_) {
+            sim_rate_ = msg->data;
+            has_sim_rate_ = true;
+            sim_rate_time_ = ros::Time::now();
+        }
     }
 
     bool dt_ok(const ros::Time& stamp) {
@@ -387,8 +430,18 @@ private:
     ros::Time prev_time_;
     double prev_yaw_ = 0.0, prev_vx_ = 0.0, vx_ = 0.0;
 
+    // ★ 배속 보정 상태 (EgoSpeedPreprocessor와 동일 패턴)
+    double sim_rate_rel_std_ = 0.072;
+    double sim_rate_stale_warn_sec_ = 5.0;
+    double sim_rate_clamp_lo_ = 0.2;
+    double sim_rate_clamp_hi_ = 1.5;
+    double sim_rate_ = 1.0;
+    bool has_sim_rate_ = false;
+    ros::Time sim_rate_time_;
+    ros::Time last_warn_time_;
+
     ros::Publisher pub_;
-    ros::Subscriber sub_, speed_sub_;
+    ros::Subscriber sub_, speed_sub_, rate_sub_;
 };
 
 // ============================================================================
