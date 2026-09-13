@@ -51,7 +51,12 @@ struct LaneInfo {
   bool   left_ok    = false;  // 좌측 (황색 중앙선 너머일 수 있으니 비용은 별도)
   int    ego_lane   = -1;     // 자차 차로 번호 (1 = 맨 왼쪽)
   double road_width = 0.0;    // [m] 링크 폭
+  int    zone       = 0;      // 구간 종류. 0=일반, 1=터널 (build_lane_table.py)
 };
+
+// LaneInfo::zone 의 값. build_lane_table.py 의 ZONE_* 와 같은 숫자여야 한다.
+const int kZoneNormal = 0;
+const int kZoneTunnel = 1;
 
 // 웨이포인트 인덱스로 조회하는 표. 런타임에는 배열 인덱싱만 한다.
 class LaneTable {
@@ -72,7 +77,7 @@ class LaneTable {
     while (std::getline(f, line)) {
       if (line.empty()) continue;
       std::stringstream ss(line);
-      std::string idx, sx, sy, r, l, lane, width;
+      std::string idx, sx, sy, r, l, lane, width, zone;
       if (!std::getline(ss, idx,   ',')) continue;
       if (!std::getline(ss, sx,    ',')) continue;
       if (!std::getline(ss, sy,    ',')) continue;
@@ -80,6 +85,9 @@ class LaneTable {
       if (!std::getline(ss, l,     ',')) continue;
       if (!std::getline(ss, lane,  ',')) continue;
       if (!std::getline(ss, width, ',')) continue;
+      // zone 열은 2026-09-13 에 추가됐다. 없는 옛 표도 읽히게 두되 일반 구간이 된다
+      // - 그래야 표를 다시 만들기 전에도 기존 동작이 그대로 산다.
+      if (!std::getline(ss, zone, ',')) zone = "0";
 
       LaneInfo v;
       v.x          =  std::atof(sx.c_str());
@@ -88,9 +96,23 @@ class LaneTable {
       v.left_ok    = (std::atoi(l.c_str())    != 0);
       v.ego_lane   =  std::atoi(lane.c_str());
       v.road_width =  std::atof(width.c_str());
+      v.zone       =  std::atoi(zone.c_str());
       rows_.push_back(v);
     }
+    computeSpacing();
     return !rows_.empty();
+  }
+
+  // 거리 [m] 를 웨이포인트 개수로. 구간 마진을 미터로 적고 싶어서 둔다.
+  //
+  // 간격을 상수로 박지 않는 이유: 표는 0.5m 간격으로 만들어지지만 실측하면
+  // 평균 0.4975m 이고 중복점 때문에 0.009m 인 곳도 있다. 한쪽만 고치면 조용히
+  // 어긋나는 종류의 값이라 표가 스스로 답하게 한다. 올림이라 마진은 항상 요청한
+  // 거리 이상이 된다.
+  std::size_t indexSpan(double meters) const {
+    if (spacing_ <= 1e-6) return 0;
+    const double n = std::ceil(meters / spacing_);
+    return (n < 0.0) ? 0u : static_cast<std::size_t>(n);
   }
 
   // 범위를 벗어난 인덱스는 "옆 차로 없음" 으로 답한다.
@@ -143,7 +165,48 @@ class LaneTable {
     return spanAll(i0, i1, false);
   }
 
+  // 구간 [i0, i1] 안에 이 구간종류가 하나라도 있는가 / 전부 그것인가.
+  //
+  // 둘을 같이 두는 이유가 이 설계의 핵심이다. 터널에서 켜야 할 규칙 둘은
+  // **안전한 방향이 서로 반대다**:
+  //   우측 금지  - 터널 밖에서 켜져도 "정적장애물 앞에 선다" 라 회복 가능 -> any()
+  //   중앙선 허용 - 터널 밖에서 켜지면 대향차와 정면이다. 회복 불가        -> all()
+  // 같은 마진을 줘도 any 는 구간보다 넓게, all 은 좁게 잡힌다.
+  bool spanAnyZone(std::size_t i0, std::size_t i1, int zone) const {
+    return spanZone(i0, i1, zone, false);
+  }
+  bool spanAllZone(std::size_t i0, std::size_t i1, int zone) const {
+    return spanZone(i0, i1, zone, true);
+  }
+
  private:
+  // 이웃 웨이포인트 간 평균 거리. 중복점(거의 0)은 평균을 끌어내려 마진을
+  // 과대평가하게 만들 뿐이라 빼고 센다 - 보수적인 쪽이다.
+  void computeSpacing() {
+    double sum = 0.0;
+    std::size_t cnt = 0;
+    for (std::size_t i = 1; i < rows_.size(); ++i) {
+      const double dx = rows_[i].x - rows_[i - 1].x;
+      const double dy = rows_[i].y - rows_[i - 1].y;
+      const double d = std::sqrt(dx * dx + dy * dy);
+      if (d > 1e-3 && d < 5.0) { sum += d; ++cnt; }
+    }
+    spacing_ = (cnt > 0) ? sum / static_cast<double>(cnt) : 0.0;
+  }
+
+  bool spanZone(std::size_t i0, std::size_t i1, int zone, bool need_all) const {
+    if (rows_.empty()) return false;
+    if (i0 > i1) std::swap(i0, i1);
+    if (i0 >= rows_.size()) return false;
+    if (i1 >= rows_.size()) i1 = rows_.size() - 1;
+    for (std::size_t i = i0; i <= i1; ++i) {
+      const bool hit = (rows_[i].zone == zone);
+      if (need_all && !hit) return false;
+      if (!need_all && hit) return true;
+    }
+    return need_all;
+  }
+
   bool spanAll(std::size_t i0, std::size_t i1, bool right) const {
     if (rows_.empty()) return false;
     if (i0 > i1) std::swap(i0, i1);
@@ -156,6 +219,7 @@ class LaneTable {
   }
 
   std::vector<LaneInfo> rows_;
+  double spacing_ = 0.0;   // [m] 웨이포인트 평균 간격
 };
 
 // "차로 안에서 조금 비켜가기" 의 상한 [m]. 이 이하는 옆 차로가 없어도 허용한다.

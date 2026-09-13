@@ -32,6 +32,23 @@ import os
 import sys
 
 
+# 구간 종류. lattice 의 zone_core 가 이 값을 그대로 읽는다.
+#
+# MGeo link 의 road_type 에서 온다. 코스 634개 링크 중 road_type='2' 는 4개뿐이고
+# 그중 우리 경로가 지나는 것이 터널이다 (A2256W000126). 같은 터널의 반대방향
+# 링크 A2256W000131 과 끝점 간격이 3.4m = 차로폭이라 양방향 편도 1차선으로 확인된다.
+#
+# ⚠️ road_type='3' 은 교량으로 보이나(고도 37.4->35.6m) 우리 경로가 안 지난다.
+#    지날 일이 생기면 여기에 추가할 것.
+#
+# 왜 이 열이 필요한가: 터널은 차로 밖이 **벽**인데, lane_table 의 right_ok=0 은
+# "옆 차로가 없다" 만 말하고 **경계의 물성**을 말하지 않는다. 코스의 75% 가
+# right_ok=0 이고 거기 대부분은 갓길이라 2m 쯤 비켜가도 된다. 터널만 다르다.
+ZONE_NORMAL = 0
+ZONE_TUNNEL = 1
+ZONE_BY_ROAD_TYPE = {'2': ZONE_TUNNEL}
+
+
 def build(map_dir):
     mapping_csv = os.path.join(map_dir, 'mapping_result.csv')
     link_json = os.path.join(map_dir, 'link_set.json')
@@ -62,7 +79,7 @@ def build(map_dir):
         # road_core 가 스스로 최근접 인덱스를 찾을 수 있어서, lattice 가 전역경로를
         # 따로 구독할 필요가 없어진다.
         w.writerow(['waypoint_idx', 'x', 'y', 'right_ok', 'left_ok', 'ego_lane',
-                    'road_width', 'link_id'])
+                    'road_width', 'zone', 'link_id'])
         for r in rows:
             L = by_id[r['link_id']]
             width = 0.5 * (float(L.get('width_start') or 0.0) +
@@ -74,15 +91,22 @@ def build(map_dir):
                         1 if L.get('can_move_left_lane') else 0,
                         L.get('ego_lane') if L.get('ego_lane') is not None else -1,
                         '%.2f' % width,
+                        ZONE_BY_ROAD_TYPE.get(str(L.get('road_type')), ZONE_NORMAL),
                         r['link_id']])
 
     n = len(rows)
     nr = sum(1 for r in rows if by_id[r['link_id']].get('can_move_right_lane'))
     nl = sum(1 for r in rows if by_id[r['link_id']].get('can_move_left_lane'))
+    nt = sum(1 for r in rows
+             if ZONE_BY_ROAD_TYPE.get(str(by_id[r['link_id']].get('road_type'))) == ZONE_TUNNEL)
     print('[build_lane_table] %s' % out_csv)
     print('  웨이포인트 %d개' % n)
     print('  우측 차로 있음 %d (%.1f%%)' % (nr, 100.0 * nr / n))
     print('  좌측 차로 있음 %d (%.1f%%)' % (nl, 100.0 * nl / n))
+    print('  터널(zone=%d) %d개 (%.1f%%)' % (ZONE_TUNNEL, nt, 100.0 * nt / n))
+    if nt == 0:
+        sys.stderr.write('[build_lane_table] ⚠️ 터널 구간이 0개다. '
+                         'link_set.json 의 road_type 을 확인할 것\n')
     return 0
 
 
