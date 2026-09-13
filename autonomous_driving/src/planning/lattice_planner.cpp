@@ -76,6 +76,16 @@ public:
     // 종방향 제약. behavior_fsm 이 min() 으로 합친다(설계 5.1.1 의 미구현 항목).
     // 목표속도가 아니라 상한이다. 제한할 이유가 없으면 behavior::kNoLimit 를 계속 낸다.
     pub_avoid_ = nh.advertise<std_msgs::Float64>("/speed_limit/avoid", 1);
+    // 지금 내보낸 경로가 기준경로(=차선 중심)에서 횡으로 얼마나 떨어진 것을
+    // 의도하는가 [m]. 왼쪽이 +. 기준경로를 그대로 낼 때는 0 이다.
+    //
+    // ⚠️ 게이트용 신호이지 정밀한 기하량이 아니다. 회피 중에는 "기동이 끝났을 때의
+    // 오프셋" 을 내므로 기동 도중의 실제 이탈량과는 다르다(안전한 쪽으로 크게 나온다).
+    // 이 값으로 거리 계산을 하면 안 된다.
+    //
+    // 쓰는 곳: 차선 인지 기반 횡보정. 회피/복귀 중에는 따라가는 경로가 차선 중심이
+    // 아니라서 카메라와 cte 의 차이(Δ)가 오염된다. 그때 보정을 꺼야 한다.
+    pub_offset_ = nh.advertise<std_msgs::Float64>("/lattice_offset", 1);
     timer_ = nh.createTimer(ros::Duration(1.0 / 30.0), &LatticePlanner::run, this);
     ROS_INFO("[lattice_planner] started");
   }
@@ -231,7 +241,7 @@ private:
   const double RETURN_ACCEL_LIMIT = 2.94;
 
   ros::Subscriber sub_path_, sub_ego_, sub_obj_;
-  ros::Publisher pub_path_, pub_cand_, pub_avoid_;
+  ros::Publisher pub_path_, pub_cand_, pub_avoid_, pub_offset_;
   ros::Timer timer_;
   nav_msgs::Path local_path_;
   morai_msgs::EgoVehicleStatus ego_;
@@ -249,6 +259,9 @@ private:
   // 차가 아니라 도로를 기준으로 잡는 것이 이 기능의 핵심이다.
   bool   ret_active_ = false;
   double ret_x_ = 0.0, ret_y_ = 0.0;
+  // 복귀곡선을 실제로 낸 틱에서 그 곡선이 기준경로에서 떨어져 있던 양 [m].
+  // buildReturnPath 가 true 를 낼 때만 유효하다.
+  double ret_offset_ = 0.0;
   // 직전에 회피하던 것이 미션 장애물이었나. 복귀 예산을 정하는 데 쓴다.
   bool   last_mission_ = false;   // 매 틱 갱신
   bool   ret_mission_  = false;   // latch 시점에 걸어두고 복귀가 끝날 때까지 유지
@@ -842,6 +855,14 @@ private:
     pub_avoid_.publish(m);
   }
 
+  // 입력이 안 모여 run() 이 조기 return 하는 동안에는 이것도 안 나간다.
+  // 받는 쪽은 타임아웃으로 처리하고, 타임아웃이면 보정을 끄는 쪽(=지금 동작)으로 둔다.
+  void publishOffset(double v)
+  {
+    std_msgs::Float64 m; m.data = v;
+    pub_offset_.publish(m);
+  }
+
   // 정적장애물 미션에서 "회피를 MISSION_AVOID_SPAN 안에서 끝내려면" 허용되는 속도.
   //
   // 두 단계다.
@@ -942,6 +963,10 @@ private:
     // y'(0) 은 아직 0 이다. 차의 실제 헤딩을 넣는 것은 다음 단계로 분리했다.
     // 끝점 고정만으로 얼마나 좋아지는지를 먼저 재기 위해서다.
     const double ps = egoy, pf = ry;
+
+    // 이 곡선은 차의 현재 횡위치에서 출발하므로, 차 위치에서의 기준경로 대비
+    // 이탈량이 곧 egoy 다. 여기까지 왔다는 것은 |egoy| >= RETURN_DONE 이라는 뜻이다.
+    ret_offset_ = egoy;
     const double D  = pf - ps;
     const double a2 =  3.0 * D / (xf * xf);
     const double a3 = -2.0 * D / (xf * xf * xf);
@@ -1016,8 +1041,8 @@ private:
     // 과보정해 CTE 가 0.2~0.5m 진동하지만(속도 비례), 차로 여유 0.809m 안이다.
     if (trigger_obs.empty() || !sp.valid) {
       nav_msgs::Path ret;
-      if (buildReturnPath(ret)) pub_path_.publish(ret);
-      else                      pub_path_.publish(local_path_);
+      if (buildReturnPath(ret)) { pub_path_.publish(ret);         publishOffset(ret_offset_); }
+      else                      { pub_path_.publish(local_path_); publishOffset(0.0); }
       publishAvoidLimit(behavior::kNoLimit);   // 제한 없음. 지나고 나면 여기로 돌아온다
       clearCandidates();
       return;
@@ -1033,6 +1058,7 @@ private:
     std::vector<nav_msgs::Path> cands = generateCandidates(cum, sp, mission);
     if (cands.empty()) {
       pub_path_.publish(local_path_);
+      publishOffset(0.0);                      // 기준경로를 그대로 낸다
       publishAvoidLimit(behavior::kNoLimit);
       clearCandidates();
       return;
@@ -1058,6 +1084,7 @@ private:
     publishAvoidLimit(mission ? missionSpeedLimit(sp, LANE_OFFSET[best]) : behavior::kNoLimit);
 
     pub_path_.publish(cands[best]);          // 선택 경로 -> 제어
+    publishOffset(LANE_OFFSET[best]);        // 이 회피가 의도하는 횡오프셋
     publishCandidates(cands, best, blocked); // 후보 전체 -> RViz
   }
 };
