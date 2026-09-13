@@ -424,6 +424,89 @@ private:
   // 후보 경로 생성 (기준경로 시작점 기준 local 프레임 -> 3차곡선 -> map 복귀)
   // offset 0 후보도 의미가 있다. 3차곡선이 차의 현재 횡위치(egoy)에서 기준경로로
   // 부드럽게 복귀시키므로, "그대로 간다" 가 곧 "제 차선으로 돌아온다" 가 된다.
+  // 차의 현재 헤딩 [rad, world].
+  double egoYaw() const
+  {
+    const auto& q = odom_.pose.pose.orientation;
+    return std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+                      1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  }
+
+  // 기준경로를 기준으로 한 차의 헤딩 오차를 기울기 dy/dx 로. 경로 프레임에서 쓴다.
+  //
+  // tan 은 90도 근처에서 발산한다. 그렇게까지 틀어져 있으면 어차피 다항식으로
+  // 표현할 상황이 아니므로 각을 먼저 자른다. 자르는 편이 터무니없는 곡선을
+  // 그려놓고 "예산 초과" 로 경고만 찍는 것보다 낫다.
+  static double headingSlope(double ego_yaw, double path_yaw)
+  {
+    double d = ego_yaw - path_yaw;
+    while (d >  M_PI) d -= 2.0 * M_PI;
+    while (d < -M_PI) d += 2.0 * M_PI;
+    const double kMax = 30.0 * M_PI / 180.0;
+    d = std::max(-kMax, std::min(kMax, d));
+    return std::tan(d);
+  }
+
+  // 5차 다항식. y(0)=p0, y'(0)=s0, y''(0)=0, y(L)=p1, y'(L)=0, y''(L)=0.
+  //
+  // ── 왜 3차가 아니라 5차인가 ─────────────────────────────────────────────
+  // 다항식에 걸 수 있는 조건 수 = 계수 개수다. 3차는 계수가 4개뿐이라
+  // 양 끝의 위치와 기울기를 걸면 자리가 다 찬다. 그래서 예전 코드는
+  // y'(0)=0 으로 두고 **차의 실제 헤딩을 버렸다** - 기준경로와 평행하게
+  // 출발하는 경로를 그리니 차가 못 따라가고, 그것이 차선 밟기의 원인이었다.
+  // (2026-09-07 주행: 복귀 latch 242회, overshoot 경고 209회)
+  //
+  // 5차는 계수가 6개라 시작 헤딩을 넣으면서 **양 끝 곡률까지 0** 으로 묶을 수
+  // 있다. 끝 곡률 0 은 기준경로와 만나는 지점에서 조향각이 연속이라는 뜻이다.
+  //
+  // ── 계수 유도 ──────────────────────────────────────────────────────────
+  // y''(0)=0 에서 a2=0 이고, a0=p0, a1=s0 은 바로 나온다. 나머지 셋은
+  // D = p1 - p0 - s0*L,  E = -s0*L 로 두면
+  //     a3 = (10D - 4E)/L^3,  a4 = (7E - 15D)/L^4,  a5 = (6D - 3E)/L^5
+  // s0=0 이면 익숙한 y = D(10t^3 - 15t^4 + 6t^5) 로 돌아간다.
+  struct Quintic {
+    double a0 = 0.0, a1 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0;   // a2 는 항상 0
+    double y(double x) const
+    { return a0 + a1 * x + x * x * x * (a3 + x * (a4 + x * a5)); }
+    double ddy(double x) const
+    { return 6.0 * a3 * x + 12.0 * a4 * x * x + 20.0 * a5 * x * x * x; }
+  };
+
+  static Quintic makeQuintic(double p0, double s0, double p1, double L)
+  {
+    Quintic q;
+    q.a0 = p0;
+    q.a1 = s0;
+    if (L < 1e-6) return q;
+    const double D = p1 - p0 - s0 * L;
+    const double E = -s0 * L;
+    const double L2 = L * L, L3 = L2 * L, L4 = L3 * L, L5 = L4 * L;
+    q.a3 = (10.0 * D - 4.0 * E) / L3;
+    q.a4 = ( 7.0 * E - 15.0 * D) / L4;
+    q.a5 = ( 6.0 * D -  3.0 * E) / L5;
+    return q;
+  }
+
+  // 이 곡선이 요구하는 횡가속도 [m/s^2].
+  //
+  // ⚠️ 예전에는 3차곡선의 최대 곡률이 6|D|/L^2 라는 **해석식**을 썼다. 5차의
+  // 대응값은 (10/sqrt(3))|D|/L^2 ~= 5.774|D|/L^2 인데, 그건 s0=0 일 때만이다.
+  // 시작 헤딩이 들어가면 최댓값에 닫힌 형태가 없다. 그래서 상수를 갈아끼우지
+  // 않고 **곡선을 훑어 직접 잰다.** 여기를 해석식으로 두면 "제때 못 피한다"
+  // 경고와 미션 감속 요청이 조용히 틀린 값으로 돌아간다.
+  //
+  // 곡률 대신 y'' 를 쓰는 근사는 예전 코드 그대로다(kappa = y''/(1+y'^2)^1.5).
+  // 분모를 빼면 요구치를 과대평가하므로 안전한 쪽으로 틀린다.
+  static double requiredLatAccel(const Quintic& q, double L, double v_mps)
+  {
+    if (L < 1e-6) return 0.0;
+    double m = 0.0;
+    const int kSamples = 40;
+    for (int i = 0; i <= kSamples; ++i)
+      m = std::max(m, std::fabs(q.ddy(L * static_cast<double>(i) / kSamples)));
+    return m * v_mps * v_mps;
+  }
+
   std::vector<nav_msgs::Path> generateCandidates(const std::vector<double>& cum, const Span& sp,
                                                  bool mission)
   {
@@ -467,6 +550,10 @@ private:
     // 이 후보만은 최대 offset 기준(d_max) 길이를 그대로 쓴다.
     double d_max = 0.0;
     for (double off : LANE_OFFSET) d_max = std::max(d_max, std::fabs(off));
+    // ⚠️ 상수 6.0 은 3차곡선의 최대 곡률 6|D|/L^2 을 뒤집은 것이라 5차에는 맞지
+    // 않는다(대응값 5.774). 일부러 그대로 둔다 - 6 을 쓰면 L 이 조금 길게 나와
+    // 예산 안쪽으로 들어가고, 시작 헤딩이 들어가면 요구치가 이 근사보다 커질 수
+    // 있으므로 그 여유가 필요하다. 실제 요구치는 requiredLatAccel 이 따로 잰다.
     const double reach0 = std::max(v_mps * std::sqrt(6.0 * d_max / LAT_ACCEL_LIMIT),
                                    MIN_TRANSITION);
 
@@ -658,20 +745,22 @@ private:
       //   출발한다. 그래야 offset 0 후보가 "제 차선으로 부드럽게 복귀" 를
       //   표현하고, 이미 회피 중일 때도 지금 있는 자리에서 이어진다.
       //   지연된 경우엔 그 지점까지 기준경로를 따라가 있으므로 0 에서 시작한다.
-      double ps = 0.0;
+      //
+      //   시작 기울기도 같은 조건이다. 지연된 경우엔 차가 그 지점까지 기준경로를
+      //   따라가 있으므로 경로와 나란하다(s0=0). 지금 시작하는 경우에만 차의
+      //   실제 헤딩이 의미를 가진다.
+      double ps = 0.0, s0 = 0.0;
       if (i_start == 0) {
         double egox, egoy;
         toLocal(odom_.pose.pose.position.x, odom_.pose.pose.position.y, egox, egoy);
         ps = egoy;
+        s0 = headingSlope(egoYaw(), theta);
       }
       double pf = ey + off;      // 끝 횡위치 (offset)
 
-      // 3차곡선: y(0)=ps, y'(0)=0, y(xf)=pf, y'(xf)=0
-      double a0 = ps, a1 = 0.0;
-      double a2 = 3.0 * (pf - ps) / (xf * xf);
-      double a3 = -2.0 * (pf - ps) / (xf * xf * xf);
+      const Quintic qc = makeQuintic(ps, s0, pf, xf);
 
-      // 이 곡선이 실제로 요구하는 횡가속도. 최대 곡률이 6*D/L^2 이므로 v^2 를 곱한다.
+      // 이 곡선이 실제로 요구하는 횡가속도.
       //
       // 예산(0.3G)을 넘으면 "제때 못 피한다" 는 뜻이다. 예전에는 끝점이 도망가느라
       // 이 상황이 아예 드러나지 않았다 - 항상 여유로운 곡선을 그려놓고 그 앞부분만
@@ -680,12 +769,10 @@ private:
       // 여기서 바로 경고하지 않고 후보별로 담아두는 이유: 못 피하는 작은 offset
       // (-1.0 등)은 늘 압축돼 한계를 넘는데, 어차피 선택되지 않는다. 그것까지
       // 경고하면 진짜 위험한 경우가 묻힌다. run() 에서 **고른 후보만** 본다.
-      cand_accel_.back() = (xf > 1e-6)
-          ? 6.0 * std::fabs(pf - ps) / (xf * xf) * v_mps * v_mps
-          : 0.0;
+      cand_accel_.back() = requiredLatAccel(qc, xf, v_mps);
 
       for (double x = 0.0; x < xf; x += X_INTERVAL) {
-        double y = a3 * x * x * x + a2 * x * x + a1 * x + a0;
+        double y = qc.y(x);
         double wx, wy; toWorld(x, y, wx, wy);
         geometry_msgs::PoseStamped ps_msg;
         ps_msg.header.frame_id = "map";
@@ -958,22 +1045,19 @@ private:
       return false;
     }
 
-    // 3차곡선: y(0)=ps, y'(0)=0, y(xf)=pf, y'(xf)=0
-    //
-    // y'(0) 은 아직 0 이다. 차의 실제 헤딩을 넣는 것은 다음 단계로 분리했다.
-    // 끝점 고정만으로 얼마나 좋아지는지를 먼저 재기 위해서다.
+    // 5차곡선. 복귀곡선은 언제나 차의 현재 위치에서 출발하므로 시작 기울기에
+    // 차의 실제 헤딩이 그대로 들어간다.
     const double ps = egoy, pf = ry;
+    const double s0 = headingSlope(egoYaw(), theta);
 
     // 이 곡선은 차의 현재 횡위치에서 출발하므로, 차 위치에서의 기준경로 대비
     // 이탈량이 곧 egoy 다. 여기까지 왔다는 것은 |egoy| >= RETURN_DONE 이라는 뜻이다.
     ret_offset_ = egoy;
-    const double D  = pf - ps;
-    const double a2 =  3.0 * D / (xf * xf);
-    const double a3 = -2.0 * D / (xf * xf * xf);
+    const Quintic qr = makeQuintic(ps, s0, pf, xf);
 
-    // 요구 횡가속도(최대 곡률 6|D|/xf^2). 예산을 넘으면 차가 못 따라가 오버슈트가
-    // 남는다. 조용히 넘어가지 않도록 경고한다 - 회피 쪽 cand_accel_ 과 같은 취지다.
-    const double need = 6.0 * std::fabs(D) / (xf * xf) * v_mps * v_mps;
+    // 요구 횡가속도. 예산을 넘으면 차가 못 따라가 오버슈트가 남는다. 조용히
+    // 넘어가지 않도록 경고한다 - 회피 쪽 cand_accel_ 과 같은 취지다.
+    const double need = requiredLatAccel(qr, xf, v_mps);
     if (need > a_ret)
       ROS_WARN_THROTTLE(1.0,
           "[lattice] return needs %.2f m/s^2 (limit %.2f, span %.1fm) - overshoot likely",
@@ -982,7 +1066,7 @@ private:
     out = nav_msgs::Path();
     out.header = local_path_.header;
     for (double x = 0.0; x < xf; x += X_INTERVAL) {
-      const double y = ps + a2 * x * x + a3 * x * x * x;
+      const double y = qr.y(x);
       double wx, wy;
       toWorld(egox + x, y, wx, wy);
       geometry_msgs::PoseStamped p;

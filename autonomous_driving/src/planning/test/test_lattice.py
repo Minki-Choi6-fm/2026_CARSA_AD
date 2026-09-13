@@ -13,7 +13,7 @@ test_lattice : lattice_planner 회피 선택을 시뮬 없이 검증한다.
 """
 import sys
 import time
-from math import hypot
+from math import atan2, cos, degrees, hypot, radians, sin
 
 import rospy
 from nav_msgs.msg import Path
@@ -61,18 +61,23 @@ def ego(speed_kmh=20.0, y=0.0, origin=(0.0, 0.0)):
     return e
 
 
-def odom(y=0.0, origin=(0.0, 0.0)):
+def odom(y=0.0, origin=(0.0, 0.0), yaw=0.0):
     """lattice_planner 가 위치를 여기서 받는다 (2026-08-29 전환).
 
     ego() 와 같은 자리를 가리켜야 한다 - 둘이 어긋나면 테스트가 재현하는 상황이
-    실제와 달라진다. heading 0 이므로 쿼터니언은 항등이다.
+    실제와 달라진다.
+
+    yaw [rad] 는 기준경로(+x 직선)에 대한 차의 헤딩이다. 2026-09-13 에 추가했다 -
+    그전에는 쿼터니언이 항등으로 고정이라 헤딩이 늘 0 이었고, 그래서 경로 생성이
+    차의 헤딩을 쓰는지 무시하는지를 이 테스트로는 가를 수 없었다.
     """
     o = Odometry()
     o.header.frame_id = 'odom'
     o.child_frame_id = 'base_link'
     o.pose.pose.position.x = origin[0]
     o.pose.pose.position.y = origin[1] + y
-    o.pose.pose.orientation.w = 1.0
+    o.pose.pose.orientation.z = sin(yaw / 2.0)
+    o.pose.pose.orientation.w = cos(yaw / 2.0)
     return o
 
 
@@ -197,7 +202,7 @@ class Harness:
                 return p.pose.position.x - self._origin[0]
         return None
 
-    def _settle(self, origin, ego_y, speed, obs=()):
+    def _settle(self, origin, ego_y, speed, obs=(), yaw=0.0):
         """입력을 1.2초간 쏘고 마지막 /lattice_path 를 돌려준다.
 
         run_case 와 같은 이유로 마지막 것을 쓴다 - 30Hz 타이머라 첫 메시지는
@@ -205,7 +210,7 @@ class Harness:
         """
         path = straight_path(origin)
         e = ego(speed, ego_y, origin)
-        od = odom(ego_y, origin)
+        od = odom(ego_y, origin, yaw)
         o = objects(list(obs))
         self._obs = list(obs)
         self._origin = origin
@@ -256,6 +261,35 @@ class Harness:
         ok = abs(drift) <= tol
         print('  %-30s 합류점 %.1f -> %.1f m  이동 %+.2f m (<=%.1f)  %s'
               % (name, ma, mb, drift, tol, 'OK' if ok else '** 차를 따라감 **'))
+        return ok
+
+    def run_heading_case(self, name, ego_yaw_deg, ego_y=-2.3, speed=38.0, tol_deg=1.5):
+        """복귀 곡선이 차의 실제 헤딩에서 출발하는가.
+
+        2026-09-07 주행에서 나온 차선 밟기의 원인이 여기였다. 경로를 3차곡선으로
+        만들면 계수가 4개뿐이라 양 끝 위치·기울기를 걸고 나면 자리가 없고,
+        그래서 y'(0)=0 - **차의 헤딩을 무시하고 기준경로와 나란히 출발** - 이
+        강제됐다. 차가 따라갈 수 없는 경로라 횡오차가 부호를 뒤집으며 커졌다
+        (실측: 복귀 latch 242회, overshoot 경고 209회).
+
+        5차는 계수가 6개라 시작 헤딩을 넣고도 양 끝 곡률을 0 으로 묶을 수 있다.
+        이 테스트는 그 회귀를 막는다 - 3차로 되돌리면 측정값이 0도로 떨어진다.
+
+        차를 기준경로에서 ego_y 만큼 띄우고 헤딩만 ego_yaw_deg 로 틀어놓은 뒤,
+        발행된 경로의 **처음 두 점이 이루는 각**을 잰다.
+        """
+        got = self._settle((0.0, 0.0), ego_y, speed, yaw=radians(ego_yaw_deg))
+        if not got or len(got.poses) < 2:
+            print('  %-30s 경로 없음  ** 실패 **' % name)
+            return False
+
+        a, b = got.poses[0].pose.position, got.poses[1].pose.position
+        start_deg = degrees(atan2(b.y - a.y, b.x - a.x))
+        err = abs(start_deg - ego_yaw_deg)
+        ok = err <= tol_deg
+        print('  %-30s 시작각 %+.2f도  기대 %+.2f도 (오차 %.2f<=%.1f)  %s'
+              % (name, start_deg, ego_yaw_deg, err, tol_deg,
+                 'OK' if ok else '** 헤딩 무시됨(3차로 되돌아갔나) **'))
         return ok
 
     def run_mission_return_case(self, name, mobs, origin_before, origin_after,
@@ -463,6 +497,13 @@ def main():
     # 못박는다**. 이 케이스가 그 조건을 직접 잰다. 지금은 복귀 곡선 자체가 없어
     # 실패하는 것이 정상이다.
     results.append(h.run_pin_case('복귀 곡선 끝점 고정', ego_y=-2.3, speed=38.0))
+
+    # --- 경로가 차의 실제 헤딩에서 출발하는가 (2026-09-13, 5차 다항식) ---
+    #
+    # 차를 우측 2.3m 에 띄운 채 헤딩만 좌/우로 틀어 두 방향 다 본다. 한 방향만
+    # 보면 부호를 뒤집어 놓아도 통과할 수 있다.
+    results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (좌 +8도)',  8.0))
+    results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (우 -6도)', -6.0))
 
     # 미션 회피 직후의 복귀는 나갈 때와 같은 0.5G 를 쓴다 (2026-08-21).
     #
