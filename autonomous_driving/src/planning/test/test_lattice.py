@@ -24,29 +24,63 @@ from morai_msgs.msg import EgoVehicleStatus, ObjectStatusList, ObjectStatus
 from visualization_msgs.msg import MarkerArray
 
 LANE_WIDTH = 3.51          # lattice_planner.cpp 와 같은 값
+
+# 터널 구간 좌표 (map/lane_table.csv 의 zone=1 구간, 2026-09-13 확인).
+# 터널은 s 1878.3 ~ 1996.8 m 이고 구간 마진은 zone::kZoneMargin = 25 m 다.
+#   deep = 앞뒤 25m 가 전부 터널   -> 좌측 2.5m 까지 열린다
+#   edge = 터널이지만 깊지 않다     -> 우측 금지는 걸리고 좌측은 kNudgeMax(2.0)
+TUNNEL_DEEP = (-15.791, -513.071)   # s 1929.8
+TUNNEL_EDGE = (23.686, -491.489)    # s 1884.8  (입구에서 6.5m)
+TUNNEL_EXIT = (-68.685, -541.379)   # s 1989.8  (출구에서 7.0m)
+OUTSIDE     = (70.404, -323.839)    # s 1699.8  일반 구간
+
+# 터널 진행 방향. 이 방향으로 가짜 경로를 돌려놓아야 lane_table 최근접 검색이
+# 성공해서 **도로 경계 게이트가 실제로 걸린다**(frame() 주석 참고).
+TUNNEL_YAW = radians(-151.4)
 PATH_LEN   = 140           # LOCAL_PATH_SIZE
 STEP       = 0.6           # waypoint 간격 [m]
 
 
-def straight_path(origin=(0.0, 0.0)):
-    """+x 방향 직선 기준경로. 횡오차를 y 로 바로 읽을 수 있어 검증이 쉽다.
+def frame(origin=(0.0, 0.0), yaw=0.0):
+    """경로 프레임 <-> world 변환 한 쌍을 돌려준다.
 
-    origin 을 주면 그 좌표에서 시작한다. 정적장애물 미션 예외는 장애물의 절대
-    좌표로 판정하므로, 그 근처로 경로를 옮겨야 게이트가 열린다.
+    yaw 를 준 이유 (2026-09-14): 도로 경계 게이트는 후보가 지나갈 구간을
+    lane_table 에서 최근접 검색으로 찾는데, 가짜 경로가 실제 전역경로에서
+    3m 넘게 벗어나면 조회가 실패해 **게이트가 통째로 건너뛰어진다**. 그러면
+    구간 규칙을 시험하려 해도 아무것도 안 걸린다. 실제 경로 방향으로 돌려놓으면
+    가짜 직선이 실제 경로 위에 얹힌다 (터널은 118.5m 에 걸쳐 직선에서 0.69m 만
+    벗어나므로 이 근사가 성립한다).
     """
+    c, sn = cos(yaw), sin(yaw)
+
+    def to_world(d, lat=0.0):
+        return (origin[0] + c * d - sn * lat, origin[1] + sn * d + c * lat)
+
+    def to_lat(x, y):
+        return -sn * (x - origin[0]) + c * (y - origin[1])
+
+    return to_world, to_lat
+
+
+def straight_path(origin=(0.0, 0.0), yaw=0.0):
+    """기준경로 직선. yaw=0 이면 +x 방향이라 횡오차를 y 로 바로 읽을 수 있다.
+
+    origin 을 주면 그 좌표에서 시작한다. 정적장애물 미션 예외와 도로 경계
+    게이트는 절대 좌표로 판정하므로, 그 근처로 경로를 옮겨야 게이트가 열린다.
+    """
+    to_world, _ = frame(origin, yaw)
     p = Path()
     p.header.frame_id = 'map'
     for i in range(PATH_LEN):
         ps = PoseStamped()
         ps.header.frame_id = 'map'
-        ps.pose.position.x = origin[0] + i * STEP
-        ps.pose.position.y = origin[1]
+        ps.pose.position.x, ps.pose.position.y = to_world(i * STEP)
         ps.pose.orientation.w = 1.0
         p.poses.append(ps)
     return p
 
 
-def ego(speed_kmh=20.0, y=0.0, origin=(0.0, 0.0)):
+def ego(speed_kmh=20.0, y=0.0, origin=(0.0, 0.0), yaw=0.0):
     """y 는 기준경로에서의 횡오차. 좌측이 +, 우측이 - 다.
 
     ※ lattice_planner 는 2026-08-29 부터 위치를 /odom 에서 받는다. 이 함수는
@@ -54,14 +88,14 @@ def ego(speed_kmh=20.0, y=0.0, origin=(0.0, 0.0)):
       소비자(behavior_fsm 등)와 형태를 맞추기 위해서다.
     """
     e = EgoVehicleStatus()
-    e.position.x = origin[0]
-    e.position.y = origin[1] + y
+    to_world, _ = frame(origin, yaw)
+    e.position.x, e.position.y = to_world(0.0, y)
     e.heading = 0.0
     e.velocity.x = speed_kmh        # 브릿지가 km/h 원본을 그대로 넘긴다
     return e
 
 
-def odom(y=0.0, origin=(0.0, 0.0), yaw=0.0):
+def odom(y=0.0, origin=(0.0, 0.0), yaw=0.0, path_yaw=0.0):
     """lattice_planner 가 위치를 여기서 받는다 (2026-08-29 전환).
 
     ego() 와 같은 자리를 가리켜야 한다 - 둘이 어긋나면 테스트가 재현하는 상황이
@@ -74,18 +108,25 @@ def odom(y=0.0, origin=(0.0, 0.0), yaw=0.0):
     o = Odometry()
     o.header.frame_id = 'odom'
     o.child_frame_id = 'base_link'
-    o.pose.pose.position.x = origin[0]
-    o.pose.pose.position.y = origin[1] + y
+    to_world, _ = frame(origin, path_yaw)
+    o.pose.pose.position.x, o.pose.pose.position.y = to_world(0.0, y)
     o.pose.pose.orientation.z = sin(yaw / 2.0)
     o.pose.pose.orientation.w = cos(yaw / 2.0)
     return o
 
 
-def objects(items, pedestrians=()):
+def objects(items, pedestrians=(), yaw=0.0):
     """items/pedestrians = [(x, y, size)] -> ObjectStatusList
 
-    size 는 한 변 길이다. lattice 는 반경을 0.5*max(size.x, size.y) 로 잡고
-    최소 0.3m 를 보장한다.
+    size 는 한 변 길이다.
+
+    yaw [rad] 는 물체의 방향이다. lattice 는 2026-09-03 부터 원 근사를 버리고
+    **방향 있는 상자**로 판정하므로(guardrail 오차단 수정), 물체가 경로와
+    나란하지 않으면 횡방향으로 차지하는 폭이 커진다. 한 변 1.0m 인 정사각형도
+    경로와 28.6도 어긋나면 반폭이 0.5 -> 0.68m 가 된다.
+
+    그래서 경로를 돌려서 시험할 때는 물체도 같이 돌려야 한다. 실제 도로 위
+    장애물도 도로와 나란히 놓여 있다.
     """
     lst = ObjectStatusList()
 
@@ -95,6 +136,7 @@ def objects(items, pedestrians=()):
         o.position.y = y
         o.size.x = size
         o.size.y = size
+        o.heading = degrees(yaw)      # lattice 는 도 단위로 읽는다
         return o
 
     for x, y, size in items:
@@ -210,7 +252,7 @@ class Harness:
         """
         path = straight_path(origin)
         e = ego(speed, ego_y, origin)
-        od = odom(ego_y, origin, yaw)
+        od = odom(ego_y, origin, yaw=yaw)
         o = objects(list(obs))
         self._obs = list(obs)
         self._origin = origin
@@ -261,6 +303,39 @@ class Harness:
         ok = abs(drift) <= tol
         print('  %-30s 합류점 %.1f -> %.1f m  이동 %+.2f m (<=%.1f)  %s'
               % (name, ma, mb, drift, tol, 'OK' if ok else '** 차를 따라감 **'))
+        return ok
+
+    def run_no_right_case(self, name, origin, obs, speed=20.0, yaw=0.0):
+        """이 구간에서 **우측 후보가 하나도 생성되지 않는가.**
+
+        터널은 편도 1차선이라 차로 밖이 벽이다. 그런데 도로 경계 게이트는
+        |offset| <= road::kNudgeMax(2.0) 를 표도 안 보고 통과시키므로
+        (코스의 75% 가 우측 차로 없음이라 그 우회가 없으면 아무 데서도 못 비켜간다),
+        게이트로는 -1.0 / -2.0 을 막을 수 없다. 후보 자체를 안 만들어야 한다.
+
+        /lattice_candidates 마커의 y 를 origin 기준으로 읽어 부호를 센다.
+        """
+        self.cands = None
+        self.run_case('(내부) ' + name, obs, 0.0, origin=origin, speed=speed, yaw=yaw)
+        if not getattr(self, 'cands', None):
+            print('  %-30s 후보 마커 없음  ** 실패 **' % name)
+            return False
+
+        _, to_lat = frame(origin, yaw)
+        offs = []
+        for m in self.cands.markers:
+            if not m.points:
+                continue
+            offs.append(max((to_lat(p.x, p.y) for p in m.points), key=abs))
+        if not offs:
+            print('  %-30s 후보 0개  ** 실패 **' % name)
+            return False
+
+        right = [o for o in offs if o < -0.05]
+        ok = not right
+        print('  %-30s 후보 %d개 [%s]  우측 %d개  %s'
+              % (name, len(offs), ' '.join('%+.1f' % o for o in sorted(offs)),
+                 len(right), 'OK' if ok else '** 벽 쪽 후보가 살아있다 **'))
         return ok
 
     def run_heading_case(self, name, ego_yaw_deg, ego_y=-2.3, speed=38.0, tol_deg=1.5):
@@ -316,16 +391,18 @@ class Harness:
         return ok
 
     def run_case(self, name, obs, expect, tol=0.25, peds=(), speed=20.0, max_g=None,
-                 touch_x_min=None, ego_y=0.0, origin=(0.0, 0.0), expect_avoid_kmh=None):
+                 touch_x_min=None, ego_y=0.0, origin=(0.0, 0.0), expect_avoid_kmh=None,
+                 yaw=0.0):
         """obs 를 놓고 lattice 가 고른 경로의 최대 횡변위를 잰다.
 
         touch_x_min 을 주면 "차선을 이보다 앞에서 밟지 않는다" 까지 함께 본다.
         ego_y 를 주면 차를 경로에서 옆으로 띄운 채 시작한다(복귀 검증용).
         """
-        path = straight_path(origin)
-        e = ego(speed, ego_y, origin)
-        od = odom(ego_y, origin)
-        o = objects(obs, peds)
+        path = straight_path(origin, yaw)
+        e = ego(speed, ego_y, origin, yaw)
+        # 차가 경로와 나란히 놓이도록 헤딩도 경로 방향으로 준다.
+        od = odom(ego_y, origin, yaw=yaw, path_yaw=yaw)
+        o = objects(obs, peds, yaw)
         self._obs = list(obs)
         self._origin = origin
         self.got = None
@@ -346,8 +423,9 @@ class Harness:
             print('  %-34s 결과 없음 (lattice_planner 가 떠 있나?)' % name)
             return False
 
-        # 기준경로가 y=0 직선이므로 횡변위 = |y|. 부호도 같이 본다.
-        ys = [p.pose.position.y - origin[1] for p in self.got.poses]
+        # 경로 프레임으로 투영해 횡변위를 읽는다. 부호도 같이 본다.
+        _, to_lat = frame(origin, yaw)
+        ys = [to_lat(p.pose.position.x, p.pose.position.y) for p in self.got.poses]
         far = max(ys, key=abs)
         ok = abs(abs(far) - abs(expect)) <= tol and (expect == 0 or far * expect > 0)
         gtxt = ''
@@ -504,6 +582,61 @@ def main():
     # 보면 부호를 뒤집어 놓아도 통과할 수 있다.
     results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (좌 +8도)',  8.0))
     results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (우 -6도)', -6.0))
+
+    # --- 터널 구간 (2026-09-14) ---
+    #
+    # 터널은 편도 1차선이라 **좌우가 뒤집힌 구간**이다. 평소에는 왼쪽이 황색
+    # 중앙선이고 오른쪽이 2차로라 회피가 오른쪽으로 가는데, 터널은 오른쪽이 벽이고
+    # 중앙선을 넘는 것이 유일한 회피 방향이다(터널 안에서만 허용되는 미션 규칙).
+    #
+    # 구간은 MGeo road_type=2 에서 온다 -> map/lane_table.csv 의 zone 열.
+    def ahead(origin, yaw, d, size):
+        to_world, _ = frame(origin, yaw)
+        x, y = to_world(d)
+        return [(x, y, size)]
+
+    # 벽 쪽 후보가 생성 자체가 안 되는가. 게이트로는 못 막는 것이라 제일 중요하다.
+    results.append(h.run_no_right_case(
+        '터널: 우측 후보 없음', TUNNEL_DEEP,
+        ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.0), yaw=TUNNEL_YAW))
+
+    # 작은 상자(반경 0.5) -> 필요 0.5+0.95+0.5 = 1.95m -> +2.0 이면 된다
+    results.append(h.run_case('터널: 작은 상자 -> 좌측 +2.0',
+                              ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.0),
+                              2.0, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
+
+    # 큰 상자(반경 0.8) -> 필요 0.8+0.95+0.5 = 2.25m -> +2.0 으로는 모자라고
+    # kNudgeMax(2.0)를 넘는 +2.5 가 필요하다. 구간이 상한을 올려줘야 나온다.
+    results.append(h.run_case('터널 깊은 곳: 큰 상자 -> 좌측 +2.5',
+                              ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.6),
+                              2.5, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
+
+    # ⚠️ 구간 마진의 대가. 입구/출구 25m 안에서는 "깊다" 가 아니라 좌측 상한이
+    # kNudgeMax(2.0) 로 남는다. 큰 상자를 못 피하고 0 을 낸다(= 종방향으로 푼다).
+    # 의도된 동작이다 - 마진은 터널 안 GPS 드리프트 예산(20m)이고, 드리프트를
+    # 실측해 마진을 줄이면 이 사각지대도 같이 줄어든다.
+    #
+    # ⚠️ 이 케이스는 **도로 경계 게이트가 실제로 걸려야** 성립한다. 가짜 경로를
+    # TUNNEL_YAW 로 돌려놓지 않으면 lane_table 조회가 실패해 게이트가 건너뛰어지고
+    # +2.5 가 그냥 통과한다 (2026-09-14 에 실제로 이 함정에 빠졌다).
+    results.append(h.run_case('터널 입구(깊지 않음): 큰 상자 -> 못 피하고 0',
+                              ahead(TUNNEL_EDGE, TUNNEL_YAW, 15.0, 1.6),
+                              0.0, origin=TUNNEL_EDGE, yaw=TUNNEL_YAW))
+
+    # 출구 근처도 같은 이유로 깊지 않다 - 중앙선이 터널 밖으로 새면 안 된다
+    results.append(h.run_no_right_case(
+        '터널 출구 근처: 우측 후보 없음', TUNNEL_EXIT,
+        ahead(TUNNEL_EXIT, TUNNEL_YAW, 15.0, 1.0), yaw=TUNNEL_YAW))
+
+    # 터널 밖에서는 기존 동작 그대로 - 우측으로 피한다 (터널 세트 누출 방지)
+    results.append(h.run_case('터널 밖: 기존대로 우측 -2.0',
+                              [(OUTSIDE[0] + 15.0, OUTSIDE[1], 1.0)],
+                              -2.0, origin=OUTSIDE))
+
+    # 터널에서는 장애물이 없어도 속도 상한이 걸린다 (zone::kTunnelSpeed)
+    results.append(h.run_case('터널: 장애물 없어도 10km/h 상한',
+                              [], 0.0, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW,
+                              expect_avoid_kmh=10.0))
 
     # 미션 회피 직후의 복귀는 나갈 때와 같은 0.5G 를 쓴다 (2026-08-21).
     #

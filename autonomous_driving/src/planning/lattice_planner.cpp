@@ -22,6 +22,7 @@
 #include "planning/behavior_core.hpp"
 #include "planning/acc_core.hpp"   // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
 #include "planning/road_core.hpp"  // 옆 차로 유무 - 도로 밖 후보를 거른다
+#include "planning/zone_core.hpp"  // 구간별 제약 - 터널에서 좌우가 뒤집힌다
 #include <ros/package.h>
 #include <string>
 #include <vector>
@@ -147,6 +148,22 @@ private:
   // 우측 비용을 |offset| 에 비례시켜 충돌을 면하는 가장 작은 회피가 뽑히게 한다.
   //                                      0    -1.0  -2.0  -3.0  -3.51  +3.51
   const std::vector<double> BASE_WEIGHT  = {0.0, 1.0, 2.0, 3.0,  4.0,   20.0};
+
+  // 터널 전용 후보와 비용.
+  //
+  // **음수(우측)가 아예 없다.** 터널은 편도 1차선이라 차로 밖이 벽이다.
+  // 게이트로 거르는 것으로는 못 막는다 - road::kNudgeMax 가 |offset| <= 2.0 을
+  // 표도 안 보고 통과시키기 때문이다(코스의 75% 가 우측 차로 없음이라 그 우회가
+  // 없으면 아무 데서도 못 비켜간다). 그래서 후보 자체를 안 만든다.
+  //
+  // 왼쪽은 중앙선 너머(대향 차로)지만 터널 안에서만 허용되는 미션 규칙이다.
+  // 상한 2.5m 근거는 zone_core.hpp kTunnelMaxLeft 주석 참고.
+  //
+  // 비용에 20 짜리 "최후수단" 이 없다. 여기서는 왼쪽이 유일한 회피 방향이라
+  // 벌하면 안 된다. 대신 |offset| 비례로 두어 가장 작은 회피가 뽑히게 한다.
+  //                                           0    +1.0  +1.5  +2.0  +2.5
+  const std::vector<double> TUNNEL_OFFSET = {0.0,  1.0,  1.5,  2.0, zone::kTunnelMaxLeft};
+  const std::vector<double> TUNNEL_WEIGHT = {0.0,  1.0,  2.0,  3.0,  4.0};
   const double CAR_HALF_WIDTH = 0.95;   // Ioniq5 폭 1.892 / 2
   const double SAFE_MARGIN    = 0.5;    // 안전 여유
   const double COLLISION_PENALTY = 100.0;
@@ -287,6 +304,54 @@ private:
   // 2026-09-03 실패: 오탐으로 우측 -3.51 을 골랐는데 12m 앞에서 우측 차로가
   // 끝나 인도로 올라갔다. 전역경로의 75% 가 우측 차로 없는 구간이다.
   road::LaneTable lane_table_;
+
+  // 이번 틱의 구간 제약. run() 이 매 틱 updateZone() 으로 갱신한다.
+  zone::Rules zone_;
+
+  // 이번 틱에 쓸 후보/비용 세트. 둘은 반드시 같은 길이여야 한다 -
+  // cand_accel_ / cand_allowed_ / blocked / publishCandidates 가 전부
+  // 같은 인덱스로 짝지어져 있다.
+  const std::vector<double>& offsetSet() const {
+    return zone_.forbid_right ? TUNNEL_OFFSET : LANE_OFFSET;
+  }
+  const std::vector<double>& weightSet() const {
+    return zone_.forbid_right ? TUNNEL_WEIGHT : BASE_WEIGHT;
+  }
+
+  // 자차 위치에서 구간을 조회한다. 매 틱 한 번만 부른다 - 틱 중간에 바뀌면
+  // generateCandidates 와 selectLane 이 서로 다른 세트를 보게 된다.
+  //
+  // ⚠️ 표가 없거나 위치를 모르면 **일반 구간**으로 둔다. 터널 규칙을 기본값으로
+  //    두면 코스 전체가 망가지고, 표 없음은 생성자가 이미 ROS_ERROR 로 알린다.
+  //
+  // 구간 판정에 자차 위치를 쓰고 후보 구간을 안 쓰는 이유: 마진이 25m 라 기동
+  // 구간(터널 최저속에서 21m)을 이미 덮는다. 그리고 터널 안은 GPS 음영이라
+  // 위치 자체가 흘러가는데, 그 드리프트를 덮으라고 둔 마진이다.
+  void updateZone()
+  {
+    zone_ = zone::Rules();
+    if (!lane_table_.loaded()) return;
+
+    const std::size_t gi = lane_table_.nearestIndex(odom_.pose.pose.position.x,
+                                                    odom_.pose.pose.position.y);
+    if (gi == road::kNoIndex) return;
+
+    const std::size_t m  = lane_table_.indexSpan(zone::kZoneMargin);
+    const std::size_t lo = (gi > m) ? gi - m : 0;
+    const bool near = lane_table_.spanAnyZone(lo, gi + m, road::kZoneTunnel);
+    const bool deep = lane_table_.spanAllZone(lo, gi + m, road::kZoneTunnel);
+    zone_ = zone::rulesFor(near, deep);
+
+    if (near != zone_prev_near_) {
+      ROS_INFO("[lattice] zone %s (wp %zu, +-%zu wp) - right %s, left nudge %.2f m, limit %.1f km/h",
+               near ? "TUNNEL" : "normal", gi, m,
+               zone_.forbid_right ? "FORBIDDEN" : "ok",
+               zone_.max_left_nudge > 0.0 ? zone_.max_left_nudge : road::kNudgeMax,
+               zone_.speed_limit * 3.6);
+      zone_prev_near_ = near;
+    }
+  }
+  bool zone_prev_near_ = false;
   // 후보별 "도로 안인가". generateCandidates 가 채우고 selectLane 이 쓴다.
   std::vector<char> cand_allowed_;
 
@@ -549,7 +614,7 @@ private:
     // 가장 큰 회피(3.51m)를 시작하기에 이미 늦은 시점에야 알아차린다. 그래서
     // 이 후보만은 최대 offset 기준(d_max) 길이를 그대로 쓴다.
     double d_max = 0.0;
-    for (double off : LANE_OFFSET) d_max = std::max(d_max, std::fabs(off));
+    for (double off : offsetSet()) d_max = std::max(d_max, std::fabs(off));
     // ⚠️ 상수 6.0 은 3차곡선의 최대 곡률 6|D|/L^2 을 뒤집은 것이라 5차에는 맞지
     // 않는다(대응값 5.774). 일부러 그대로 둔다 - 6 을 쓰면 L 이 조금 길게 나와
     // 예산 안쪽으로 들어가고, 시작 헤딩이 들어가면 요구치가 이 근사보다 커질 수
@@ -561,7 +626,7 @@ private:
     cand_allowed_.clear();
     cand_accel_limit_ = a_lat;
 
-    for (double off : LANE_OFFSET) {
+    for (double off : offsetSet()) {
       nav_msgs::Path cand;
       cand.header.frame_id = "map";
       const double a_off = std::fabs(off);
@@ -681,7 +746,12 @@ private:
       // 차로 안에서 비켜가는 수준(|offset| <= kNudgeMax)은 게이트 대상이 아니다.
       // 옆 차로가 없어도 해야 한다 - 안 그러면 편도 1차선 구간의 정적장애물 앞에서
       // 그냥 선다(2026-09-03 실측). 자세한 근거는 road_core.hpp kNudgeMax 주석.
-      if (a_off > 1e-9 && !road::isNudge(off)) {
+      // "차로 안에서 비켜가기" 상한. 터널에서는 구간이 이 값을 올린다 -
+      // 좌측이 유일한 회피 방향인데 기본 2.0m 로는 NPC(필요 2.40m)를 못 피한다.
+      // 우측은 애초에 후보에 없으므로 이 완화가 벽 쪽으로 새지 않는다.
+      const double nudge_max = (zone_.max_left_nudge > 0.0 && off > 0.0)
+                                 ? zone_.max_left_nudge : road::kNudgeMax;
+      if (a_off > 1e-9 && a_off > nudge_max) {
         if (!lane_table_.loaded()) {
           cand_allowed_.back() = 0;
           out.push_back(cand);
@@ -829,7 +899,7 @@ private:
   int selectLane(const std::vector<nav_msgs::Path>& cands,
                  const std::vector<Obs>& obs, std::vector<bool>& blocked)
   {
-    std::vector<double> weight = BASE_WEIGHT;
+    std::vector<double> weight = weightSet();
     blocked.assign(cands.size(), false);
 
     for (size_t i = 0; i < cands.size(); ++i) {
@@ -938,7 +1008,14 @@ private:
 
   void publishAvoidLimit(double v)
   {
-    std_msgs::Float64 m; m.data = v;
+    // 구간 상한을 여기서 한 번에 합친다. 출구가 네 군데라 각 자리에서 min() 을
+    // 하면 하나를 빠뜨리기 쉽다.
+    //
+    // ⚠️ 의미가 조금 늘어난다 - 이 토픽은 "회피 때문에 필요한 감속" 이었는데
+    // 이제 "구간 때문에 필요한 감속" 도 싣는다. behavior_fsm 이 어차피 모든
+    // 제약을 min() 으로 합치므로 동작은 같다. 진단에서 이유를 가려야 할 일이
+    // 생기면 /speed_limit/zone 으로 분리하는 것이 맞다.
+    std_msgs::Float64 m; m.data = std::min(v, zone_.speed_limit);
     pub_avoid_.publish(m);
   }
 
@@ -1096,6 +1173,9 @@ private:
   {
     if (!(has_path_ && has_ego_ && has_obj_ && has_odom_)) return;
 
+    // 구간을 먼저 정한다. 아래 후보 생성·비용·속도상한이 전부 이것을 본다.
+    updateZone();
+
     // 회피를 촉발할 대상: NPC + 정적장애물 (보행자 제외 - 보행자는 정지 대상)
     std::vector<Obs> trigger_obs = gatherObstacles(false);
 
@@ -1165,10 +1245,10 @@ private:
     //
     // 미션 구간에서만 낸다. 고주로 등에서 같은 처리를 하면 고속 주행 중에 24km/h
     // 상한이 걸려 훨씬 위험하다.
-    publishAvoidLimit(mission ? missionSpeedLimit(sp, LANE_OFFSET[best]) : behavior::kNoLimit);
+    publishAvoidLimit(mission ? missionSpeedLimit(sp, offsetSet()[best]) : behavior::kNoLimit);
 
     pub_path_.publish(cands[best]);          // 선택 경로 -> 제어
-    publishOffset(LANE_OFFSET[best]);        // 이 회피가 의도하는 횡오프셋
+    publishOffset(offsetSet()[best]);        // 이 회피가 의도하는 횡오프셋
     publishCandidates(cands, best, blocked); // 후보 전체 -> RViz
   }
 };
