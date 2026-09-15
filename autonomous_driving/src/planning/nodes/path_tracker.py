@@ -72,7 +72,9 @@ LOCAL_PATH_SIZE  = 140      # 앞으로 볼 waypoint 개수 (약 0.6m 간격 →
                             #     제동거리  = v^2/2a = 46m (감속 3m/s^2)
                             #     반응 여유 = 4초 * 16.67 = 67m
                             #   → 84m. lattice 는 자체 end_idx 로 앞 30m 만 쓰므로 영향 없음.
-IS_CLOSED_PATH   = False    # 경로가 안 닫혀있음(시작≠끝). 폐곡선 코스로 다시 따면 True
+IS_CLOSED_PATH   = True     # 전역경로가 path_smooth_closed.csv(폐루프)라 시작=끝.
+                            #   False 로 두면 PathManager 가 경로 끝을 완주로 보고
+                            #   끝↔처음을 안 이어서 마지막 구간에서 어긋난다.
 MAX_STEER        = 0.65     # 안전 클램프 [rad] (약 37도) - 큰 조향각 튐 방지
                             #   0.5 -> 0.65. 0.5(28.6도)는 우리가 스스로 채운 족쇄였다.
                             #   diag_steer.py 실측: 명령한 각이 그대로 실제 조향각이 되고
@@ -140,7 +142,23 @@ class PathTracker:
         self.lattice_stamp = None
         self.acc_velocity = None         # ACC가 준 목표속도 [m/s]
         self.acc_stamp = None
-        self.cmd_pub   = rospy.Publisher('/ctrl_cmd', CtrlCmd, queue_size=1)
+
+        # 제어 출력을 낼지 (기본 켬). 팀 vehicle_control 을 쓸 때 false 로 둔다.
+        #   rosrun  : _control:=false
+        #   launch  : <param name="control" value="false"/>
+        #
+        # ⚠️ 노드 자체를 끄면 안 된다. 이 노드는 제어기이기 전에 경로 공급원이다
+        #    (/global_path, /local_path -> lattice_planner). 끄면 회피가 통째로
+        #    멈춘다. 그래서 노드는 살리고 제어 출력만 끄는 스위치를 둔다.
+        #
+        # ⚠️ 제어기 둘이 동시에 /ctrl_cmd 를 내면 서로 덮어쓰는데 양쪽 로그는
+        #    정상으로 보인다. 반드시 한쪽만 켤 것.
+        self.control_enabled = rospy.get_param('~control', True)
+        if not self.control_enabled:
+            rospy.loginfo('[path_tracker] 제어 출력 꺼짐 - 경로 공급만 한다 '
+                          '(/ctrl_cmd 는 다른 제어기 몫)')
+        self.cmd_pub = (rospy.Publisher('/ctrl_cmd', CtrlCmd, queue_size=1)
+                        if self.control_enabled else None)
         self.gpath_pub = rospy.Publisher('/global_path', Path, queue_size=1, latch=True)
         self.lpath_pub = rospy.Publisher('/local_path', Path, queue_size=1)
         rospy.Subscriber('/lattice_path', Path, self.lattice_callback)
@@ -287,6 +305,9 @@ class PathTracker:
         else:
             accel, brake = 0.0, min(1.0, BRAKE_BASE + BRAKE_GAIN * (-err))
 
+        if self.cmd_pub is None:
+            return                        # 제어 출력 꺼짐 (경로 공급만 한다)
+
         cmd = CtrlCmd()
         cmd.longlCmdType = 1
         cmd.accel = accel
@@ -321,6 +342,8 @@ class PathTracker:
         return fallback
 
     def _publish_stop(self):
+        if self.cmd_pub is None:
+            return                        # 제어 출력 꺼짐 - 정지도 다른 제어기 몫
         cmd = CtrlCmd()
         cmd.longlCmdType = 1
         cmd.accel = 0.0

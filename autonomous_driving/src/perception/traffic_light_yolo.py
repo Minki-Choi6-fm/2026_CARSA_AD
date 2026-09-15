@@ -14,6 +14,8 @@ Front 카메라(/camera1/image_jpeg/compressed)를 구독해서
   /traffic_light_active            (std_msgs/String) - 동시에 켜진 색 전부, 예: "RED,GREEN_ARROW_LEFT"
   /traffic_light_debug/compressed  (sensor_msgs/CompressedImage) - 디버그용
 """
+import os
+
 import cv2
 import numpy as np
 import rospy
@@ -71,8 +73,23 @@ HOLD_TIMEOUT_SEC = 0.8
 
 class TrafficLightYolo:
     def __init__(self):
-        rospy.loginfo("[traffic_light_yolo] loading YOLO model (첫 실행시 자동 다운로드)...")
-        self.model = YOLO("yolo11n.pt")  # 가장 가벼운 버전, 실시간 처리에 적합
+        # 모델 경로. 기본값은 repo 안(weights/)이라 인터넷 의존이 없다.
+        #
+        # ⚠️ 예전엔 YOLO("yolo11n.pt") 였는데, 그러면 ultralytics 가 파일을 못 찾을 때
+        #    GitHub 에서 자동 다운로드한다. 대회장에 인터넷이 없으면 여기서 멈추고,
+        #    받아지더라도 저장 위치가 실행 디렉터리라 매번 달라진다.
+        #    camera_detection_node 의 best.pt 와 같은 방식(repo 안 + rosparam)으로 맞춘다.
+        default_model = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), 'weights', 'yolo11n.pt')
+        model_path = rospy.get_param('~model_path', default_model)
+
+        if not os.path.exists(model_path):
+            rospy.logfatal("[traffic_light_yolo] model file not found: %s", model_path)
+            rospy.logfatal("  put the weights there, or pass _model_path:=<path>")
+            raise SystemExit(1)
+
+        rospy.loginfo("[traffic_light_yolo] loading YOLO model: %s", model_path)
+        self.model = YOLO(model_path)  # COCO 사전학습. class 9 = traffic light
         rospy.loginfo("[traffic_light_yolo] model loaded")
 
         self.status_pub = rospy.Publisher('/traffic_light_status', String, queue_size=1)
