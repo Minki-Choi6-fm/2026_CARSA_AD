@@ -2,9 +2,24 @@
 <!--
   팀 perception 스택 실행 (2026-08-27 planning 이 작성).
 
-  실행:  roslaunch autonomous_driving perception.launch
+  ⚠️ 이 파일은 단독 실행용이 아니다 - autonomous_driving.launch가 include해서 쓰거나,
+     localization_test.launch(+ 2026-09-14부터 base_link_to_lidar tf 포함됨)를 먼저
+     띄운 채로 이 파일을 따로 실행한다.
+     (2026-09-14: 예전엔 "localization.launch"라는 별도 파일이 tf를 채워줬는데,
+     2026-09-05~06 sim_rate 패키지 통합 때 그 tf 발행 노드들이 autonomous_driving.launch
+     로 옮겨가면서 그 파일 자체가 없어짐 - 아래 "전제" 항목이 그 낡은 이름을 그대로
+     갖고 있었음. perception.launch만 단독으로(다른 tf 소스 없이) 띄우면 tf 트리가
+     비어서 global_transform_node가 "lidar 프레임 없음" 경고를 계속 낸다 - 실측 확인됨.
+     localization_test.launch에 base_link_to_lidar가 없어서 그 조합으로도 같은 문제가
+     났었는데, 이번에 그 tf를 추가해서 해결함.)
+
+  실행 (택1):
+    roslaunch autonomous_driving autonomous_driving.launch   (perception:=true가 기본값, 전체 스택)
+    또는
+    roslaunch autonomous_driving localization_test.launch   (한 터미널)
+    roslaunch autonomous_driving perception.launch          (다른 터미널)
   전제:  udp_bridge (/lidar/points, /camera1/…) 와
-         localization.launch (tf: base_link->lidar, odom->base_link) 가 떠 있어야 한다.
+         tf(base_link->lidar, odom->base_link)가 떠 있어야 한다 - 위 둘 중 하나면 충족됨.
 
   ┌─ 흐름 ──────────────────────────────────────────────────────────────────┐
   │ /lidar/points ─> lidar_node ──────────┐                                 │
@@ -66,7 +81,7 @@
         name="object_fusion_node" output="screen"/>
 
   <!-- 4) 라이다 좌표 -> 전역(odom) 좌표.
-       tf 를 쓰므로 base_link->lidar (localization.launch) 와
+       tf 를 쓰므로 base_link->lidar (autonomous_driving.launch 또는 localization_test.launch) 와
        odom->base_link (ekf_localization_node) 가 둘 다 있어야 한다.
        ※ 이 좌표에는 EKF 오차가 실린다(횡 RMS ~1m 실측). 설계 4.1/8.1 참고. -->
   <node if="$(arg camera)" pkg="autonomous_driving" type="global_transform_node.py"

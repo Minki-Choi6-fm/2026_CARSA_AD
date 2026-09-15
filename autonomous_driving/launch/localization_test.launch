@@ -24,6 +24,15 @@
   <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_gps"
         args="0 0 0 0 0 0 base_link gps"/>
 
+  <!-- !!! 2026-09-14 추가 !!! perception.launch가 base_link->lidar tf를 요구하는데
+       (global_transform_node가 lidar->base_link->odom 경로로 조회함) 이 launch엔
+       원래 없어서, "localization_test.launch + perception.launch" 조합으로 띄우면
+       lidar 프레임 자체가 없다는 경고가 계속 뜸(실측 확인됨). autonomous_driving.launch
+       것과 동일 값(x=1.4, z=1.23 - MORAI 센서 설정과 일치해야 함, 2026-08-26 기준)으로
+       추가해서 이 launch만으로도 perception 테스트가 되게 함. -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_lidar"
+        args="1.4 0 1.23 0 0 0 base_link lidar"/>
+
   <!-- !!! 2026-09-09 재설계 !!! ekf_localization_node의 출력을 더 이상 최종 /odom으로
        안 씀(위치를 속도적분으로 만드는 방식이 급가감속 스파이크의 원인이었음 -
        localization_node.cpp 상단 주석 참고). /odom/ekf_internal로 내부용 remap하고,

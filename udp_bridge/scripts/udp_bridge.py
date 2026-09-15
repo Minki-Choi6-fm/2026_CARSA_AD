@@ -438,6 +438,18 @@ class CollisionReceiverUDP:
       쓰레기값을 내보내는 것이 제일 나쁘다(km/h 를 m/s 로 착각해 12.96배가 됐던
       전례가 있다). 다시 재려면:
         python3 scripts/diag_udp_dump.py --port 9092
+
+    2026-09-14 버그 수정 - 실제 충돌 없어도 매 프레임 COLLISION 경고가 뜸:
+      원인은 objType -1인 슬롯을 실제 충돌 객체로 오판한 것. 처음엔 "-1도
+      빈 슬롯이겠거니" 추측했는데 틀림 - morai_msgs/ObjectStatus.msg에 "type:
+      0=Pedestrian, 1=NPC vehicle, 2=Static object, -1=Ego vehicle"로 이미
+      정의돼있었음(진작 봤어야 했음). 즉 -1은 "빈 슬롯"이 아니라 MORAI가 항상
+      끼워넣는 "ego 차량 자기 자신" 참고 엔트리 - 실측에서 위치가 프레임마다
+      안 바뀐 건 그때 차가 정지해 있어서였을 뿐, 애초에 위치값 자체는
+      판정 기준이 아니었음. _parse()에서 objType==-1(자기 자신, 무조건 제외)과
+      objType==0+id==0+위치(0,0)(구조체 0-초기화된 진짜 빈 슬롯)를 별도
+      조건으로 분리해서 고침 - 후자 조건은 원래 있던 것 그대로라 진짜 보행자
+      (objType 0)가 원점 아닌 곳에 있는 경우까지 잘못 걸러내지 않음.
     """
     HEADER = b'#CollisionData$'
     DATA_OFFSET = 39          # header15 + len4 + aux12 + sec4 + nsec4 (패킹 가정)
@@ -477,9 +489,23 @@ class CollisionReceiverUDP:
                 off = self.DATA_OFFSET + i * self.DATA_SIZE
                 t, oid = struct.unpack('<hh', raw[off:off + 4])
                 px, py, pz, gx, gy, gz = struct.unpack('<ffffff', raw[off + 4:off + 28])
-                # objType 0 이고 id 0 이면 빈 슬롯으로 본다
+                # !!! 2026-09-14 수정(1차 시도 틀림 - 2차로 정정) !!! objType -1을
+                # "무효/빈 슬롯"으로 잘못 짚었었음 - morai_msgs/ObjectStatus.msg에
+                # "type: 0=Pedestrian, 1=NPC vehicle, 2=Static object, -1=Ego vehicle"
+                # 로 명시돼있음. 즉 -1은 빈 슬롯이 아니라 "이 엔트리는 ego 차량
+                # 자기 자신"이라는 뜻 - MORAI가 충돌 목록에 참고용으로 항상 자기
+                # 위치를 하나 끼워넣는 것으로 보임(실측에서 위치가 안 바뀌었던 건
+                # 그때 차가 정지해 있었기 때문). 이건 "상대와의 충돌"이 아니므로
+                # 여전히 빼는 게 맞지만, 이유가 "빈 슬롯"이 아니라 "자기 자신"임 -
+                # 그래서 id==0 조건을 안 붙임(ego는 id가 뭐든 항상 제외).
+                # 안 채워진 진짜 빈 슬롯은 구조체가 0으로 초기화된 채 와서
+                # objType 0(우연히 Pedestrian과 같은 값) + id 0 + 위치 (0,0)으로
+                # 온다 - 이건 원래 조건 그대로 유지(진짜 보행자가 원점 아닌 곳에
+                # 있으면 안 걸러지게, id/위치 조건까지 다 맞아야만 제외).
+                if t == -1:
+                    continue  # ego 차량 자기 자신 엔트리 - 충돌 상대가 아님
                 if t == 0 and oid == 0 and px == 0.0 and py == 0.0:
-                    continue
+                    continue  # 안 채워진 빈 슬롯(0-초기화 값)
                 objs.append({'type': t, 'id': oid, 'pos': (px, py, pz),
                              'offset': (gx, gy, gz)})
             return {'sec': sec, 'nsec': nsec, 'objects': objs}
