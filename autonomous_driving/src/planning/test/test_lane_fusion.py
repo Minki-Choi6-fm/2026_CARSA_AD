@@ -80,6 +80,21 @@ def main():
     ok &= check('겹치는 구간이 없으면 빈 리스트',
                 lane_center_points(no_overlap_left, no_overlap_right, step=5.0) == [])
 
+    # near_extrapolate_m: 관측 시작점(8m)이 차와 멀면, 그만큼(최대 5m) 당겨서 시작
+    far_left = _Line([1.75, 0, 0, 0], 8.0, 20.0)
+    far_right = _Line([-1.75, 0, 0, 0], 8.0, 20.0)
+    default_pts = lane_center_points(far_left, far_right, step=4.0, near_extrapolate_m=0.0)
+    ok &= check('near_extrapolate_m=0이면 관측된 시작점(8m)부터',
+                near(default_pts[0][0], 8.0))
+    pulled_pts = lane_center_points(far_left, far_right, step=4.0, near_extrapolate_m=5.0)
+    ok &= check('near_extrapolate_m=5이면 3m부터(8-5) 당겨짐',
+                near(pulled_pts[0][0], 3.0))
+    clipped = lane_center_points(_Line([1.75, 0, 0, 0], 2.0, 20.0),
+                                  _Line([-1.75, 0, 0, 0], 2.0, 20.0),
+                                  step=4.0, near_extrapolate_m=5.0)
+    ok &= check('당겨도 x=0(차 앞범퍼) 밑으로는 안 내려감(2-5=-3 -> 0)',
+                near(clipped[0][0], 0.0))
+
     # --- base_link_to_map -----------------------------------------------------
     # 차가 map(10,10)에 있고 정북(yaw=90deg)을 보고 있을 때, base_link (5,0)(전방
     # 5m)은 map에서 (10, 15)여야 한다.

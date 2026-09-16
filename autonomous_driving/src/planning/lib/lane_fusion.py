@@ -43,13 +43,23 @@ def eval_poly(coeff, x):
     return c0 + c1 * x + c2 * x * x + c3 * x * x * x
 
 
-def lane_center_points(left, right, step=2.0):
+def lane_center_points(left, right, step=2.0, near_extrapolate_m=5.0):
     """left, right: LaneLine 유사 객체(.coeff, .x_min, .x_max 속성만 있으면 됨 -
     실제 morai_msgs/LaneLine 이든 테스트용 더미든 상관없다, duck typing).
     두 선이 동시에 관측된 구간(겹치는 x 범위)에서만 중앙점을 만든다 - 한쪽만
     보이는 구간을 억지로 절반씩 외삽하면 실제 차로폭과 어긋날 수 있어서다.
+
+    !!! 2026-09-15 추가 !!! CLRerNet은 차선 하나당 점을 5개(interp(pred, n=5))만
+    성기게 주기 때문에, 관측구간 시작(x_min)이 차 바로 앞이 아니라 꽤 떨어진
+    지점부터인 경우가 많음(실측: "보정이 저 멀리서부터 걸린다"). /lane_lines
+    스펙 자체("x_min/x_max는 실제 관측구간만, 외삽 금지")는 그대로 두고, 이
+    함수 안에서만 국소적으로 x_start를 최대 near_extrapolate_m[m]만큼 차 쪽으로
+    당겨서 이미 피팅된 다항식을 짧게 외삽한다 - 저차 다항식을 관측구간 바로
+    옆으로 몇 m 늘리는 정도는 오차가 크지 않고, 무제한 외삽(스펙이 막으려던 것)
+    과는 다르다. x=0(차 앞범퍼) 밑으로는 안 내려감.
     반환: [(x,y), ...] base_link 좌표, x 오름차순. 겹치는 구간이 too short 면 []."""
     x_start = max(left.x_min, right.x_min)
+    x_start = max(0.0, x_start - near_extrapolate_m)
     x_end = min(left.x_max, right.x_max)
     if x_end - x_start < step:
         return []
@@ -93,11 +103,12 @@ def stitch_path(near_points, far_points, min_gap=1.0):
 
 
 def build_corrected_path(mode, local_path_points, left_line, right_line,
-                          ego_x, ego_y, ego_yaw, min_gap=1.0):
+                          ego_x, ego_y, ego_yaw, min_gap=1.0, near_extrapolate_m=5.0):
     """이번 tick에 발행할 최종 local path(map, [(x,y),...])를 결정한다.
 
     local_path_points: /local_path 그대로(map, 가까운->먼 순) - 전역경로 폴백용.
     left_line/right_line: 이번 tick에 쓸 만한(fresh + SIDE 일치) LaneLine, 없으면 None.
+    near_extrapolate_m: lane_center_points 참고 - 보정 시작점을 차 쪽으로 당기는 폭[m].
     """
     if mode == MODE_INTERSECTION:
         return list(local_path_points)
@@ -107,7 +118,7 @@ def build_corrected_path(mode, local_path_points, left_line, right_line,
         # SHADOW인데도 못 봤으면(터널+검출 실패 동시) 그래도 전역경로가 최후의 수단.
         return list(local_path_points)
 
-    near_bl = lane_center_points(left_line, right_line)
+    near_bl = lane_center_points(left_line, right_line, near_extrapolate_m=near_extrapolate_m)
     if not near_bl:
         return list(local_path_points)
     near_map = base_link_to_map(near_bl, ego_x, ego_y, ego_yaw)

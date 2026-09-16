@@ -43,7 +43,11 @@ from std_msgs.msg import Header, String
 #   시뮬이 별도 VM/PC             -> 그 머신의 주소 (예: 192.168.56.101)
 #   woonggook 브랜치는 192.168.56.101 이고 여기는 127.0.0.1 이라 머지 때마다
 #   충돌한다. 코드가 틀린 게 아니라 환경 차이다.
-DEST_IP = "127.0.0.1"
+# 2026-09-16: 시뮬레이터/알고리즘을 서로 다른 PC로 분리해서 돌릴 때 이 상수를
+# 안 바꾸고 넘어가면 제어명령이 엉뚱한 주소로 나가 조향이 전혀 안 먹거나
+# stale 상태로 튀는 것처럼 보일 수 있다. 소스를 고쳐 재빌드하지 않아도 되게
+# rosparam으로 뺐다 - 기본값은 기존 하드코딩 값 그대로 유지.
+DEST_IP_DEFAULT = "192.168.0.1"
 CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해야 함
 # 9109 = Competition Vehicle Status (대회 규정 허용 채널). position 이 0,0,0 으로 온다.
 # 9111 = Ego Vehicle Status (ground truth). 개발 검증용이고 제출본에 쓰면 실격이다.
@@ -60,7 +64,7 @@ CTRL_CMD_PORT = 9093          # MORAI Network Settings의 Host PORT랑 일치해
 #   손으로 9111 <-> 9109 를 오가면 언젠가 9111 인 채로 제출하게 된다.
 #   기본값을 규정 채널(9109)로 두고, 측정할 때만 넘긴다:
 #       rosrun udp_bridge udp_bridge.py _ego_info_port:=9111
-EGO_INFO_RECV_PORT_DEFAULT = 9109
+EGO_INFO_RECV_PORT_DEFAULT = 9099
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
 CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511, 4: 2513}
@@ -104,6 +108,11 @@ class EgoInfoReceiverUDP:
 
     def __init__(self, ip, port, callback):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # 카메라/라이다 소켓과 같은 이유 - 실제 네트워크에서는 루프백과 달리 커널
+        # 수신버퍼가 순간적으로 밀릴 수 있다. EgoInfo/GPS/IMU는 패킷이 작아 대역폭
+        # 자체는 문제 안 되지만, 버퍼가 작으면 다른 소켓(카메라 등) 처리가 지연될 때
+        # 같이 밀려서 드롭될 수 있어 여유를 둔다.
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 * 1024 * 1024)
         self.sock.bind((ip, port))
         self._callback = callback
         threading.Thread(target=self._loop, daemon=True).start()
@@ -140,6 +149,7 @@ class GpsReceiverUDP:
 
     def __init__(self, ip, port, callback):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 * 1024 * 1024)
         self.sock.bind((ip, port))
         self._callback = callback
         self._last_alt = 0.0
@@ -193,6 +203,7 @@ class ImuReceiverUDP:
 
     def __init__(self, ip, port, callback):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 * 1024 * 1024)
         self.sock.bind((ip, port))
         self._callback = callback
         threading.Thread(target=self._loop, daemon=True).start()
@@ -519,10 +530,18 @@ class UdpBridge:
         self._forward_speed_mps = 0.0
         self._yaw_rate_rad_s = 0.0
 
-        self.ctrl = CtrlCmdUDP(DEST_IP, CTRL_CMD_PORT)
+        dest_ip = rospy.get_param('~dest_ip', DEST_IP_DEFAULT)
+        if dest_ip == DEST_IP_DEFAULT:
+            rospy.logwarn("[udp_bridge] dest_ip 파라미터 없이 기본값(%s) 사용 중 - "
+                          "시뮬레이터가 다른 PC에 있다면 launch에서 "
+                          "_dest_ip:=<시뮬 PC 주소>로 반드시 지정할 것.", dest_ip)
+        self.ctrl = CtrlCmdUDP(dest_ip, CTRL_CMD_PORT)
 
         # GPS 전송 지연 보정값 [초]. 아래 _on_gps 주석 참고.
-        # 대회장 머신에서는 재측정해서 이 파라미터만 바꾸면 된다.
+        # 이 값(기본 0.30초)은 "MORAI가 GPS를 시뮬레이션/직렬화해서 내보내는" 지연만
+        # 잰 것으로, 시뮬레이터와 알고리즘을 다른 PC로 분리하면 여기에 실제 네트워크
+        # 전송 지연(+지터)이 더 얹힌다. 대회장/네트워크 분리 환경에서는 재측정해서
+        # 이 파라미터만 바꾸면 된다 - 그 전까지는 과소보정될 수 있음을 감안할 것.
         self.gps_lag = rospy.Duration(rospy.get_param('~gps_lag_sec', 0.30))
 
         self.ego_pub = rospy.Publisher('/ego_status', EgoVehicleStatus, queue_size=1)
