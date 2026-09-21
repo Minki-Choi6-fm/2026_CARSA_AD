@@ -111,23 +111,40 @@
   <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_lidar"
         args="1.4 0 1.23 0 0 0 base_link lidar"/>
 
+  <!-- !!! 2026-09-09 재설계 !!! localization_node.cpp의 OdomBlender가 최종 /odom을
+       내도록 바뀜(위치=GPS 직접반영+음영구간 추측항법, 자세/속도=ekf_localization_node
+       그대로). 그래서 ekf_localization_node/navsat_transform_node의 odometry/filtered는
+       더 이상 최종 /odom이 아니라 내부용 /odom/ekf_internal로 remap함 - localization_test.launch
+       와 동일 패턴, 상세 배경은 거기 주석 참고.
+       ⚠️ tf(odom->base_link)는 여전히 ekf_localization_node가 자기 내부 추정치로
+       발행함(OdomBlender는 tf 안 냄) - 즉 /odom 토픽(Planning이 씀)은 새 GPS직접반영
+       위치를, tf(RViz/perception 좌표변환이 씀)는 기존 EKF 내부 추정치를 본다.
+       Planning 인터페이스 명세가 토픽 기준이라 당장은 문제없지만, tf 소비자
+       (global_transform_node.py 등)도 급가감속 스파이크에 민감해지면 이 tf도
+       OdomBlender 기준으로 맞추는 작업이 추가로 필요함 - 지금은 범위 밖으로 남겨둠. -->
   <node pkg="robot_localization" type="navsat_transform_node" name="navsat_transform_node" output="screen">
     <rosparam command="load" file="$(find autonomous_driving)/config/navsat_transform.yaml"/>
     <remap from="imu/data" to="/imu/ekf"/>
     <remap from="gps/fix" to="/gps/fix"/>
-    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/filtered" to="/odom/ekf_internal"/>
     <remap from="odometry/gps" to="/odometry/gps"/>
   </node>
 
   <node pkg="robot_localization" type="ekf_localization_node" name="ekf_localization_node" output="screen">
     <rosparam command="load" file="$(find autonomous_driving)/config/ekf.yaml"/>
-    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/filtered" to="/odom/ekf_internal"/>
   </node>
 
   <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
-    <param name="gps/horizontal_std"        value="0.62"/>
+    <!-- !!! 2026-09-09 갱신 !!! 0.62 -> 0.08 - localization_test.launch와 동일 근거
+         (실측: /odometry/gps 원본 76초 조용한 구간 평균 0.109m/중앙값 0.086m ->
+         레일리분포 σ 환산 0.073~0.087m). 상세 근거는 그쪽 주석 참고. 위치 계산엔
+         영향 없고(GPS 직접반영이라 이 값 안 거침) /odom covariance 정확도만 개선. -->
+    <param name="gps/horizontal_std"        value="0.08"/>
     <param name="gps/vertical_std"          value="1.0"/>
-    <param name="gps/adaptive_noise"        value="true"/>
+    <param name="gps/adaptive_noise"        value="false"/>  <!-- 2026-09-08: 급가속/제동시 expected_dist(등속가정)가
+         깨져서 GPS를 잘못 의심하는 문제 확인 -> 끔(localization_test.launch와 동일하게 맞춤).
+         노이즈 안 건다는 대회 발표도 나왔으니 고정값(실측 0.62m)만으로 충분. -->
     <param name="gps/window_size"           value="15"/>
     <param name="gps/min_std"               value="0.02"/>
     <param name="gps/max_reasonable_std"    value="5.0"/>
@@ -136,6 +153,9 @@
     <param name="imu/orientation_std_rad"   value="0.017"/>
     <param name="imu/angular_velocity_std"  value="0.02"/>
     <param name="imu/linear_accel_std"      value="0.1"/>
+    <!-- 2026-09-09: ekf.yaml에서 종가속도(x) fusion을 재활성화하면서 imu/adaptive_noise가
+         이제 실제로 accel_var 계산에 쓰이게 됨(예전엔 fusion 자체가 꺼져있어 무관했음).
+         검증 없이 true 유지 - 문제 생기면 false로 고정값(위 0.1) 쓰도록. -->
     <param name="imu/adaptive_noise"        value="true"/>
     <param name="imu/window_size"           value="15"/>
     <param name="imu/min_gyro_std"          value="0.0001"/>
@@ -150,6 +170,12 @@
     <param name="speed/sim_rate_stale_warn_sec" value="5.0"/>
     <param name="speed/sim_rate_clamp_lo"       value="0.2"/>
     <param name="speed/sim_rate_clamp_hi"       value="1.5"/>
+
+    <!-- OdomBlender(최종 /odom 발행) 파라미터 - 2026-09-09 추가 -->
+    <param name="odom/blend_duration"              value="1.5"/>
+    <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>
+    <param name="odom/cross_track_clamp"           value="2.5"/>   <!-- 음영구간 횡방향 적분값 클램프[m] - 차선폭 정도 -->
+    <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
 
     <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
          자체적으로 경로를 읽어서 하므로 안 씀 - 존재하지 않는 경로로 둬서

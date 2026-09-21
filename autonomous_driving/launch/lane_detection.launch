@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<!--
+  차선인지 파이프라인 실행 (2026-09-06, yeonsoo 브랜치에서 이식).
+
+  실행:  roslaunch autonomous_driving lane_detection.launch
+  전제:  udp_bridge (/camera4/image_jpeg/compressed) 가 떠 있어야 한다.
+         localization 은 필요 없다 - 전부 카메라 프레임(base_link) 기준으로 끝남.
+
+  ┌─ 흐름 ────────────────────────────────────────────────────────────────┐
+  │ /camera4/image_jpeg/compressed                                        │
+  │   -> lane_binarize (RoI/HSV 이진화, 실선/점선 좌우 추적) -> /lane_pixels │
+  │   -> lane_lines_publisher (IPM 변환 + 3차 다항식 피팅) -> /lane_lines    │
+  └──────────────────────────────────────────────────────────────────────┘
+
+  아직 아무도 /lane_lines 를 구독하지 않는다 (planning 쪽 소비 로직 미구현).
+  지금은 신호 발행까지만 확인하는 용도.
+
+  lane_bev.py / lane_fitting.py / lane_tune.py 는 위 파이프라인과 독립된
+  별도 실험/튜닝용 노드라 여기 안 넣었다. 필요하면 각자 rosrun 으로 띄울 것.
+-->
+<launch>
+  <!-- 1) 카메라4 -> RoI/HSV 이진화 -> 좌/우 차선 픽셀 추적
+       디버그 영상(/lane_binarize_debug, /lane_mask/compressed)은 두 노드가
+       항상 발행한다 - 필요하면 rqt_image_view 로 그냥 구독해서 보면 된다. -->
+  <node pkg="autonomous_driving" type="lane_binarize.py" name="lane_binarize" output="screen"/>
+
+  <!-- 2) 픽셀 좌표 -> IPM 변환(base_link, m) -> 3차 다항식 피팅 -> /lane_lines -->
+  <node pkg="autonomous_driving" type="lane_lines_publisher.py" name="lane_lines_publisher" output="screen"/>
+</launch>
