@@ -24,12 +24,17 @@ find_package(Eigen3 REQUIRED)
 #   팀원이 도커가 아니라 로컬에서 돌리므로 그대로 두면 아무도 빌드를 못 한다.
 #   MPC 로 다시 갈 때 되살릴 것:  find_package(OsqpEigen REQUIRED)
 find_package(OpenCV REQUIRED)
-## ---- 커스텀 메시지 (2026-09-05 이관) ----
-## 예전엔 여기서 LocalizationState/LidarCluster(Array)/Detection2D(Array)/
-## RecognizedObject(Array) 를 이 패키지 자체 메시지로 등록했다. LocalizationState는
-## 실제로 쓰는 곳이 없어(발행/구독 코드가 이미 삭제된 죽은 메시지) 통째로 지웠고,
-## 나머지 6개는 "우리 메시지끼리 모아둔다" 방침에 따라 morai_msgs/msg/ 로 옮겼다
-## (morai_msgs 는 이미 의존 중이라 이 패키지가 message_generation/message_runtime을
+
+# 2026-09-22: 커스텀 메시지(LocalizationState, LidarCluster(Array), Detection2D(Array),
+# RecognizedObject(Array))는 morai_msgs로 이동함 - 이 패키지는 더 이상 메시지를 직접
+# 생성하지 않고, morai_msgs가 생성한 메시지를 그대로 가져다 씀 (아래 find_package의
+# morai_msgs 컴포넌트로 이미 연결됨).
+##
+## 2026-09-05 이관 히스토리: 예전엔 여기서 LocalizationState/LidarCluster(Array)/
+## Detection2D(Array)/RecognizedObject(Array) 를 이 패키지 자체 메시지로 등록했다.
+## LocalizationState는 실제로 쓰는 곳이 없어(발행/구독 코드가 이미 삭제된 죽은 메시지)
+## 통째로 지웠고, 나머지 6개는 "우리 메시지끼리 모아둔다" 방침에 따라 morai_msgs/msg/ 로
+## 옮겼다 (morai_msgs 는 이미 의존 중이라 이 패키지가 message_generation/message_runtime을
 ## 직접 가질 필요가 없어졌다 - morai_msgs 가 export 하는 걸 그대로 받는다).
 catkin_package(
   CATKIN_DEPENDS roscpp rospy roslib std_msgs sensor_msgs geometry_msgs nav_msgs

@@ -8,3 +8,4 @@ int32 bbox_x1
 int32 bbox_y1
 int32 bbox_x2
 int32 bbox_y2
+int32 track_id   # ByteTrack(camera_detection_node)이 부여한 프레임 간 고정 ID. 못 받으면 -1
