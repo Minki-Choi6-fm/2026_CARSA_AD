@@ -15,7 +15,7 @@ from autonomous_driving.msg import LidarCluster, LidarClusterArray
 # 그 컷은 자차 반사 제거가 목적이었고 지금은 그 역할을 아래 자차 제외 박스가 x/y/z 다 보고
 # 더 정확히 하고 있어서 중복. 게다가 근접컷을 남겨두면 추월 차량이 라이다 x=0 부근(옆으로
 # 스쳐가는 순간)을 지날 때 y가 멀어도 그대로 잘려나가는 문제가 있어서 아예 없앰.
-ROI_X_MIN, ROI_X_MAX = -30.0, 40.0               # x: 후방 30m ~ 전방 40m
+ROI_X_MIN, ROI_X_MAX = -30.0, 60.0               # x: 후방 30m ~ 전방 60m
 ROI_LATERAL_MIN, ROI_LATERAL_MAX = -15.0, 15.0   # y: 좌우 (대칭이라 부호반전 영향 없음)
 ROI_Z_MIN, ROI_Z_MAX = -3.0, 2.0                 # z: 상하 (지면 제거는 아래서 별도 처리, 여기선 극단값만 컷)
 

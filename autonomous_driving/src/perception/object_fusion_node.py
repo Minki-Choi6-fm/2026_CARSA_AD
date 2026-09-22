@@ -73,6 +73,7 @@ class ObjectFusionNode:
                         objs[i].class_name = UNKNOWN_CLASS
                         objs[i].confidence = 0.0
                         objs[i].type = TYPE_STATIC_OBSTACLE
+                        objs[i].unique_id = 0
 
         out.objects = objs
         self.obj_pub.publish(out)
@@ -88,6 +89,7 @@ class ObjectFusionNode:
         obj.class_name = UNKNOWN_CLASS
         obj.confidence = 0.0
         obj.type = class_name_to_type(obj.class_name)
+        obj.unique_id = 0
 
         point_lidar = np.array([cluster.center.x, cluster.center.y, cluster.center.z], dtype=np.float32)
         result = calibration.project_point_to_camera(point_lidar)
@@ -102,6 +104,10 @@ class ObjectFusionNode:
             obj.class_name = match.class_name
             obj.confidence = match.confidence
             obj.type = class_name_to_type(obj.class_name)
+            # 2026-09-15: ID를 여기서(카메라 ByteTrack 기준) 확정해서 넘김 - tracking_node가
+            # 더 이상 프레임 간 위치 매칭으로 ID를 새로 만들지 않고 이 값을 그대로 씀.
+            if match.track_id >= 0:
+                obj.unique_id = match.track_id
         return obj, match_idx
 
     @staticmethod
