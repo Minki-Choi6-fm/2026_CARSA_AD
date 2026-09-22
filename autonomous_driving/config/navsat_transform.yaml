@@ -16,7 +16,8 @@ yaw_offset: 0.023516
 # 고친 뒤 yaw_offset=0(원래 상태)부터 다시 정확히 재보는 중 - 이게 필요없는
 # 보정이었으면 다시 0으로 확정, 그래도 필요하면 이 값을 재조정.
 zero_altitude: true                 # 2D 주행이라 고도는 0으로 고정
-broadcast_utm_transform: false      # tf 트리 안 씀
+broadcast_cartesian_transform: false  # (구 broadcast_utm_transform, deprecated 이름 교체
+                                      # - sim_rate 패키지 config에서 이관) tf 트리 안 씀
 publish_filtered_gps: false
 use_odometry_yaw: false             # 시작시 IMU의 yaw를 그대로 기준방향으로 사용
 

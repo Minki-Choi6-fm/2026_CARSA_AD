@@ -1,583 +1,1844 @@
-// ============================================================================
-// vehicle_control.cpp
-//   LateralMPC(Rajamani 표준형 4상태 Dynamic Bicycle) + 종방향 제어 전담 노드.
-//   위치추정/경로추종은 localization_node로 완전히 이전됨 - 이 파일은
-//   /localization/state(LocalizationState) 하나만 구독해서 쓰고, GPS/waypoint csv/
-//   dead-reckoning 등은 전혀 모름. localization_node가 나중에 카메라+라이다 기반으로
-//   통째로 바뀌어도 이 파일은 절대 안 건드려도 됨.
-//
-//   종방향 제어는 "로컬라이제이션과 완전 독립"이라는 원칙에 따라, vx/ax를 오직
-//   /ego_status(경기용 181바이트 UDP -> ROS 변환 토픽)의 속도값 + IMU 실측
-//   linear_acceleration.x 로만 추정함 (LongitudinalStateEstimator).
-//
-// !!! 통합 전 확인 상태 !!!
-//   1) /localization/state 의 kappa_ref[0]을 "현재 위치 곡률"의 근사치로 씀
-//      (원래는 waypoint의 정확한 nearest_idx 곡률이었는데, 이제 그 정보가 이 노드엔
-//      없어서 horizon 첫 스텝으로 근사함 - 오차 미미할 것으로 예상되나 확인 필요)
-//   2) IMU linear_acceleration.x 채워짐 확인 완료 (정지시 x≈0/z≈9.81, 가속시 x 증가).
-//      축 정렬 양호(x=전진), 중력은 z에만 실림 -> 별도 중력보정 없이 x 그대로 ax로 사용.
-//   3) CtrlCmd 필드: front_steer[rad], rear_steer[rad] 확정 완료
-//   4) 속도 vx: 경기토픽 velocity.x(차체좌표 종방향) 직접 사용 확정
-// ============================================================================
-
 #include <ros/ros.h>
-#include <sensor_msgs/Imu.h>
-#include <morai_msgs/EgoVehicleStatus.h>
-#include <morai_msgs/CtrlCmd.h>
-#include <morai_msgs/LocalizationState.h>
+#include <ros/package.h>
 
-#include <OsqpEigen/OsqpEigen.h>
-#include <Eigen/Dense>
-#include <unsupported/Eigen/MatrixFunctions>
+#include <nav_msgs/Odometry.h>
+#include <nav_msgs/Path.h>
+
+#include <sensor_msgs/Imu.h>
+#include <std_msgs/Float64.h>
+
+#include <ros/transport_hints.h>
+
+#include <morai_msgs/CtrlCmd.h>
+
+#include <tf/tf.h>
 
 #include <vector>
-#include <algorithm>
 #include <cmath>
-#include <memory>
+#include <string>
+#include <fstream>
+#include <sstream>
+#include <limits>
+#include <algorithm>
 
 // ============================================================================
-// 1) 횡방향 MPC - 4상태 Dynamic Bicycle Model (Rajamani 표준형)
-//    (localization_node 분리 이전과 완전히 동일 - 손 안 댐)
+// Path Point
 // ============================================================================
+struct PathPoint {
+    double x;
+    double y;
+    double z;
+    double yaw;
 
-class LateralMPC {
-public:
-    struct Params {
-        int Np = 15;
-        double dt = 0.05;
-        double Lf = 1.699, Lr = 1.301;
-        double m = 1905.0, Izz = 2200.0;
-        // Cf: 문서 스펙은 15,000이나 실측 거동상 그 값이면 과조향 진동 발생.
-        // 시뮬 실효 그립에 맞춰 50,000 사용(실차 검증으로 확정된 값). Cr은 확정 120,000.
-        // Izz: hyundai_ioniq5.vehicle(Unity AssetBundle) inertiaTensor.y 원본값 2,200 확정.
-        // (m_Mass=1905.0이 우리 기존값과 정확히 일치해 원본 파일 검증됨. Unity는 Y축이
-        //  수직이라 요 관성모멘트 = inertiaTensor.y. 이전 재측정치 3,000보다 신뢰도 높음)
-        double Cf = 50000.0, Cr = 120000.0;
-        double q_ey = 8.0, q_eydot = 1.0, q_epsi = 4.0, q_epsidot = 1.0;
-        double r_delta = 2.0;
-        double r_ddelta_straight = 50.0;
-        double r_ddelta_corner = 15.0;
-        double kappa_low_thresh = 0.005;
-        double kappa_high_thresh = 0.025;
-        double delta_max = 0.698;
-        double ddelta_max = 0.10;
-    };
+    // smoothing 전 원본 곡률
+    double raw_kappa = 0.0;
+    // 경로의 부호 있는 곡률 [1/m]
+    // + : 좌회전
+    // - : 우회전
+    // 0에 가까움 : 직선
+    double signed_kappa = 0.0;
 
-    explicit LateralMPC(const Params& p) : params_(p) {}
-    const Params& params() const { return params_; }
-    void setParams(const Params& p) { params_ = p; }
+    // 곡률 기반 연속 속도 프로파일에서 계산된 이 지점의 목표속도 [m/s]
+    // (computeVelocityProfile() 참고 - 기존 SHARP/CURVE 2단계 하드코딩(18.0)을
+    //  대체하는, 곡률에 비례해 연속적으로 정해지는 값)
+    double target_v = 0.0;
+};
 
-    // 연속시간 dynamic bicycle 모델(Rajamani) -> 정확 이산화(A, B, Bd2) 반환.
-    // MPC solve와 LateralObserver가 "완전히 동일한 모델"을 써야 관측기 예측이 MPC와
-    // 일관되므로, 이산화 로직을 여기 static으로 두고 양쪽이 공유함.
-    // Bd2는 곡률 외란항(psi_dot_des = vx*kappa)에 곱해지는 입력.
-    static void discretize(const Params& p, double vx,
-                            Eigen::Matrix4d& A, Eigen::Vector4d& B, Eigen::Vector4d& Bd2) {
-        vx = std::max(vx, 1.0);
-        double Cf = p.Cf, Cr = p.Cr, Lf = p.Lf, Lr = p.Lr;
-        double m = p.m, Izz = p.Izz;
-        double a22 = -(2*Cf+2*Cr)/(m*vx);
-        double a23 = (2*Cf+2*Cr)/m;
-        double a24 = (-2*Cf*Lf+2*Cr*Lr)/(m*vx);
-        double a42 = -(2*Cf*Lf-2*Cr*Lr)/(Izz*vx);
-        double a43 = (2*Cf*Lf-2*Cr*Lr)/Izz;
-        double a44 = -(2*Cf*Lf*Lf+2*Cr*Lr*Lr)/(Izz*vx);
+// ============================================================================
+// Vehicle Controller
+// ============================================================================
+class VehicleControllerNode {
+    public:
+    VehicleControllerNode(
+        ros::NodeHandle &nh,
+        ros::NodeHandle &pnh)
+        : nh_(nh),
+          pnh_(pnh),
+          is_odom_received_(false),
+          is_imu_received_(false),
+          current_path_idx_(0)
+    {
+        // ====================================================================
+        // 1. Vehicle Parameters
+        // ====================================================================
 
-        Eigen::Matrix4d Ac;
-        Ac << 0, 1,   0, 0,
-              0, a22, a23, a24,
-              0, 0,   0, 1,
-              0, a42, a43, a44;
-        Eigen::Vector4d Bc(0, 2*Cf/m, 0, 2*Cf*Lf/Izz);
-        Eigen::Vector4d b2(0, -(2*Cf*Lf-2*Cr*Lr)/(m*vx) - vx, 0, -(2*Cf*Lf*Lf+2*Cr*Lr*Lr)/(Izz*vx));
+        // Hyundai Ioniq 5
+        // Wheelbase = 3.0 m
+        pnh_.param<double>("wheelbase", wheelbase_, 3.0);
 
-        Eigen::MatrixXd Maug = Eigen::MatrixXd::Zero(6, 6);
-        Maug.block<4,4>(0,0) = Ac;
-        Maug.block<4,1>(0,4) = Bc;
-        Maug.block<4,1>(0,5) = b2;
-        Eigen::MatrixXd Mexp = (p.dt * Maug).exp();
-        A = Mexp.block<4,4>(0,0);
-        B = Mexp.block<4,1>(0,4);
-        Bd2 = Mexp.block<4,1>(0,5);
+        // MORAI Max Wheel Angle = 40 deg
+        //
+        // 40 deg = 0.698 rad
+        pnh_.param<double>("max_steering_rad", max_steer_, 0.698);
+
+        // ====================================================================
+        // 2. Reference Speed
+        // ====================================================================
+
+        // Basic controller:
+        // 목표속도는 일정하게 사용
+        pnh_.param<double>("reference_speed_kph", reference_speed_kph_, 25.0);
+
+        // --------------------------------------------------------------------
+        // 속도 상한 (2026-09-03 planning 추가)
+        //
+        // 왜 reference_speed_kph 를 낮추는 것으로는 안 되는가:
+        //   곡률 구간별 목표속도(15 / 43 / reference)가 하드코딩돼 있어서,
+        //   reference 만 40 으로 낮추면 곡선 구간(43)이 직선(40)보다 빨라진다.
+        //   그래서 구간 판정이 끝난 "최종 목표속도" 에 상한을 씌운다.
+        //
+        // 이 상한은 FSM(/target_velocity)보다도 위에 있다. planning 이 무엇을
+        // 요구하든 이 값을 넘지 않는다 - 검증 단계에서 차를 천천히 돌리기 위한
+        // 안전장치다.
+        // --------------------------------------------------------------------
+        pnh_.param<double>("max_speed_kph", max_speed_kph_, 25.0);
+
+        max_speed_mps_ = max_speed_kph_ / 3.6;
+
+        // --------------------------------------------------------------------
+        // 곡률 기반 연속 속도 프로파일 파라미터 (2026-09-05 추가)
+        //
+        // 기존에는 SHARP/CURVE 구간이면 무조건 18.0km/h 고정이었음 - 곡률이
+        // 살짝만 넘어도, 아주 심하게 굽어도 똑같이 18km/h로 취급됨. 대신
+        // "곡률에 정확히 비례해서 연속적으로" 속도를 정하는 방식으로 교체함
+        // (v = sqrt(횡가속도한계/곡률), 코너 진입 전 미리 감속하는 backward
+        // pass까지 포함) - 예전에 다른 프로젝트에서 실측 검증했던 것과 동일한
+        // 방식. computeVelocityProfile()에서 사용.
+        // --------------------------------------------------------------------
+        pnh_.param<double>("max_lateral_accel", max_lateral_accel_, 1.8);
+
+        pnh_.param<double>("min_speed_kph", min_speed_kph_, 10.0);
+
+        pnh_.param<double>("profile_max_decel", profile_max_decel_, 2.5);
+
+        pnh_.param<double>("profile_max_accel", profile_max_accel_, 1.5);
+
+        // ====================================================================
+        // 3. Pure Pursuit Parameters
+        // ====================================================================
+
+        // 처음에는 고정 Look-ahead Distance 사용
+        //
+        // Adaptive look-ahead는 이후에 추가
+        pnh_.param<double>("lookahead_distance", lookahead_distance_, 3.0);
+
+        // --------------------------------------------------------------------
+        // Curvature-based Adaptive Look-ahead
+        //
+        // waypoint 곡률 분포 기준:
+        // |kappa| < 0.01        -> 직선/거의 직선 -> Ld = 7.0 m
+        // 0.01 <= |kappa| < 0.05 -> 일반 곡선      -> Ld = 5.0 m
+        // |kappa| >= 0.05       -> 큰 곡률 구간    -> Ld = 3.0 m
+        //
+        // 현재 위치부터 preview_distance만큼 앞쪽 경로를 확인하고,
+        // 그 구간의 max |kappa|를 이용해서 Look-ahead를 결정한다.
+        // --------------------------------------------------------------------
+        pnh_.param<double>("lookahead/straight_kappa_threshold", straight_kappa_threshold_, 0.01);
+
+        pnh_.param<double>("lookahead/sharp_kappa_threshold", sharp_kappa_threshold_, 0.05);
+
+        // Hysteresis 폭
+        //
+        // straight <-> curve:
+        //   직선 -> 일반곡선 : 0.01 + 0.002 = 0.012
+        //   일반곡선 -> 직선 : 0.01 - 0.002 = 0.008
+        //
+        // curve <-> sharp:
+        //   일반곡선 -> 급곡선 : 0.05 + 0.005 = 0.055
+        //   급곡선 -> 일반곡선 : 0.05 - 0.005 = 0.045
+        pnh_.param<double>(
+            "lookahead/straight_kappa_hysteresis",
+            straight_kappa_hysteresis_,
+            0.002);
+
+        pnh_.param<double>("lookahead/sharp_kappa_hysteresis", sharp_kappa_hysteresis_, 0.005);
+
+        pnh_.param<double>("lookahead/straight_distance", straight_lookahead_, 16.0);
+
+        pnh_.param<double>("lookahead/curve_distance", curve_lookahead_, 8.75);
+
+        pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 3.5);
+
+        pnh_.param<double>("lookahead/rate_up", lookahead_rate_up_, 2.5); // Ld 증가 최대 속도 [m/s]
+
+        pnh_.param<double>("lookahead/rate_down", lookahead_rate_down_, 6); // Ld 감소 최대 속도 [m/s]
+
+        // 시작 시 직선 기준으로 초기화
+        filtered_lookahead_ = straight_lookahead_;
+
+        pnh_.param<double>("lookahead/preview_distance", curvature_preview_distance_, 22.0);
+
+        // ====================================================================
+        // 4. PID Parameters
+        // ====================================================================
+
+        pnh_.param<double>("pid/kp", kp_, 0.55);
+
+        pnh_.param<double>("pid/ki", ki_, 0.05);
+
+        pnh_.param<double>("pid/kd", kd_, 0.1);
+
+        pnh_.param<double>("pid/integral_limit", integral_limit_, 5.0);
+
+        // ====================================================================
+        // 5. Control Rate
+        // ====================================================================
+
+        double control_rate_hz;
+
+        pnh_.param<double>("control_rate_hz", control_rate_hz, 30.0);
+
+        control_period_ = 1.0 / std::max(control_rate_hz, 1.0);
+
+        // ====================================================================
+        // 6. State Initialization
+        // ====================================================================
+
+        current_x_ = 0.0;
+        current_y_ = 0.0;
+        current_z_ = 0.0;
+
+        current_yaw_ = 0.0;
+
+        current_speed_ = 0.0;
+
+        current_yaw_rate_ = 0.0;
+
+        integral_error_ = 0.0;
+        prev_speed_error_ = 0.0;
+        filtered_steering_ = 0.0;
+        steering_filter_initialized_ = false;
+
+        pnh_.param<double>("steering_lpf_alpha", steering_lpf_alpha_, 0.4);
+        // ====================================================================
+        // 7. Load Waypoint CSV
+        // ====================================================================
+
+        std::string csv_path;
+
+        // 기본값은 /root/catkin_ws/... 로 박혀 있었다(도커에서 root로 개발하던
+        // 시절 흔적, 2026-09-06 정리) - 유저 계정으로 돌리면 존재하지 않는
+        // 경로라 launch 없이 rosrun만 하면 바로 ROS_FATAL로 죽었다.
+        // ros::package::getPath 로 패키지 위치를 런타임에 구하면 계정/설치
+        // 위치가 달라도 항상 맞는 기본값이 된다.
+        pnh_.param<std::string>(
+            "waypoint_csv",
+            csv_path,
+            ros::package::getPath("autonomous_driving") +
+                "/path/path_smooth_closed.csv");
+
+        if (!loadPath(csv_path)) {
+            ROS_FATAL("[vehicle_control] Failed to load waypoint CSV: %s", csv_path.c_str());
+
+            ros::shutdown();
+            return;
+        }
+        // waypoint 전체의 경로 곡률 계산
+        calculatePathCurvature();
+        // 곡률 기반 연속 속도 프로파일 계산 (SHARP/CURVE 18.0 고정 대체)
+        computeVelocityProfile();
+        // ====================================================================
+        // CSV Logging
+        // ====================================================================
+
+        std::string log_path;
+
+        // 마찬가지로 /root/... 흔적 정리 (2026-09-06). /tmp 는 계정과 무관하게
+        // 항상 쓸 수 있어서 launch 인자를 안 넘기고 rosrun만 해도 안전하다.
+        pnh_.param<std::string>("log_csv_path", log_path, "/tmp/vehicle_control_log.csv");
+
+        csv_log_.open(log_path);
+
+        if (!csv_log_.is_open()) {
+            ROS_WARN("[LOG] Cannot open CSV log: %s", log_path.c_str());
+        }
+        else {
+            csv_log_
+                << "time,"
+                << "nearest_idx,"
+                << "target_idx,"
+                << "x,"
+                << "y,"
+                << "z,"
+                << "yaw,"
+                << "lateral_error_m,"
+                << "heading_error_rad,"
+                << "speed_kph,"
+                << "target_x,"
+                << "target_y,"
+                << "lookahead_distance,"
+                << "alpha,"
+                << "raw_curvature,"
+                << "path_curvature,"
+                << "steering_pp,"
+                << "steering_heading,"
+                << "steering_lateral,"
+                << "steering_rad,"
+                << "steering_deg,"
+                << "accel,"
+                << "brake,"
+                << "yaw_rate,"
+                << "path_source,"
+                << "speed_source"
+                << std::endl;
+
+            log_start_time_ = ros::Time::now();
+
+            ROS_INFO("[LOG] Saving CSV to: %s", log_path.c_str());
+        }
+
+        // ====================================================================
+        // 8. ROS Subscriber
+        // ====================================================================
+
+        sub_odom_ = nh_.subscribe("/odom", 1, &VehicleControllerNode::odomCallback, this);
+
+        sub_imu_ = nh_.subscribe("/imu", 1, &VehicleControllerNode::imuCallback, this);
+
+        sub_lattice_path_ =
+            nh_.subscribe(
+                "/lattice_path",
+                1,
+                &VehicleControllerNode::latticePathCallback,
+                this);
+
+        sub_target_velocity_ =
+            nh_.subscribe(
+                "/target_velocity",
+                1,
+                &VehicleControllerNode::targetVelocityCallback,
+                this);
+
+        // ====================================================================
+        // 9. ROS Publisher
+        // ====================================================================
+
+        pub_ctrl_ = nh_.advertise<morai_msgs::CtrlCmd>("/ctrl_cmd", 1);
+
+        // ====================================================================
+        // 10. Control Timer
+        // ====================================================================
+
+        timer_ =
+            nh_.createTimer(
+                ros::Duration(control_period_),
+                &VehicleControllerNode::controlLoop,
+                this);
+
+        // ====================================================================
+        // Startup Log
+        // ====================================================================
+
+        ROS_INFO("======================================================");
+        ROS_INFO(" Basic PID + Pure Pursuit Controller");
+        ROS_INFO("======================================================");
+
+        ROS_INFO(
+            "[SPEED] max_speed_kph=%.1f (hard cap above curvature profile and FSM)",
+            max_speed_kph_);
+
+        ROS_INFO("Waypoint count : %zu", path_.size());
+
+        ROS_INFO("Wheelbase : %.3f m", wheelbase_);
+
+        ROS_INFO("Max steering : %.3f rad (%.2f deg)", max_steer_, max_steer_ * 180.0 / M_PI);
+
+        ROS_INFO("Reference speed : %.2f km/h", reference_speed_kph_);
+
+        ROS_INFO("Look-ahead distance : %.2f m", lookahead_distance_);
+
+        ROS_INFO("PID : Kp=%.3f Ki=%.3f Kd=%.3f", kp_, ki_, kd_);
+
+        ROS_INFO("Control rate : %.2f Hz", control_rate_hz);
+
+        ROS_INFO("======================================================");
     }
 
-    bool solve(const Eigen::Vector4d& e0, double vx,
-               const std::vector<double>& kappa_ref,
-               double prev_delta, double& delta_out) {
-        const int N = params_.Np;
-        constexpr int NX = 4, NU = 1;
-        if (static_cast<int>(kappa_ref.size()) < N) return false;
-        vx = std::max(vx, 1.0);
+    private:
+    // ========================================================================
+    // ROS
+    // ========================================================================
 
-        // MPC와 관측기가 공유하는 이산 모델 (위 static 헬퍼)
-        Eigen::Matrix4d A;
-        Eigen::Vector4d B, Bd2;
-        discretize(params_, vx, A, B, Bd2);
+    ros::NodeHandle nh_;
+    ros::NodeHandle pnh_;
 
-        const int n_state = N * NX;
-        const int n_input = N * NU;
-        const int n = n_state + n_input;
+    ros::Subscriber sub_odom_;
+    ros::Subscriber sub_imu_;
 
-        std::vector<Eigen::Triplet<double>> pTriplets;
-        double qdiag[NX] = {params_.q_ey, params_.q_eydot, params_.q_epsi, params_.q_epsidot};
-        for (int k = 0; k < N; ++k)
-            for (int j = 0; j < NX; ++j)
-                pTriplets.emplace_back(k*NX+j, k*NX+j, 2.0*qdiag[j]);
+    ros::Subscriber sub_lattice_path_;
+    ros::Subscriber sub_target_velocity_;
 
-        for (int k = 0; k < N; ++k) {
-            int idx = n_state + k*NU;
-            pTriplets.emplace_back(idx, idx, 2.0*params_.r_delta);
+    ros::Publisher pub_ctrl_;
+    ros::Timer timer_;
+
+    // ========================================================================
+    // CSV Logging
+    // ========================================================================
+    std::ofstream csv_log_;
+    ros::Time log_start_time_;
+
+    // ========================================================================
+    // Path
+    // ========================================================================
+
+    std::vector<PathPoint> path_;
+    // Planning에서 들어오는 lattice path
+    std::vector<PathPoint> lattice_path_;
+
+    size_t current_path_idx_;
+
+    // ========================================================================
+    // Vehicle Parameters
+    // ========================================================================
+
+    double wheelbase_;
+
+    double max_steer_;
+
+    // ========================================================================
+    // Longitudinal Parameters
+    // ========================================================================
+
+    double reference_speed_kph_;
+
+    // 최종 목표속도의 절대 상한. 곡률 프로파일과 FSM 요구를 모두 덮는다.
+    double max_speed_kph_;
+    double max_speed_mps_;
+
+    // 곡률 기반 연속 속도 프로파일 파라미터
+    double max_lateral_accel_;
+    double min_speed_kph_;
+    double profile_max_decel_;
+    double profile_max_accel_;
+
+    // ========================================================================
+    // Pure Pursuit Parameters
+    // ========================================================================
+
+    double lookahead_distance_;
+
+    // Curvature-based Adaptive Look-ahead Parameters
+    double straight_kappa_threshold_;
+    double sharp_kappa_threshold_;
+
+    // Hysteresis 폭
+    double straight_kappa_hysteresis_;
+    double sharp_kappa_hysteresis_;
+
+    // 현재 Look-ahead 구간 상태
+    enum LookaheadRegion {
+        LOOKAHEAD_STRAIGHT = 0, LOOKAHEAD_CURVE = 1, LOOKAHEAD_SHARP = 2 };
+
+    LookaheadRegion lookahead_region_ = LOOKAHEAD_STRAIGHT;
+
+    double straight_lookahead_;
+    double curve_lookahead_;
+    double sharp_lookahead_;
+
+    double curvature_preview_distance_;
+    double filtered_lookahead_;
+
+    double lookahead_rate_up_;
+    double lookahead_rate_down_;
+
+    // ========================================================================
+    // PID Parameters
+    // ========================================================================
+
+    double kp_;
+    double ki_;
+    double kd_;
+
+    double integral_limit_;
+
+    double integral_error_;
+    double prev_speed_error_;
+
+    double control_period_;
+
+    // ========================================================================
+    // Current Vehicle State
+    // ========================================================================
+
+    double current_x_;
+    double current_y_;
+    double current_z_;
+
+    double current_yaw_;
+
+    double current_speed_;
+
+    double current_yaw_rate_;
+
+    double filtered_steering_;
+    double steering_lpf_alpha_;
+    bool steering_filter_initialized_;
+
+    bool is_odom_received_;
+    bool is_imu_received_;
+
+    // 가장 최근에 받은 lattice path 전체 저장
+    nav_msgs::Path latest_lattice_path_;
+
+    // behavior_fsm이 보내는 목표 속도
+    // 단위: m/s
+    double target_velocity_mps_ = 0.0;
+
+    // planning 데이터가 한 번이라도 들어왔는지 확인
+    bool is_lattice_path_received_ = false;
+    bool is_target_velocity_received_ = false;
+
+    // 마지막으로 데이터가 들어온 시간
+    // 나중에 timeout / fallback 판단에 사용
+    ros::Time last_lattice_path_time_;
+    ros::Time last_target_velocity_time_;
+
+    // ========================================================================
+    // Utility
+    // ========================================================================
+
+    static double normalizeAngle(double angle) {
+        while (angle > M_PI) {
+            angle -= 2.0 * M_PI;
         }
-        for (int k = 0; k < N; ++k) {
-            int idx_k = n_state + k*NU;
-            double t = std::clamp((std::abs(kappa_ref[k]) - params_.kappa_low_thresh) /
-                                   (params_.kappa_high_thresh - params_.kappa_low_thresh), 0.0, 1.0);
-            double r = params_.r_ddelta_straight * (1.0 - t) + params_.r_ddelta_corner * t;
-            pTriplets.emplace_back(idx_k, idx_k, 2.0*r);
-            if (k > 0) {
-                int idx_km1 = n_state + (k-1)*NU;
-                pTriplets.emplace_back(idx_km1, idx_km1, 2.0*r);
-                pTriplets.emplace_back(idx_k, idx_km1, -2.0*r);
-                pTriplets.emplace_back(idx_km1, idx_k, -2.0*r);
+
+        while (angle < -M_PI) {
+            angle += 2.0 * M_PI;
+        }
+
+        return angle;
+    }
+
+    static double clampValue(double value, double min_value, double max_value) {
+        return std::max(min_value, std::min(value, max_value));
+    }
+
+    // ========================================================================
+    // Load Waypoint CSV
+    //
+    // CSV format:
+    //
+    // x, y, z, yaw
+    //
+    // yaw unit = rad
+    // ========================================================================
+
+    bool loadPath(const std::string &filepath) {
+        std::ifstream file(filepath);
+
+        if (!file.is_open()) {
+            ROS_ERROR("[PATH] Cannot open waypoint CSV: %s", filepath.c_str());
+
+            return false;
+        }
+
+        path_.clear();
+
+        std::string line;
+
+        while (std::getline(file, line)) {
+            if (line.empty()) {
+                continue;
+            }
+
+            std::stringstream ss(line);
+
+            std::string sx;
+            std::string sy;
+            std::string sz;
+            std::string syaw;
+
+            if (!std::getline(ss, sx, ',')) {
+                continue;
+            }
+
+            if (!std::getline(ss, sy, ',')) {
+                continue;
+            }
+
+            if (!std::getline(ss, sz, ',')) {
+                continue;
+            }
+
+            if (!std::getline(ss, syaw, ',')) {
+                continue;
+            }
+
+            try {
+                PathPoint point;
+
+                point.x = std::stod(sx);
+
+                point.y = std::stod(sy);
+
+                point.z = std::stod(sz);
+
+                point.yaw = normalizeAngle(std::stod(syaw));
+
+                path_.push_back(point);
+            }
+            catch (...) {
+                // CSV header가 있으면 자동으로 여기서 무시됨
+                continue;
             }
         }
-        Eigen::SparseMatrix<double> hessian(n, n);
-        hessian.setFromTriplets(pTriplets.begin(), pTriplets.end());
 
-        Eigen::VectorXd gradient = Eigen::VectorXd::Zero(n);
-        double t0 = std::clamp((std::abs(kappa_ref[0]) - params_.kappa_low_thresh) /
-                                (params_.kappa_high_thresh - params_.kappa_low_thresh), 0.0, 1.0);
-        double r0 = params_.r_ddelta_straight * (1.0 - t0) + params_.r_ddelta_corner * t0;
-        gradient(n_state) = -2.0 * r0 * prev_delta;
+        file.close();
 
-        const int n_eq = n_state;
-        const int n_ineq_box = n_input;
-        const int n_ineq_rate = n_input;
-        const int m_rows = n_eq + n_ineq_box + n_ineq_rate;
+        if (path_.size() < 2) {
+            ROS_ERROR("[PATH] Not enough waypoint data.");
 
-        std::vector<Eigen::Triplet<double>> aTriplets;
-        Eigen::VectorXd lower(m_rows), upper(m_rows);
-
-        int row = 0;
-        for (int k = 0; k < N; ++k) {
-            for (int j = 0; j < NX; ++j)
-                aTriplets.emplace_back(row+j, k*NX+j, 1.0);
-            if (k > 0) {
-                int prevb = (k-1)*NX;
-                for (int r = 0; r < NX; ++r)
-                    for (int c = 0; c < NX; ++c)
-                        if (A(r,c) != 0.0)
-                            aTriplets.emplace_back(row+r, prevb+c, -A(r,c));
-            }
-            int uidx = n_state + k*NU;
-            for (int r = 0; r < NX; ++r) aTriplets.emplace_back(row+r, uidx, -B(r));
-
-            double psi_dot_des = vx * kappa_ref[k];
-            Eigen::Vector4d d_k = Bd2 * psi_dot_des;
-            Eigen::Vector4d rhs = d_k;
-            if (k == 0) rhs += A * e0;
-            for (int r = 0; r < NX; ++r) { lower(row+r) = rhs(r); upper(row+r) = rhs(r); }
-            row += NX;
+            return false;
         }
 
-        for (int k = 0; k < N; ++k) {
-            int uidx = n_state + k*NU;
-            aTriplets.emplace_back(row, uidx, 1.0);
-            lower(row) = -params_.delta_max; upper(row) = params_.delta_max;
-            ++row;
-        }
-        for (int k = 0; k < N; ++k) {
-            int uidx = n_state + k*NU;
-            if (k == 0) {
-                aTriplets.emplace_back(row, uidx, 1.0);
-                lower(row) = prev_delta - params_.ddelta_max;
-                upper(row) = prev_delta + params_.ddelta_max;
-            } else {
-                int uidx_prev = n_state + (k-1)*NU;
-                aTriplets.emplace_back(row, uidx, 1.0);
-                aTriplets.emplace_back(row, uidx_prev, -1.0);
-                lower(row) = -params_.ddelta_max; upper(row) = params_.ddelta_max;
-            }
-            ++row;
-        }
+        ROS_INFO("[PATH] Loaded %zu waypoints from %s", path_.size(), filepath.c_str());
 
-        Eigen::SparseMatrix<double> linearMatrix(m_rows, n);
-        linearMatrix.setFromTriplets(aTriplets.begin(), aTriplets.end());
-
-        OsqpEigen::Solver solver;
-        solver.settings()->setWarmStart(false);
-        solver.settings()->setVerbosity(false);
-        solver.data()->setNumberOfVariables(n);
-        solver.data()->setNumberOfConstraints(m_rows);
-        if (!solver.data()->setHessianMatrix(hessian)) return false;
-        if (!solver.data()->setGradient(gradient)) return false;
-        if (!solver.data()->setLinearConstraintsMatrix(linearMatrix)) return false;
-        if (!solver.data()->setLowerBound(lower)) return false;
-        if (!solver.data()->setUpperBound(upper)) return false;
-        if (!solver.initSolver()) return false;
-        if (solver.solveProblem() != OsqpEigen::ErrorExitFlag::NoError) return false;
-
-        Eigen::VectorXd sol = solver.getSolution();
-        delta_out = sol(n_state);
         return true;
     }
+    // ========================================================================
+    // 경로 곡률 계산 (공용 구현)
+    //
+    // 연속된 3개의 waypoint를 이용해서
+    // 각 waypoint의 부호 있는 곡률을 계산한다.
+    //
+    // signed_kappa > 0 : 좌회전
+    // signed_kappa < 0 : 우회전
+    // signed_kappa ≈ 0 : 직선
+    //
+    // 단위 : [1/m]
+    //
+    // (2026-09-06 정리: 원본경로(path_)/lattice 회피경로(lattice_path_)용으로
+    //  따로 있던 거의 동일한 두 구현 - calculatePathCurvature / calculateLatticeCurvature
+    //  각각의 본문 - 을 이 함수 하나로 합쳤다. 두 곳이 각자 곡률식을 고치다
+    //  한쪽만 놓치는 사고를 막기 위함 - 대상 벡터만 인자로 받는다.)
+    // ========================================================================
 
-private:
-    Params params_;
-};
-
-// ============================================================================
-// 1-b) 횡방향 상태 관측기 (Luenberger observer)
-//   GPS 미분 기반 vy는 노이즈가 커서 e_y_dot에 그대로 넣으면 조향이 진동함.
-//   대신 "깨끗하게 측정되는 3개"(e_y=위치, e_psi=헤딩, e_psi_dot=IMU요레이트-곡률)로
-//   관측기를 돌려서, 노이즈원인 e_y_dot(vy 항)을 dynamic bicycle 모델로 역추정한다.
-//   MPC와 완전히 동일한 이산 모델(LateralMPC::discretize)을 써서 예측하므로 일관성 보장.
-//
-//   측정행렬 C: y = [e_y, e_psi, e_psi_dot] = C x,  x=[e_y, e_y_dot, e_psi, e_psi_dot]
-//     C = [1 0 0 0;
-//          0 0 1 0;
-//          0 0 0 1]
-//   관측기 게인 L(4x3)은 극점배치 대신, "측정 3개는 강하게 신뢰(빠르게 보정),
-//   추정만 하는 e_y_dot은 모델을 믿고 천천히"라는 직관으로 대각 위주 게인을 파라미터화.
-//   (steady-state Kalman을 매번 풀지 않고, 튜닝 가능한 고정 게인으로 경량화)
-// ============================================================================
-class LateralObserver {
-public:
-    struct Params {
-        // 측정 채널별 보정 강도 (0~1, 1이면 측정을 거의 그대로 신뢰).
-        // e_y, e_psi, e_psi_dot은 깨끗하므로 높게. 이 값들이 관측기 극점 속도를 결정.
-        double k_ey = 0.6;       // e_y 측정 신뢰도
-        double k_epsi = 0.6;     // e_psi 측정 신뢰도
-        double k_epsidot = 0.5;  // e_psi_dot(IMU) 측정 신뢰도
-        // 측정에서 e_y_dot으로 흘려주는 교차보정(위치오차 변화로 속도추정 미세보정).
-        // 크면 노이즈 유입, 0이면 순수 모델예측만. 작게 시작.
-        double k_ey_to_eydot = 0.15;
-    };
-
-    explicit LateralObserver(const LateralMPC::Params& model, const Params& obs)
-        : model_(model), obs_(obs) {}
-
-    void setModelParams(const LateralMPC::Params& m) { model_ = m; }
-    void reset() { initialized_ = false; x_.setZero(); }
-
-    // 매 제어스텝 호출. 깨끗한 측정 3개 + 직전 조향/곡률로 상태 추정.
-    // 반환: 정제된 4상태 e0 = [e_y, e_y_dot, e_psi, e_psi_dot]
-    Eigen::Vector4d update(double vx, double prev_delta, double kappa_here,
-                            double meas_ey, double meas_epsi, double meas_epsidot) {
-        if (!initialized_) {
-            // 첫 스텝: 측정으로 초기화 (e_y_dot만 0으로 시작 - 곧 모델이 채움)
-            x_ << meas_ey, 0.0, meas_epsi, meas_epsidot;
-            initialized_ = true;
-            return x_;
+    static void calculateCurvature(std::vector<PathPoint> &points) {
+        // 최소 3개의 waypoint가 있어야 곡률 계산 가능
+        if (points.size() < 3) {
+            return;
         }
 
-        Eigen::Matrix4d A;
-        Eigen::Vector4d B, Bd2;
-        LateralMPC::discretize(model_, vx, A, B, Bd2);
+        // 첫 번째 점과 마지막 점은
+        // 양쪽 점을 모두 사용할 수 없으므로 일단 0으로 설정
+        points.front().raw_kappa = 0.0;
+        points.front().signed_kappa = 0.0;
 
-        // ---- 예측 ----
-        double psi_dot_des = vx * kappa_here;
-        Eigen::Vector4d x_pred = A * x_ + B * prev_delta + Bd2 * psi_dot_des;
+        points.back().raw_kappa = 0.0;
+        points.back().signed_kappa = 0.0;
 
-        // ---- 보정 (측정 3개: e_y, e_psi, e_psi_dot) ----
-        double innov_ey     = meas_ey     - x_pred(0);
-        double innov_epsi   = meas_epsi   - x_pred(2);
-        double innov_epsidot= meas_epsidot- x_pred(3);
+        for (size_t i = 1; i + 1 < points.size(); ++i) {
+            // 이전 waypoint
+            const double x1 = points[i - 1].x;
+            const double y1 = points[i - 1].y;
 
-        Eigen::Vector4d x_est = x_pred;
-        x_est(0) += obs_.k_ey * innov_ey;                 // e_y 보정
-        x_est(1) += obs_.k_ey_to_eydot * innov_ey;        // e_y 오차로 e_y_dot 미세보정
-        x_est(2) += obs_.k_epsi * innov_epsi;             // e_psi 보정
-        x_est(3) += obs_.k_epsidot * innov_epsidot;       // e_psi_dot 보정
-        // x_est(1)=e_y_dot은 직접 측정 없이 모델예측 + 위 교차보정으로만 추정 → vy 노이즈 없음
+            // 현재 waypoint
+            const double x2 = points[i].x;
+            const double y2 = points[i].y;
 
-        x_ = x_est;
-        return x_;
-    }
+            // 다음 waypoint
+            const double x3 = points[i + 1].x;
+            const double y3 = points[i + 1].y;
 
-private:
-    LateralMPC::Params model_;
-    Params obs_;
-    Eigen::Vector4d x_ = Eigen::Vector4d::Zero();
-    bool initialized_ = false;
-};
+            // 이전 점 -> 현재 점 벡터
+            const double dx1 = x2 - x1;
+            const double dy1 = y2 - y1;
 
-// ============================================================================
-// 2) 종방향 상태 추정 - 로컬라이제이션과 완전 독립.
-//    /ego_status 속도값 + IMU 실측가속도만 사용.
-// ============================================================================
+            // 현재 점 -> 다음 점 벡터
+            const double dx2 = x3 - x2;
+            const double dy2 = y3 - y2;
 
-class LongitudinalStateEstimator {
-public:
-    void updateSpeed(double v_mps) { vx_ = v_mps; has_speed_ = true; }
+            // 세 점 사이 거리
+            const double a = std::hypot(x2 - x1, y2 - y1);
+            const double b = std::hypot(x3 - x2, y3 - y2);
+            const double c = std::hypot(x3 - x1, y3 - y1);
 
-    void updateImuAccel(double ax_raw) {
-        ax_ = accel_filter_alpha_ * ax_raw + (1.0 - accel_filter_alpha_) * ax_;
-        has_accel_ = true;
-    }
-
-    double vx() const { return vx_; }
-    double ax() const { return ax_; }
-    bool ready() const { return has_speed_ && has_accel_; }
-
-    void setAccelFilterAlpha(double a) { accel_filter_alpha_ = a; }
-
-private:
-    double vx_ = 0.0, ax_ = 0.0;
-    double accel_filter_alpha_ = 0.5;
-    bool has_speed_ = false, has_accel_ = false;
-};
-
-// ============================================================================
-// 3) 종방향 제어 - Cascade(외부 속도 PID + feedforward) + IMU 실측 기반 휠락 가드
-// ============================================================================
-
-class LongitudinalController {
-public:
-    struct Params {
-        double kp = 0.8, ki = 0.05, kd = 0.05, dt = 0.05;
-        double max_accel = 3.5, max_decel = 9.0, integral_limit = 5.0;
-
-        // 휠락 의심 가드 (바퀴속도 없이 IMU 실측 가속도로 근사)
-        double lock_ratio_thresh = 0.6;
-        double lock_brake_gate = 0.5;
-        double cap_decay = 0.15;
-        double cap_recover_rate = 0.01;
-
-        double max_pedal_rate = 0.15;  // 스텝당 페달 최대 변화량 (기존 유지)
-    };
-
-    explicit LongitudinalController(const Params& p) : params_(p) {}
-    const Params& params() const { return params_; }
-
-    double updateSpeedLoop(double target_v, double vx) {
-        double error = target_v - vx;
-        double derivative = (error - prev_error_) / params_.dt;
-        double tentative = params_.kp*error + params_.ki*integral_ + params_.kd*derivative;
-        bool sat_high = tentative > params_.max_accel;
-        bool sat_low = tentative < -params_.max_decel;
-        bool worsening = (sat_high && error > 0) || (sat_low && error < 0);
-        if (!worsening) {
-            integral_ += error * params_.dt;
-            integral_ = std::clamp(integral_, -params_.integral_limit, params_.integral_limit);
-        }
-        double out = params_.kp*error + params_.ki*integral_ + params_.kd*derivative;
-        out = std::clamp(out, -params_.max_decel, params_.max_accel);
-        prev_error_ = error;
-        return out;
-    }
-
-    void computePedal(double desired_accel, double ax_measured,
-                       double& accel_out, double& brake_out) {
-        if (desired_accel >= 0.0) {
-            accel_out = std::clamp(desired_accel / params_.max_accel, 0.0, 1.0);
-            brake_out = 0.0;
-            brake_cap_ = std::min(1.0, brake_cap_ + params_.cap_recover_rate);
-        } else {
-            double desired_brake = std::clamp(-desired_accel / params_.max_decel, 0.0, 1.0);
-            if (desired_brake > params_.lock_brake_gate) {
-                double expected_ax = -desired_brake * params_.max_decel;
-                bool underperforming =
-                    std::abs(ax_measured) < std::abs(expected_ax) * params_.lock_ratio_thresh;
-                if (underperforming) {
-                    brake_cap_ = std::max(0.3, brake_cap_ - params_.cap_decay);
-                } else {
-                    brake_cap_ = std::min(1.0, brake_cap_ + params_.cap_recover_rate);
-                }
-            } else {
-                brake_cap_ = std::min(1.0, brake_cap_ + params_.cap_recover_rate);
+            // 점 사이 거리가 너무 작으면
+            // 0으로 나누는 문제 방지
+            if (a < 1e-6 || b < 1e-6 || c < 1e-6) {
+                points[i].raw_kappa = 0.0;
+                points[i].signed_kappa = 0.0;
+                continue;
             }
-            accel_out = 0.0;
-            brake_out = std::min(desired_brake, brake_cap_);
+
+            // 2차원 외적
+            // 부호를 이용해서 좌/우회전 방향 구분
+            const double cross = dx1 * dy2 - dy1 * dx2;
+
+            // 세 점을 지나는 원을 이용한 signed curvature 계산
+            const double kappa = 2.0 * cross / (a * b * c);
+
+            points[i].raw_kappa = kappa;
+            points[i].signed_kappa = kappa;
         }
 
-        // 페달 변화율 제한 (기존 max_pedal_rate_ 그대로 유지)
-        accel_out = std::clamp(accel_out, prev_accel_ - params_.max_pedal_rate, prev_accel_ + params_.max_pedal_rate);
-        brake_out = std::clamp(brake_out, prev_brake_ - params_.max_pedal_rate, prev_brake_ + params_.max_pedal_rate);
-        accel_out = std::clamp(accel_out, 0.0, 1.0);
-        brake_out = std::clamp(brake_out, 0.0, 1.0);
-        prev_accel_ = accel_out;
-        prev_brake_ = brake_out;
-    }
+        const int window_radius = 5;
 
-private:
-    Params params_;
-    double integral_ = 0.0, prev_error_ = 0.0;
-    double brake_cap_ = 1.0;
-    double prev_accel_ = 0.0, prev_brake_ = 0.0;
-};
+        std::vector<double> original_kappa(points.size());
 
-// ============================================================================
-// 4) ROS 노드
-// ============================================================================
-
-class VehicleControlNode {
-public:
-    VehicleControlNode(ros::NodeHandle& nh, ros::NodeHandle& pnh) {
-        pnh.param("control_rate_hz", control_rate_hz_, 20.0);
-
-        LateralMPC::Params p;
-        pnh.param("mpc/Np", p.Np, p.Np);
-        pnh.param("mpc/dt", p.dt, 1.0 / control_rate_hz_);
-        pnh.param("mpc/Lf", p.Lf, p.Lf);
-        pnh.param("mpc/Lr", p.Lr, p.Lr);
-        pnh.param("mpc/m", p.m, p.m);
-        pnh.param("mpc/Izz", p.Izz, p.Izz);
-        pnh.param("mpc/Cf", p.Cf, p.Cf);
-        pnh.param("mpc/Cr", p.Cr, p.Cr);
-        pnh.param("mpc/q_ey", p.q_ey, p.q_ey);
-        pnh.param("mpc/q_eydot", p.q_eydot, p.q_eydot);
-        pnh.param("mpc/q_epsi", p.q_epsi, p.q_epsi);
-        pnh.param("mpc/q_epsidot", p.q_epsidot, p.q_epsidot);
-        pnh.param("mpc/r_delta", p.r_delta, p.r_delta);
-        pnh.param("mpc/r_ddelta_straight", p.r_ddelta_straight, p.r_ddelta_straight);
-        pnh.param("mpc/r_ddelta_corner", p.r_ddelta_corner, p.r_ddelta_corner);
-        pnh.param("mpc/kappa_low_thresh", p.kappa_low_thresh, p.kappa_low_thresh);
-        pnh.param("mpc/kappa_high_thresh", p.kappa_high_thresh, p.kappa_high_thresh);
-        pnh.param("mpc/delta_max", p.delta_max, p.delta_max);
-        pnh.param("mpc/ddelta_max", p.ddelta_max, p.ddelta_max);
-        mpc_ = std::make_unique<LateralMPC>(p);
-
-        // 횡방향 관측기: MPC와 동일한 모델 파라미터 p를 공유(같은 dynamic bicycle).
-        LateralObserver::Params op;
-        pnh.param("observer/k_ey", op.k_ey, op.k_ey);
-        pnh.param("observer/k_epsi", op.k_epsi, op.k_epsi);
-        pnh.param("observer/k_epsidot", op.k_epsidot, op.k_epsidot);
-        pnh.param("observer/k_ey_to_eydot", op.k_ey_to_eydot, op.k_ey_to_eydot);
-        observer_ = std::make_unique<LateralObserver>(p, op);
-
-        LongitudinalController::Params lp;
-        pnh.param("long_ctrl/kp", lp.kp, lp.kp);
-        pnh.param("long_ctrl/ki", lp.ki, lp.ki);
-        pnh.param("long_ctrl/kd", lp.kd, lp.kd);
-        lp.dt = 1.0 / control_rate_hz_;
-        pnh.param("long_ctrl/max_accel", lp.max_accel, lp.max_accel);
-        pnh.param("long_ctrl/max_decel", lp.max_decel, lp.max_decel);
-        pnh.param("long_ctrl/integral_limit", lp.integral_limit, lp.integral_limit);
-        pnh.param("long_ctrl/lock_ratio_thresh", lp.lock_ratio_thresh, lp.lock_ratio_thresh);
-        pnh.param("long_ctrl/lock_brake_gate", lp.lock_brake_gate, lp.lock_brake_gate);
-        pnh.param("long_ctrl/cap_decay", lp.cap_decay, lp.cap_decay);
-        pnh.param("long_ctrl/cap_recover_rate", lp.cap_recover_rate, lp.cap_recover_rate);
-        pnh.param("long_ctrl/max_pedal_rate", lp.max_pedal_rate, lp.max_pedal_rate);
-        long_ctrl_ = std::make_unique<LongitudinalController>(lp);
-
-        double accel_filter_alpha = 0.5;
-        pnh.param("long_ctrl/accel_filter_alpha", accel_filter_alpha, accel_filter_alpha);
-        long_state_.setAccelFilterAlpha(accel_filter_alpha);
-
-        loc_sub_ = nh.subscribe("/localization/state", 1,
-                                 &VehicleControlNode::localizationCallback, this);
-        ego_status_sub_ = nh.subscribe("/ego_status", 1,
-                                        &VehicleControlNode::egoStatusCallback, this);
-        imu_sub_ = nh.subscribe("/imu", 1, &VehicleControlNode::imuCallback, this);
-        ctrl_pub_ = nh.advertise<morai_msgs::CtrlCmd>("/ctrl_cmd", 1);
-
-        timer_ = nh.createTimer(ros::Duration(1.0 / control_rate_hz_),
-                                 &VehicleControlNode::controlLoop, this);
-    }
-
-private:
-    void localizationCallback(const morai_msgs::LocalizationState::ConstPtr& msg) {
-        loc_state_ = *msg;
-        has_loc_ = true;
-    }
-
-    void egoStatusCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
-        // 경기토픽 velocity는 차체좌표계(x=전진, y=0으로 확인됨)이며 단위는 km/h.
-        // 내부 제어는 전부 m/s 기준(target_v도 kph/3.6로 만듦)이므로 여기서 /3.6 변환.
-        // hypot을 쓰면 항상 양수가 되어 후진(velocity.x<0) 시 부호를 잃으므로 사용 안 함.
-        long_state_.updateSpeed(msg->velocity.x / 3.6);  // km/h -> m/s
-    }
-
-    void imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
-        // linear_acceleration.x = 차체기준 종방향 가속도. 실측 확인 완료
-        // (정지시 x≈0/z≈9.81로 축 정렬 양호, 가속시 x 증가 확인). 중력은 z에만 실려서
-        // x엔 안 섞이므로 별도 중력보정 없이 그대로 사용.
-        long_state_.updateImuAccel(msg->linear_acceleration.x);
-        // 요레이트(r)도 여기서 직접 받음(localization 경유 안 함). 관측기 e_psi_dot 보정용.
-        // 정지시 z≈0, 회전시 z가 회전방향대로 변함을 실측 확인 -> z축=요레이트 검증됨.
-        imu_yaw_rate_ = msg->angular_velocity.z;
-        has_imu_ = true;
-    }
-
-    void controlLoop(const ros::TimerEvent&) {
-        if (!has_loc_ || !loc_state_.path_ok || !long_state_.ready() || !has_imu_) return;
-
-        double vx = std::max(long_state_.vx(), 1.0);
-
-        // ---- 횡방향: 관측기로 상태 정제 후 MPC ----
-        // CONFIRM: kappa_here를 kappa_ref[0](horizon 첫 스텝)으로 근사 (원래는 waypoint의
-        // 정확한 현재 인덱스 곡률이었음 - localization_node 분리로 그 값 대신 근사치 사용)
-        double kappa_here = loc_state_.kappa_ref.empty() ? 0.0 : loc_state_.kappa_ref[0];
-
-        // 관측기에 넣을 "깨끗한 측정 3개":
-        //   e_y, e_psi : localization(위치/헤딩 기반, 미분 안 해서 상대적으로 깨끗)
-        //   e_psi_dot  : IMU 요레이트 직접 - 곡률에 의한 목표 요레이트 = 실제 경로대비 헤딩변화율
-        // 노이즈 큰 vy(GPS 미분)는 측정에서 완전히 제외 -> 관측기가 e_y_dot을 모델로 추정.
-        double meas_epsidot = imu_yaw_rate_ - vx * kappa_here;
-        Eigen::Vector4d e0 = observer_->update(vx, prev_delta_, kappa_here,
-                                                loc_state_.e_y, loc_state_.e_psi, meas_epsidot);
-
-        std::vector<double> kappa_ref(loc_state_.kappa_ref.begin(), loc_state_.kappa_ref.end());
-
-        double delta_cmd = 0.0;
-        bool ok = mpc_->solve(e0, vx, kappa_ref, prev_delta_, delta_cmd);
-        if (!ok) {
-            ROS_WARN_THROTTLE(1.0, "[vehicle_control] MPC 풀이 실패, 직전 조향각 유지");
-            delta_cmd = prev_delta_;
+        for (size_t i = 0; i < points.size(); ++i) {
+            original_kappa[i] = points[i].signed_kappa;
         }
-        prev_delta_ = delta_cmd;
 
-        // ---- 종방향: feedforward + PID 외부루프 + IMU 실측기반 휠락 가드 내부루프 ----
-        double target_v = loc_state_.target_v;
-        double feedforward_accel = loc_state_.planned_accel;
-        double pid_trim = long_ctrl_->updateSpeedLoop(target_v, vx);
-        double ff = (target_v < vx) ? feedforward_accel : 0.0;
-        double desired_accel = ff + pid_trim;
+        for (size_t i = 0; i < points.size(); ++i) {
+            double sum = 0.0;
+            int count = 0;
 
-        double accel = 0.0, brake = 0.0;
-        long_ctrl_->computePedal(desired_accel, long_state_.ax(), accel, brake);
+            const int start_idx = std::max(0, static_cast<int>(i) - window_radius);
 
-        ROS_INFO_THROTTLE(0.5,
-            "[vehicle_control] e_y=%.2f e_psi=%.2f vx=%.2f eydot_est=%.2f r=%.2f delta=%.2f "
-            "target_v=%.2f ax_meas=%.2f ff_accel=%.2f accel=%.2f brake=%.2f",
-            loc_state_.e_y, loc_state_.e_psi, vx, e0(1), imu_yaw_rate_, delta_cmd, target_v,
-            long_state_.ax(), ff, accel, brake);
+            const int end_idx =
+                std::min(
+                    static_cast<int>(points.size()) - 1,
+                    static_cast<int>(i) + window_radius);
+
+            for (int j = start_idx; j <= end_idx; ++j) {
+                sum += original_kappa[j];
+                count++;
+            }
+
+            if (count > 0) {
+                points[i].signed_kappa = sum / static_cast<double>(count);
+            }
+        }
+    }
+
+    // path_ 용 진입점 (생성자에서 1회 호출) - 실제 계산은 calculateCurvature 공유.
+    void calculatePathCurvature() {
+        calculateCurvature(path_);
+        ROS_INFO("[PATH] 경로 곡률 계산 완료.");
+    }
+
+    // ========================================================================
+    // 곡률 기반 연속 속도 프로파일 (2026-09-05 추가)
+    //
+    // 기존 SHARP/CURVE -> 18.0km/h 고정 방식을, 곡률 크기에 정확히 비례하는
+    // 연속 속도로 대체함. 예전에 다른 프로젝트(MATLAB/C++ 양쪽)에서 실측
+    // 검증했던 것과 동일한 3단계 방식:
+    //   1) 각 점의 곡률 기반 순간 최대속도: v = sqrt(횡가속도한계 / |kappa|)
+    //   2) Backward pass: 코너 진입 전 미리 감속할 거리 확보(뒤에서부터 역산)
+    //   3) Forward pass: 코너 탈출 후 급가속 방지
+    //
+    // 경로가 폐루프(closed loop)라는 전제로 인덱스를 순환(mod) 처리함 - 지금
+    // 쓰는 path_smooth_closed.csv가 실제로 폐루프임을 이미 확인했음.
+    // ========================================================================
+
+    void computeVelocityProfile() {
+        const size_t n = path_.size();
+
+        if (n < 3) {
+            return;
+        }
+
+        // 점 사이 거리(ds) 미리 계산 (i -> i+1, 마지막 점은 첫 점으로 순환)
+        std::vector<double> ds(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            const size_t next = (i + 1) % n;
+
+            ds[i] = std::hypot(path_[next].x - path_[i].x, path_[next].y - path_[i].y);
+        }
+
+        const double v_min_mps = min_speed_kph_ / 3.6;
+        const double v_max_mps = max_speed_kph_ / 3.6;
+
+        // 1) 곡률 기반 순간 최대속도
+        for (size_t i = 0; i < n; ++i) {
+            const double kappa = std::abs(path_[i].signed_kappa);
+
+            double v_curve = v_max_mps;
+
+            if (kappa > 1e-4) {
+                v_curve = std::sqrt(max_lateral_accel_ / kappa);
+            }
+
+            path_[i].target_v = clampValue(v_curve, v_min_mps, v_max_mps);
+        }
+
+        // 2) Backward pass: 코너 진입 전 사전 감속 (폐루프라 2바퀴 돌려서 수렴)
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
+                const size_t idx = static_cast<size_t>(i);
+                const size_t next = (idx + 1) % n;
+
+                const double v_allow = std::sqrt(
+                    path_[next].target_v * path_[next].target_v +
+                    2.0 * profile_max_decel_ * ds[idx]);
+
+                if (v_allow < path_[idx].target_v) {
+                    path_[idx].target_v = v_allow;
+                }
+            }
+        }
+
+        // 3) Forward pass: 코너 탈출 후 안정적인 가속 한계
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < n; ++i) {
+                const size_t prev = (i + n - 1) % n;
+
+                const double v_allow = std::sqrt(
+                    path_[prev].target_v * path_[prev].target_v +
+                    2.0 * profile_max_accel_ * ds[prev]);
+
+                if (v_allow < path_[i].target_v) {
+                    path_[i].target_v = v_allow;
+                }
+            }
+        }
+
+        ROS_INFO(
+            "[PATH] 곡률기반 속도 프로파일 계산 완료 (횡가속도한계=%.2fm/s^2, "
+            "범위 %.1f~%.1fkm/h)",
+            max_lateral_accel_,
+            min_speed_kph_,
+            max_speed_kph_);
+    }
+    // ========================================================================
+    // Odometry Callback
+    //
+    // 차량 위치 기준:
+    // Rear Axle Center
+    // ========================================================================
+
+    void odomCallback(const nav_msgs::Odometry::ConstPtr &msg) {
+        // --------------------------------------------------------------------
+        // Position
+        // --------------------------------------------------------------------
+
+        current_x_ = msg->pose.pose.position.x;
+
+        current_y_ = msg->pose.pose.position.y;
+
+        current_z_ = msg->pose.pose.position.z;
+
+        // --------------------------------------------------------------------
+        // Quaternion -> Yaw
+        // --------------------------------------------------------------------
+
+        tf::Quaternion q(
+            msg->pose.pose.orientation.x,
+            msg->pose.pose.orientation.y,
+            msg->pose.pose.orientation.z,
+            msg->pose.pose.orientation.w);
+
+        tf::Matrix3x3 m(q);
+
+        double roll;
+        double pitch;
+
+        m.getRPY(roll, pitch, current_yaw_);
+
+        current_yaw_ = normalizeAngle(current_yaw_);
+
+        // --------------------------------------------------------------------
+        // Current Speed
+        //
+        // odometry의 차량 longitudinal velocity 사용
+        // --------------------------------------------------------------------
+
+        current_speed_ = std::abs(msg->twist.twist.linear.x);
+
+        is_odom_received_ = true;
+    }
+
+    // ========================================================================
+    // IMU Callback
+    //
+    // 기본 제어에는 사용하지 않지만
+    // 향후 분석 및 확장을 위해 수신
+    // ========================================================================
+
+    void imuCallback(const sensor_msgs::Imu::ConstPtr &msg) {
+        current_yaw_rate_ = msg->angular_velocity.z;
+
+        is_imu_received_ = true;
+    }
+    // ========================================================================
+    // Lattice Path Callback
+    void calculateLatticeYaw() {
+        if (lattice_path_.size() < 2) {
+            return;
+        }
+
+        for (size_t i = 0; i + 1 < lattice_path_.size(); ++i) {
+            const double dx = lattice_path_[i + 1].x - lattice_path_[i].x;
+
+            const double dy = lattice_path_[i + 1].y - lattice_path_[i].y;
+
+            lattice_path_[i].yaw = std::atan2(dy, dx);
+        }
+
+        lattice_path_.back().yaw = lattice_path_[lattice_path_.size() - 2].yaw;
+    }
+    // ========================================================================
+
+    // lattice_path_ 용 진입점 (latticePathCallback 에서 매 수신마다 호출) -
+    // 실제 계산은 calculateCurvature 공유.
+    void calculateLatticeCurvature() {
+        calculateCurvature(lattice_path_);
+    }
+    void latticePathCallback(const nav_msgs::Path::ConstPtr &msg) {
+        // ------------------------------------------------------------
+        // 1. 원본 nav_msgs::Path 저장
+        // ------------------------------------------------------------
+
+        latest_lattice_path_ = *msg;
+
+        // ------------------------------------------------------------
+        // 2. 수신 시간 저장
+        // ------------------------------------------------------------
+
+        last_lattice_path_time_ = ros::Time::now();
+
+        is_lattice_path_received_ = true;
+
+        // ------------------------------------------------------------
+        // 3. nav_msgs::Path -> PathPoint 변환
+        // ------------------------------------------------------------
+
+        lattice_path_.clear();
+
+        lattice_path_.reserve(msg->poses.size());
+
+        for (const auto &pose_stamped : msg->poses) {
+            PathPoint point;
+
+            point.x = pose_stamped.pose.position.x;
+
+            point.y = pose_stamped.pose.position.y;
+
+            point.z = pose_stamped.pose.position.z;
+
+            // yaw는 다음 단계에서 XY 경로로 직접 계산
+            point.yaw = 0.0;
+
+            // curvature도 다음 단계에서 계산
+            point.raw_kappa = 0.0;
+
+            point.signed_kappa = 0.0;
+
+            lattice_path_.push_back(point);
+        }
+
+        calculateLatticeYaw();
+        calculateLatticeCurvature();
+        // ------------------------------------------------------------
+        // 4. Debug
+        // ------------------------------------------------------------
+
+        ROS_INFO_THROTTLE(
+            1.0,
+            "[PLANNING] /lattice_path received | poses=%zu | converted=%zu | frame=%s",
+            msg->poses.size(),
+            lattice_path_.size(),
+            msg->header.frame_id.c_str());
+    }
+    // ========================================================================
+    // Target Velocity Callback
+    // ========================================================================
+
+    void targetVelocityCallback(const std_msgs::Float64::ConstPtr &msg) {
+        target_velocity_mps_ = std::max(0.0, msg->data);
+
+        last_target_velocity_time_ = ros::Time::now();
+
+        is_target_velocity_received_ = true;
+
+        ROS_INFO_THROTTLE(
+            1.0,
+            "[PLANNING] /target_velocity received | %.2f m/s (%.2f km/h)",
+            target_velocity_mps_,
+            target_velocity_mps_ * 3.6);
+    }
+    // ========================================================================
+    // Find Nearest Waypoint
+    // ========================================================================
+
+    size_t findNearestIndex(const std::vector<PathPoint> &tracking_path) {
+        size_t best_idx = 0;
+
+        double min_dist_sq = std::numeric_limits<double>::max();
+
+        for (size_t i = 0; i < tracking_path.size(); ++i) {
+            const double dx = tracking_path[i].x - current_x_;
+
+            const double dy = tracking_path[i].y - current_y_;
+
+            const double dist_sq = dx * dx + dy * dy;
+
+            if (dist_sq < min_dist_sq) {
+                min_dist_sq = dist_sq;
+
+                best_idx = i;
+            }
+        }
+
+        return best_idx;
+    }
+
+    // ========================================================================
+    // Curvature-based Adaptive Look-ahead
+    //
+    // 현재 nearest waypoint부터 실제 XY 경로 거리를 누적하면서
+    // curvature_preview_distance_ 만큼 앞쪽 구간을 확인한다.
+    //
+    // 해당 구간에서 가장 큰 |signed_kappa|를 구한 뒤:
+    //
+    // |kappa| < straight threshold          -> straight_lookahead_
+    // straight threshold <= |kappa| < sharp -> curve_lookahead_
+    // |kappa| >= sharp threshold            -> sharp_lookahead_
+    // ========================================================================
+
+    double updateLookaheadFromCurvature(
+        const std::vector<PathPoint> &tracking_path,
+        size_t nearest_idx,
+        double &preview_max_kappa)
+    {
+        preview_max_kappa = 0.0;
+
+        if (tracking_path.empty()) {
+            return lookahead_distance_;
+        }
+
+        // ========================================================================
+        // 1. Hysteresis Threshold
+        // ========================================================================
+
+        // STRAIGHT -> CURVE
+        const double straight_to_curve_threshold =
+            straight_kappa_threshold_ +
+            straight_kappa_hysteresis_;
+
+        // CURVE -> STRAIGHT 판단용
+        const double curve_to_straight_threshold =
+            std::max(
+                0.0,
+                straight_kappa_threshold_ -
+                    straight_kappa_hysteresis_);
+
+        // CURVE -> SHARP
+        const double curve_to_sharp_threshold = sharp_kappa_threshold_ + sharp_kappa_hysteresis_;
+
+        // SHARP -> CURVE 판단용
+        const double sharp_to_curve_threshold =
+            std::max(
+                0.0,
+                sharp_kappa_threshold_ -
+                    sharp_kappa_hysteresis_);
+
+        // ========================================================================
+        // 2. 최소 연속 거리
+        // ========================================================================
+        //
+        // threshold를 한두 waypoint만 넘는 것은 무시한다.
+        //
+        // 일반 CURVE:
+        //   threshold 이상 곡률이 최소 2.0 m 연속되어야 인정
+        //
+        // SHARP:
+        //   threshold 이상 곡률이 최소 1.5 m 연속되어야 인정
+        //
+        // waypoint "개수"가 아니라 실제 XY 거리 기준이므로
+        // waypoint 간격이 바뀌어도 의미가 유지된다.
+        // ========================================================================
+
+        const double min_curve_continuous_distance = 2.0; // [m]
+        const double min_sharp_continuous_distance = 1.5; // [m]
+
+        // ========================================================================
+        // 3. Preview 구간 내 연속 곡률 거리 계산
+        // ========================================================================
+
+        double accumulated_distance = 0.0;
+
+        // CURVE 진입용
+        double curve_enter_run = 0.0;
+        double max_curve_enter_run = 0.0;
+
+        // CURVE 유지용
+        double curve_hold_run = 0.0;
+        double max_curve_hold_run = 0.0;
+
+        // SHARP 진입용
+        double sharp_enter_run = 0.0;
+        double max_sharp_enter_run = 0.0;
+
+        // SHARP 유지용
+        double sharp_hold_run = 0.0;
+        double max_sharp_hold_run = 0.0;
+
+        for (size_t i = nearest_idx; i < tracking_path.size(); ++i) {
+            const double kappa = std::abs(tracking_path[i].signed_kappa);
+
+            // 디버깅/로그용 최대 곡률은 기존처럼 유지
+            preview_max_kappa = std::max(preview_max_kappa, kappa);
+
+            if (i + 1 >= tracking_path.size()) {
+                break;
+            }
+
+            // ------------------------------------------------------------
+            // 현재 waypoint -> 다음 waypoint 실제 거리
+            // ------------------------------------------------------------
+
+            const double dx = tracking_path[i + 1].x - tracking_path[i].x;
+
+            const double dy = tracking_path[i + 1].y - tracking_path[i].y;
+
+            const double segment_length = std::hypot(dx, dy);
+
+            // ------------------------------------------------------------
+            // CURVE 진입 연속거리
+            // kappa >= 0.012 정도
+            // ------------------------------------------------------------
+
+            if (kappa >= straight_to_curve_threshold) {
+                curve_enter_run += segment_length;
+            }
+            else {
+                curve_enter_run = 0.0;
+            }
+
+            max_curve_enter_run = std::max(max_curve_enter_run, curve_enter_run);
+
+            // ------------------------------------------------------------
+            // CURVE 유지 연속거리
+            // hysteresis 때문에 조금 낮은 threshold 사용
+            // kappa >= 0.008 정도
+            // ------------------------------------------------------------
+
+            if (kappa >= curve_to_straight_threshold) {
+                curve_hold_run += segment_length;
+            }
+            else {
+                curve_hold_run = 0.0;
+            }
+
+            max_curve_hold_run = std::max(max_curve_hold_run, curve_hold_run);
+
+            // ------------------------------------------------------------
+            // SHARP 진입 연속거리
+            // kappa >= 0.055 정도
+            // ------------------------------------------------------------
+
+            if (kappa >= curve_to_sharp_threshold) {
+                sharp_enter_run += segment_length;
+            }
+            else {
+                sharp_enter_run = 0.0;
+            }
+
+            max_sharp_enter_run = std::max(max_sharp_enter_run, sharp_enter_run);
+
+            // ------------------------------------------------------------
+            // SHARP 유지 연속거리
+            // kappa >= 0.045 정도
+            // ------------------------------------------------------------
+
+            if (kappa >= sharp_to_curve_threshold) {
+                sharp_hold_run += segment_length;
+            }
+            else {
+                sharp_hold_run = 0.0;
+            }
+
+            max_sharp_hold_run = std::max(max_sharp_hold_run, sharp_hold_run);
+
+            // ------------------------------------------------------------
+            // Preview 거리 누적
+            // ------------------------------------------------------------
+
+            accumulated_distance += segment_length;
+
+            if (accumulated_distance >= curvature_preview_distance_) {
+                break;
+            }
+        }
+
+        // ========================================================================
+        // 4. 연속거리 조건 만족 여부
+        // ========================================================================
+
+        const bool curve_enter_confirmed = max_curve_enter_run >= min_curve_continuous_distance;
+
+        const bool curve_hold_confirmed = max_curve_hold_run >= min_curve_continuous_distance;
+
+        const bool sharp_enter_confirmed = max_sharp_enter_run >= min_sharp_continuous_distance;
+
+        const bool sharp_hold_confirmed = max_sharp_hold_run >= min_sharp_continuous_distance;
+
+        // ========================================================================
+        // 5. Hysteresis State Machine
+        // ========================================================================
+
+        switch (lookahead_region_) {
+            // ------------------------------------------------------------------------
+            // STRAIGHT
+            // ------------------------------------------------------------------------
+            case LOOKAHEAD_STRAIGHT:
+
+            // CURVE threshold가 최소 2 m 연속되어야
+            // 실제 CURVE로 인정
+            if (curve_enter_confirmed) {
+                lookahead_region_ = LOOKAHEAD_CURVE;
+            }
+
+            break;
+
+            // ------------------------------------------------------------------------
+            // CURVE
+            // ------------------------------------------------------------------------
+            case LOOKAHEAD_CURVE:
+
+            // SHARP threshold가 최소 1.5 m 연속되어야
+            // SHARP로 진입
+            if (sharp_enter_confirmed) {
+                lookahead_region_ = LOOKAHEAD_SHARP;
+            }
+
+            // CURVE에 해당하는 곡률이 충분히 지속되지 않으면
+            // STRAIGHT로 복귀
+            else if (!curve_hold_confirmed) {
+                lookahead_region_ = LOOKAHEAD_STRAIGHT;
+            }
+
+            break;
+
+            // ------------------------------------------------------------------------
+            // SHARP
+            // ------------------------------------------------------------------------
+            case LOOKAHEAD_SHARP:
+
+            // SHARP 곡률이 더 이상 충분히 연속되지 않으면
+            // CURVE로 복귀
+            if (!sharp_hold_confirmed) {
+                lookahead_region_ = LOOKAHEAD_CURVE;
+            }
+
+            break;
+
+            default:
+
+            lookahead_region_ = LOOKAHEAD_STRAIGHT;
+
+            break;
+        }
+
+        // ========================================================================
+        // 6. 현재 상태에 따른 Look-ahead 반환
+        // ========================================================================
+
+        if (lookahead_region_ == LOOKAHEAD_SHARP) {
+            return sharp_lookahead_;
+        }
+
+        if (lookahead_region_ == LOOKAHEAD_CURVE) {
+            return curve_lookahead_;
+        }
+
+        return straight_lookahead_;
+    }
+
+    // ========================================================================
+    // Find Look-ahead Target
+    //
+    // nearest waypoint부터 실제 경로 거리를 누적하면서
+    // Look-ahead distance만큼 앞의 목표점을 선택
+    // ========================================================================
+
+    PathPoint findLookaheadTarget(
+        const std::vector<PathPoint> &tracking_path,
+        size_t nearest_idx,
+        size_t &target_idx)
+    {
+        double accumulated_distance = 0.0;
+
+        target_idx = nearest_idx;
+
+        for (size_t i = nearest_idx; i + 1 < tracking_path.size(); ++i) {
+            const double x1 = tracking_path[i].x;
+
+            const double y1 = tracking_path[i].y;
+
+            const double z1 = tracking_path[i].z;
+
+            const double x2 = tracking_path[i + 1].x;
+
+            const double y2 = tracking_path[i + 1].y;
+
+            const double z2 = tracking_path[i + 1].z;
+
+            const double dx = x2 - x1;
+
+            const double dy = y2 - y1;
+
+            const double dz = z2 - z1;
+
+            const double segment_length = std::hypot(dx, dy);
+
+            if (accumulated_distance + segment_length >= lookahead_distance_) {
+                const double remaining = lookahead_distance_ - accumulated_distance;
+
+                const double ratio = remaining / std::max(segment_length, 1e-6);
+
+                PathPoint target;
+
+                target.x = x1 + ratio * dx;
+
+                target.y = y1 + ratio * dy;
+
+                target.z = z1 + ratio * dz;
+
+                const double yaw1 = tracking_path[i].yaw;
+
+                const double yaw2 = tracking_path[i + 1].yaw;
+
+                const double delta_yaw = normalizeAngle(yaw2 - yaw1);
+
+                target.yaw = normalizeAngle(yaw1 + ratio * delta_yaw);
+
+                target_idx = i + 1;
+
+                const double path_offset = 0.20;
+
+                target.x += -std::sin(target.yaw) * path_offset;
+
+                target.y += std::cos(target.yaw) * path_offset;
+
+                return target;
+            }
+
+            accumulated_distance += segment_length;
+        }
+
+        target_idx = tracking_path.size() - 1;
+
+        return tracking_path.back();
+    }
+
+    // ========================================================================
+    // Pure Pursuit
+    //
+    // Vehicle reference point:
+    // Rear Axle Center
+    //
+    // alpha =
+    // atan2(target_y - vehicle_y,
+    //       target_x - vehicle_x)
+    // - vehicle_yaw
+    //
+    // steering =
+    // atan(2 * L * sin(alpha) / Ld)
+    // ========================================================================
+
+    double computePurePursuit(const PathPoint &target, double &alpha, double &actual_lookahead) {
+        // --------------------------------------------------------------------
+        // Vehicle -> Target
+        // --------------------------------------------------------------------
+
+        const double dx = target.x - current_x_;
+
+        const double dy = target.y - current_y_;
+
+        // --------------------------------------------------------------------
+        // Target Direction
+        // --------------------------------------------------------------------
+
+        const double target_angle = std::atan2(dy, dx);
+
+        // --------------------------------------------------------------------
+        // Relative Angle
+        // --------------------------------------------------------------------
+
+        alpha = normalizeAngle(target_angle - current_yaw_);
+
+        // --------------------------------------------------------------------
+        // Actual geometric distance
+        // --------------------------------------------------------------------
+
+        actual_lookahead = std::hypot(dx, dy);
+
+        actual_lookahead = std::max(actual_lookahead, 0.5);
+
+        // --------------------------------------------------------------------
+        // Pure Pursuit Steering
+        // --------------------------------------------------------------------
+
+        double steering = std::atan2(2.0 * wheelbase_ * std::sin(alpha),
+
+        actual_lookahead);
+
+        // --------------------------------------------------------------------
+        // MORAI steering limit
+        //
+        // ±40 deg = ±0.698 rad
+        // --------------------------------------------------------------------
+
+        steering = clampValue(steering, -max_steer_, max_steer_);
+        if (!steering_filter_initialized_) {
+            filtered_steering_ = steering;
+            steering_filter_initialized_ = true;
+        }
+        else {
+            filtered_steering_ =
+                steering_lpf_alpha_ * steering + (1.0 - steering_lpf_alpha_) * filtered_steering_;
+        }
+
+        // 필터 결과도 조향 한계 적용
+        filtered_steering_ = clampValue(filtered_steering_, -max_steer_, max_steer_);
+
+        return filtered_steering_;
+    }
+
+    // ========================================================================
+    // Longitudinal PID
+    //
+    // error =
+    // target speed - current speed
+    //
+    // PID output > 0 -> accel
+    // PID output < 0 -> brake
+    // ========================================================================
+
+    void computePID(double target_speed, double &accel, double &brake) {
+        const double speed_error = target_speed - current_speed_;
+
+        // --------------------------------------------------------------------
+        // Integral
+        // --------------------------------------------------------------------
+
+        integral_error_ += speed_error * control_period_;
+
+        integral_error_ = clampValue(integral_error_, -integral_limit_, integral_limit_);
+
+        // --------------------------------------------------------------------
+        // Derivative
+        // --------------------------------------------------------------------
+
+        const double derivative = (speed_error - prev_speed_error_) / control_period_;
+
+        prev_speed_error_ = speed_error;
+
+        // --------------------------------------------------------------------
+        // PID
+        // --------------------------------------------------------------------
+
+        const double pid_output = kp_ * speed_error + ki_ * integral_error_ + kd_ * derivative;
+
+        // --------------------------------------------------------------------
+        // PID -> MORAI accel / brake
+        // --------------------------------------------------------------------
+
+        accel = 0.0;
+
+        brake = 0.0;
+
+        if (pid_output >= 0.0) {
+            accel = clampValue(pid_output, 0.0, 1.0);
+
+            brake = 0.0;
+        }
+        else {
+            accel = 0.0;
+
+            brake = clampValue(-pid_output, 0.0, 0.65);
+        }
+    }
+
+    // ========================================================================
+    // Main Control Loop
+    // ========================================================================
+
+    void controlLoop(const ros::TimerEvent &) {
+        // --------------------------------------------------------------------
+        // Wait for vehicle state
+        // --------------------------------------------------------------------
+
+        if (!is_odom_received_) {
+            return;
+        }
+
+        const ros::Time now = ros::Time::now();
+
+        const double lattice_timeout_sec = 0.3;
+
+        const bool lattice_fresh =
+            is_lattice_path_received_ &&
+            lattice_path_.size() >= 2 &&
+            (now - last_lattice_path_time_).toSec() <=
+                lattice_timeout_sec;
+
+        const std::vector<PathPoint> &tracking_path = lattice_fresh ? lattice_path_ : path_;
+
+        const char *path_source = lattice_fresh ? "LATTICE" : "CSV";
+
+        if (tracking_path.size() < 2) {
+            ROS_WARN_THROTTLE(1.0, "[CONTROL] No valid tracking path");
+
+            return;
+        }
+        const size_t nearest_idx = findNearestIndex(tracking_path);
+
+        // ====================================================================
+        // Path Tracking Error
+        // ====================================================================
+
+        // nearest waypoint
+        const double path_yaw = tracking_path[nearest_idx].yaw;
+
+        const double path_offset = lattice_fresh ? 0.0 : 0.20;
+
+        const double path_x = tracking_path[nearest_idx].x - std::sin(path_yaw) * path_offset;
+
+        const double path_y = tracking_path[nearest_idx].y + std::cos(path_yaw) * path_offset;
+
+        // Offset Path -> Vehicle position difference
+        const double error_dx = current_x_ - path_x;
+
+        const double error_dy = current_y_ - path_y;
+
+        // Lateral Error
+        // + : offset path 기준 왼쪽
+        // - : offset path 기준 오른쪽
+        const double lateral_error = -std::sin(path_yaw) * error_dx + std::cos(path_yaw) * error_dy;
+
+        // Heading Error
+        // 평행이동만 했으므로 path yaw는 그대로 사용
+        const double heading_error = normalizeAngle(current_yaw_ - path_yaw);
+
+        // ====================================================================
+        // 2. Curvature-based Adaptive Look-ahead
+        // ====================================================================
+
+        double preview_max_kappa = 0.0;
+
+        // ====================================================================
+        // 2-1. Curvature-based Target Look-ahead
+        // ====================================================================
+
+        const double target_lookahead =
+            updateLookaheadFromCurvature(
+                tracking_path,
+                nearest_idx,
+                preview_max_kappa);
+
+        // ====================================================================
+        // 2-2. Look-ahead Rate Limiter
+        // ====================================================================
+
+        const double ld_error = target_lookahead - filtered_lookahead_;
+
+        // Ld 증가
+        if (ld_error > 0.0) {
+            const double max_step = lookahead_rate_up_ * control_period_;
+
+            filtered_lookahead_ += std::min(ld_error, max_step);
+        }
+
+        // Ld 감소
+        else if (ld_error < 0.0) {
+            const double max_step = lookahead_rate_down_ * control_period_;
+
+            filtered_lookahead_ += std::max(ld_error, -max_step);
+        }
+
+        // 실제 Pure Pursuit에서 사용할 Ld
+        lookahead_distance_ = filtered_lookahead_;
+
+        // ====================================================================
+        // 3. Find Look-ahead Target
+        // ====================================================================
+
+        size_t target_idx = nearest_idx;
+
+        const PathPoint target = findLookaheadTarget(tracking_path, nearest_idx, target_idx);
+
+        // ====================================================================
+        // 3. Pure Pursuit 조향 계산
+        // ====================================================================
+
+        double alpha = 0.0;
+        double actual_lookahead = 0.0;
+
+        // 기존 Pure Pursuit가 계산한 Feedback 조향각
+        const double steering_pp = computePurePursuit(target, alpha, actual_lookahead);
+
+        // ====================================================================
+        // 4. 경로 곡률 기반 Feedforward 조향
+        // ====================================================================
+
+        // Look-ahead target 지점의 곡률 사용
+        const double path_curvature = tracking_path[target_idx].signed_kappa;
+
+        // ====================================================================
+        // 5. 최종 조향각 계산
+        // ====================================================================
+
+        // Pure Pursuit Feedback
+        // +
+        // Curvature Feedforward
+        const double k_heading = 0.25;
+
+        double steering_heading = -k_heading * heading_error;
+
+        // Heading correction 최대 ±3 deg
+        const double max_heading_correction = 5.0 * M_PI / 180.0;
+
+        steering_heading =
+            clampValue(
+                steering_heading,
+                -max_heading_correction,
+                max_heading_correction);
+
+        // --------------------------------------------------------------------
+        // 5-2. Lateral Error Feedback
+        //
+        // lateral_error > 0
+        // -> 차량이 path 진행방향 기준 왼쪽
+        // -> 오른쪽 조향(-) 필요
+        //
+        // 속도가 높을수록 보정 조향이 과격해지지 않도록
+        // Stanley 형태의 atan 보정 사용
+        // --------------------------------------------------------------------
+
+        const double k_lateral = 0.8;
+
+        // 저속에서 분모가 너무 작아지는 것을 방지
+        const double v_soft = 2.0; // [m/s]
+
+        double steering_lateral = -std::atan2(k_lateral * lateral_error, current_speed_ + v_soft);
+
+        // ====================================================================
+        // 6. 최종 조향각
+        //
+        // Pure Pursuit
+        // + Curvature Feedforward
+        // + Heading Feedback
+        // + Lateral Feedback
+        // ====================================================================
+
+        const double pp_gain = 1.45;
+        double steering = pp_gain * steering_pp + steering_heading + steering_lateral;
+
+        // MORAI 최대 조향각 제한
+        // ±40 deg ≈ ±0.698 rad
+        steering = clampValue(steering, -max_steer_, max_steer_);
+
+        // ====================================================================
+        // 6. Reference Speed
+        // ====================================================================
+
+        // ====================================================================
+        // 6. Curvature-based Target Speed (연속 프로파일 조회)
+        //
+        // !!! 2026-09-05 수정 !!! SHARP/CURVE 구간이면 무조건 18.0km/h로
+        // 고정하던 걸 없애고, computeVelocityProfile()이 미리 계산해둔
+        // 지점별 target_v를 그대로 씀 - 곡률이 살짝 넘든 심하게 굽든 뭉뚱그려
+        // 18km/h로 취급되던 문제가 없어지고, 코너 진입 전 미리 감속(backward
+        // pass)까지 반영됨. lookahead_region_(SHARP/CURVE 분류)은 이제 이
+        // 속도 결정에는 안 쓰이고, 여전히 조향 lookahead 거리 조절에만 쓰임.
+        //
+        // !!! CONFIRM 중요 !!! target_v는 원본 path_에서만 계산해뒀음
+        // (lattice_path_는 매번 새로 생기는 회피용 임시 경로라 target_v가
+        // 없음 - 항상 0). 조향은 회피 중이면 tracking_path(=lattice_path_)를
+        // 따라가지만, 속도는 그거랑 무관하게 항상 원본 path_ 기준으로 별도
+        // 조회함 - 안 그러면 회피 중에 target_v=0이 돼서 차가 멈춰버림.
+        // ====================================================================
+
+        const size_t speed_ref_idx = findNearestIndex(path_);
+
+        const double curvature_speed_kph = path_[speed_ref_idx].target_v * 3.6;
+
+        // km/h -> m/s
+        const double curvature_speed_mps = path_[speed_ref_idx].target_v;
+
+        // ====================================================================
+        // 6-1. FSM Target Velocity
+        // ====================================================================
+
+        const double velocity_timeout_sec = 0.5;
+
+        const bool target_velocity_fresh =
+            is_target_velocity_received_ &&
+            (now - last_target_velocity_time_).toSec() <=
+                velocity_timeout_sec;
+
+        const char *speed_source = target_velocity_fresh ? "FSM" : "CURVATURE";
+
+        double target_speed = curvature_speed_mps;
+
+        if (target_velocity_fresh) {
+            target_speed = std::min(curvature_speed_mps, target_velocity_mps_);
+        }
+
+        // --------------------------------------------------------------------
+        // 속도 상한 (max_speed_kph). 곡률 프로파일과 FSM 요구 위에 있다.
+        //
+        // 상한이 실제로 걸린 프레임은 speed_source 를 "CAP" 으로 바꿔 남긴다.
+        // 조용히 자르면 "왜 안 빨라지지" 를 로그로 추적할 수 없다.
+        // --------------------------------------------------------------------
+        if (target_speed > max_speed_mps_) {
+            target_speed = max_speed_mps_;
+
+            speed_source = "CAP";
+        }
+
+        // 로그용 km/h
+        const double target_speed_kph = target_speed * 3.6;
+
+        // ====================================================================
+        // 7. PID
+        // ====================================================================
+
+        double accel = 0.0;
+
+        double brake = 0.0;
+
+        computePID(target_speed, accel, brake);
+
+        // ====================================================================
+        // 8. MORAI Control Command
+        // ====================================================================
 
         morai_msgs::CtrlCmd cmd;
+
+        // Throttle control mode
         cmd.longlCmdType = 1;
-        cmd.accel = accel;
-        cmd.brake = brake;
-        cmd.front_steer = delta_cmd;
+
+        // ------------------------------------------------------------
+        // Steering
+        //
+        // MORAI CtrlCmd.front_steer unit = rad
+        //
+        // 우리가 테스트한 결과:
+        // + steering -> 실제 차량 Left
+        // - steering -> 실제 차량 Right
+        //
+        // 따라서 부호 변환 없이 그대로 전달
+        // ------------------------------------------------------------
+
+        cmd.front_steer = steering;
+
         cmd.rear_steer = 0.0;
-        ctrl_pub_.publish(cmd);
+
+        // ------------------------------------------------------------
+        // Longitudinal
+        // ------------------------------------------------------------
+
+        cmd.accel = accel;
+
+        cmd.brake = brake;
+
+        // longlCmdType = 1일 때 사용하지 않음
+        cmd.velocity = 0.0;
+
+        cmd.acceleration = 0.0;
+
+        // ====================================================================
+        // 7. Publish
+        // ====================================================================
+
+        pub_ctrl_.publish(cmd);
+
+        // ====================================================================
+        // 8. Debug Log
+        // ====================================================================
+        if (csv_log_.is_open()) {
+            const double elapsed_time = (ros::Time::now() - log_start_time_).toSec();
+
+            csv_log_
+                << elapsed_time << ","
+                << nearest_idx << ","
+                << target_idx << ","
+                << current_x_ << ","
+                << current_y_ << ","
+                << current_z_ << ","
+                << current_yaw_ << ","
+                << lateral_error << ","
+                << heading_error << ","
+                << current_speed_ * 3.6 << ","
+                << target.x << ","
+                << target.y << ","
+                << actual_lookahead << ","
+                << alpha << ","
+                << tracking_path[target_idx].raw_kappa << ","
+                << path_curvature << ","
+                << steering_pp << ","
+                << steering_heading << ","
+                << steering_lateral << ","
+                << steering << ","
+                << steering * 180.0 / M_PI << ","
+                << accel << ","
+                << brake << ","
+                << current_yaw_rate_ << ","
+                << path_source << ","
+                << speed_source
+                << "\n";
+        }
+        ROS_INFO_THROTTLE(0.2,
+
+            "[BASIC PP+PID] "
+            "nearest=%zu | "
+            "target=%zu | "
+            "pos=(%.2f, %.2f) | "
+            "yaw=%.3f | "
+            "e_y=%.3f m | "
+            "e_psi=%.3f rad (%.2f deg) | "
+            "v=%.2f/%.2f km/h | "
+            "Ld=%.2f | "
+            "targetXY=(%.2f, %.2f) | "
+            "alpha=%.3f rad | "
+            "PP=%.2f deg | "
+            "H=%.2f deg | "
+            "LAT=%.2f deg | "
+            "FINAL=%.2f deg | "
+            "accel=%.3f | "
+            "brake=%.3f | "
+            "path=%s | "
+            "speed_src=%s",
+
+        nearest_idx,
+
+        target_idx,
+
+        current_x_, current_y_,
+
+        current_yaw_,
+
+        lateral_error,
+
+        heading_error, heading_error * 180.0 / M_PI,
+
+        current_speed_ * 3.6, target_speed_kph,
+
+        actual_lookahead,
+
+        target.x, target.y,
+
+        alpha,
+
+            steering_pp * 180.0 / M_PI,
+            steering_heading * 180.0 / M_PI,
+            steering_lateral * 180.0 / M_PI,
+            steering * 180.0 / M_PI,
+
+        accel, brake, path_source, speed_source);
     }
-
-    std::unique_ptr<LateralMPC> mpc_;
-    std::unique_ptr<LateralObserver> observer_;
-    std::unique_ptr<LongitudinalController> long_ctrl_;
-    LongitudinalStateEstimator long_state_;
-
-    morai_msgs::LocalizationState loc_state_;
-    bool has_loc_ = false;
-    bool has_imu_ = false;
-    double prev_delta_ = 0.0;
-    double imu_yaw_rate_ = 0.0;  // IMU angular_velocity.z 직접 (관측기 e_psi_dot 보정용)
-
-    double control_rate_hz_ = 20.0;
-
-    ros::Subscriber loc_sub_;
-    ros::Subscriber ego_status_sub_;
-    ros::Subscriber imu_sub_;
-    ros::Publisher ctrl_pub_;
-    ros::Timer timer_;
 };
 
-int main(int argc, char** argv) {
+// ============================================================================
+// Main
+// ============================================================================
+
+int main(int argc, char **argv) {
     ros::init(argc, argv, "vehicle_control");
+
     ros::NodeHandle nh;
+
     ros::NodeHandle pnh("~");
-    VehicleControlNode node(nh, pnh);
+
+    VehicleControllerNode controller(nh, pnh);
+
     ros::spin();
+
     return 0;
 }
