@@ -31,7 +31,7 @@ import math
 import numpy as np
 import rospy
 
-from autonomous_driving.msg import RecognizedObject, RecognizedObjectArray
+from morai_msgs.msg import RecognizedObject, RecognizedObjectArray
 
 # ---- 칼만필터 튜닝값 ----
 # ObjectStatus.msg에 acceleration 필드가 있어서(Planning 스펙), 그냥 0으로 안 채우고

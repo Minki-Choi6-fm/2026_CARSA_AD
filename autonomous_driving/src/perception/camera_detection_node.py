@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import rospy
 from sensor_msgs.msg import CompressedImage
-from autonomous_driving.msg import Detection2D, Detection2DArray
+from morai_msgs.msg import Detection2D, Detection2DArray
 
 CAMERA_TOPIC = '/camera1/image_jpeg/compressed'
 # 커스텀 학습 가중치(car/person, MORAI 화면으로 파인튜닝) - weights/에 없으면 ultralytics가

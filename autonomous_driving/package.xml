@@ -15,8 +15,6 @@
   <build_depend>geometry_msgs</build_depend>
   <build_depend>nav_msgs</build_depend>
   <build_depend>morai_msgs</build_depend>
-  <!-- 커스텀 메시지(LocalizationState 등) 빌드용 -->
-  <build_depend>message_generation</build_depend>
   <!-- lane_detection_node.cpp(카메라 차선인식)용 -->
   <build_depend>cv_bridge</build_depend>
 
@@ -28,8 +26,6 @@
   <exec_depend>morai_msgs</exec_depend>
   <!-- lidar_node.py 클러스터 시각화용 -->
   <exec_depend>visualization_msgs</exec_depend>
-  <!-- 커스텀 메시지(LocalizationState 등) 런타임용 -->
-  <exec_depend>message_runtime</exec_depend>
   <!-- localization_node가 전처리한 토픽을 실제로 융합하는 navsat_transform_node/
        ekf_localization_node 제공 패키지 - 지금 로컬에 미설치 상태(확인함),
        `sudo apt install ros-noetic-robot-localization` 필요 -->

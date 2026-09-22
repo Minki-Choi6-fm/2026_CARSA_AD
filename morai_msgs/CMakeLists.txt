@@ -100,6 +100,15 @@ find_package(catkin REQUIRED COMPONENTS
    ShipState.msg
    ShipCtrlCmd.msg
    ManipulatorControl.msg
+
+   # ---- autonomous_driving 팀 커스텀 메시지 (2026-09-22 이동) ----
+   LocalizationState.msg
+   LidarCluster.msg
+   LidarClusterArray.msg
+   Detection2D.msg
+   Detection2DArray.msg
+   RecognizedObject.msg
+   RecognizedObjectArray.msg
  )
 
  add_service_files(

@@ -6,7 +6,7 @@ import numpy as np
 import rospy
 import message_filters
 from geometry_msgs.msg import Point, Vector3
-from autonomous_driving.msg import (
+from morai_msgs.msg import (
     LidarClusterArray, Detection2DArray, RecognizedObject, RecognizedObjectArray,
 )
 

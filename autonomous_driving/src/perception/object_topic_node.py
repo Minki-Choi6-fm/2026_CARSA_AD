@@ -32,7 +32,7 @@ import math
 import rospy
 from morai_msgs.msg import ObjectStatusList, ObjectStatus
 from geometry_msgs.msg import Vector3
-from autonomous_driving.msg import RecognizedObjectArray
+from morai_msgs.msg import RecognizedObjectArray
 
 MAX_OBJECTS = 20
 TRACKED_OBJECTS_TOPIC = '/perception/tracked_objects'

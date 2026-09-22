@@ -10,7 +10,6 @@ find_package(catkin REQUIRED COMPONENTS
   geometry_msgs
   nav_msgs
   morai_msgs
-  message_generation
   cv_bridge
 )
 
@@ -18,28 +17,13 @@ find_package(Eigen3 REQUIRED)
 find_package(OsqpEigen REQUIRED)
 find_package(OpenCV REQUIRED)
 
-## ---- 커스텀 메시지 등록 ----
-add_message_files(
-  FILES
-  LocalizationState.msg   # localization_node -> vehicle_control 인터페이스
-  # LaneState.msg          # lane_detection_node -> vehicle_control 인터페이스 (TODO: msg 파일 아직 로컬에 없음, 받으면 주석 해제)
-  LidarCluster.msg        # lidar_node 클러스터링 결과 하나
-  LidarClusterArray.msg   # lidar_node -> 카메라 융합 노드 인터페이스
-  Detection2D.msg         # camera_detection_node(YOLO) 2D 탐지 결과 하나
-  Detection2DArray.msg    # camera_detection_node -> 카메라 융합 노드 인터페이스
-  RecognizedObject.msg    # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
-  RecognizedObjectArray.msg
-)
-
-## LocalizationState가 std_msgs/Header를, LidarCluster(Array)가 geometry_msgs(Point/Vector3)를 쓰므로 의존 명시
-generate_messages(
-  DEPENDENCIES
-  std_msgs
-  geometry_msgs
-)
+# 2026-09-22: 커스텀 메시지(LocalizationState, LidarCluster(Array), Detection2D(Array),
+# RecognizedObject(Array))는 morai_msgs로 이동함 - 이 패키지는 더 이상 메시지를 직접
+# 생성하지 않고, morai_msgs가 생성한 메시지를 그대로 가져다 씀 (아래 find_package의
+# morai_msgs 컴포넌트로 이미 연결됨).
 
 catkin_package(
-  CATKIN_DEPENDS roscpp std_msgs sensor_msgs geometry_msgs nav_msgs morai_msgs message_runtime cv_bridge
+  CATKIN_DEPENDS roscpp std_msgs sensor_msgs geometry_msgs nav_msgs morai_msgs cv_bridge
 )
 
 include_directories(

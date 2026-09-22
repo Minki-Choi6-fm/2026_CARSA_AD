@@ -24,7 +24,7 @@
 #include <sensor_msgs/Imu.h>
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <morai_msgs/CtrlCmd.h>
-#include <autonomous_driving/LocalizationState.h>
+#include <morai_msgs/LocalizationState.h>
 
 #include <OsqpEigen/OsqpEigen.h>
 #include <Eigen/Dense>
@@ -477,7 +477,7 @@ public:
     }
 
 private:
-    void localizationCallback(const autonomous_driving::LocalizationState::ConstPtr& msg) {
+    void localizationCallback(const morai_msgs::LocalizationState::ConstPtr& msg) {
         loc_state_ = *msg;
         has_loc_ = true;
     }
@@ -558,7 +558,7 @@ private:
     std::unique_ptr<LongitudinalController> long_ctrl_;
     LongitudinalStateEstimator long_state_;
 
-    autonomous_driving::LocalizationState loc_state_;
+    morai_msgs::LocalizationState loc_state_;
     bool has_loc_ = false;
     bool has_imu_ = false;
     double prev_delta_ = 0.0;
