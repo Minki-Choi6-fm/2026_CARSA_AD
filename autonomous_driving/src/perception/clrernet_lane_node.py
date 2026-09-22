@@ -24,12 +24,14 @@ pretrained CLRerNet(CULane 학습본)을 우리 MORAI 환경에서 그대로 돌
 그대로 따라가지 못할 수 있다 - 처리 중에 들어온 프레임은 버리고 최신 프레임만
 처리한다(busy-flag), 콜백에서 매 프레임 블로킹 추론하지 않는다.
 """
+import math
 import os
 
 import cv2
 import numpy as np
 import rospy
 from sensor_msgs.msg import CompressedImage
+from morai_msgs.msg import LaneLine, LaneLineArray
 
 # CLRerNet 저장소 경로 - clone 위치가 다르면 ~clrernet_root 파라미터로 덮어쓸 것
 DEFAULT_CLRERNET_ROOT = os.path.expanduser('~/clrernet')
@@ -44,6 +46,96 @@ CAMERA_TOPIC = '/camera1/image_jpeg/compressed'
 # 넣기 전에 이 크기로 먼저 맞춰야 한다. 화면비가 달라(1280x720=1.78 vs 1640x590=2.78)
 # 눌린 것처럼 보이지만, pretrained를 다른 카메라에 그대로 써보는 이상 피할 수 없다.
 CULANE_SIZE = (1640, 590)  # (width, height)
+
+# ============================================================================
+# !!! 2026-09-15 추가 !!! /lane_lines(LaneLineArray) 발행 - 09-06엔 시각화만
+# 하고 버리던 preds(픽셀 좌표)를 여기서 base_link 좌표로 바꿔서 내보낸다.
+# 수식은 lane_lines_publisher.py(camera4용 핀홀+지면교차 IPM)를 그대로 이식하되
+# 파라미터만 camera1로 교체 - camera4 전용 코드가 아니라 범용 수식이라 그대로 씀.
+#
+# camera1 파라미터 출처: calibration.py(라이다-카메라 융합용으로 이미 확정된 값,
+# "사용자 확인 완료" 마크 있음) - x=1.9, z=1.20, pitch=2.0deg, FOV=90deg, 1280x720.
+# ⚠️ lane_lines_publisher.py는 camera4 높이(0.78)를 지면기준 보정 없이 그대로 쓰고
+# 있어서(문서 8장엔 "지면은 base_link 기준 z=-0.3" 라는 별도 메모가 있음, 그 보정이
+# 반영됐는지 불확실) - 방법론 일관성을 위해 여기서도 동일하게 z값(1.20)을 그대로
+# 씀. 만약 camera4 쪽이 그 0.3m를 빼먹은 거라면 여기도 같이 틀리겠지만, 최소한
+# 두 파이프라인이 "같은 방식으로 같은 종류의 오차"를 가져서 나중에 한 번에 고치기
+# 쉽다 - 지금 당장은 둘 다 안 건드림.
+#
+# CLRerNet은 실선/점선 라벨이 아예 없다(CULane 데이터셋 자체에 없음, 9/6 메모에
+# 이미 기록된 구조적 한계) - lane_lines_publisher.py의 간격기반 실선/점선 추정도
+# 재사용 안 함(get_prediction이 이미 고정 간격으로 보간(interp(pred, n=5))해서
+# 내보내므로, 그 간격 자체가 원본 차선의 실선/점선 여부를 반영하지 않음). type은
+# 항상 TYPE_UNKNOWN, color도 CULane엔 없어서 COLOR_UNKNOWN 고정.
+# ============================================================================
+CAM1_HEIGHT_M = 1.20
+CAM1_PITCH_DEG = 2.0
+CAM1_X_OFFSET_M = 1.9          # base_link 기준 카메라1 전방 오프셋
+CAM1_IMG_W, CAM1_IMG_H = 1280, 720   # 카메라1 네이티브 해상도 (CULANE_SIZE 아님)
+CAM1_HALF_HFOV_DEG = 45.0      # HFOV=90의 절반
+
+_cam1_fx = (CAM1_IMG_W / 2.0) / math.tan(math.radians(CAM1_HALF_HFOV_DEG))
+_CAM1_CX, _CAM1_CY = CAM1_IMG_W / 2.0, CAM1_IMG_H / 2.0
+_CAM1_FX = _CAM1_FY = _cam1_fx
+_CAM1_THETA0 = math.radians(CAM1_PITCH_DEG)
+_CAM1_SIN_THETA0 = math.sin(_CAM1_THETA0)
+_CAM1_COS_THETA0 = math.cos(_CAM1_THETA0)
+
+LANE_MIN_POINTS = 4            # 이보다 적은 유효점이면 그 라인은 이번 프레임에 신뢰 안 함
+LANE_MAX_VALID_X = 60.0        # IPM 특성상 이보다 먼 변환 결과는 오차가 커서 버림
+
+
+def _cam1_pixels_to_vehicle_xy(us, vs):
+    """camera1 픽셀(us,vs, 0-indexed, CAM1_IMG_W x CAM1_IMG_H 기준) -> base_link (x,y)[m].
+    lane_lines_publisher.py::pixels_to_vehicle_xy와 동일한 핀홀+지면(z=0) 교차 유도,
+    파라미터만 camera1."""
+    a = (us.astype(np.float64) - _CAM1_CX) / _CAM1_FX
+    b = (vs.astype(np.float64) - _CAM1_CY) / _CAM1_FY
+
+    denom = _CAM1_SIN_THETA0 + b * _CAM1_COS_THETA0
+    ground_hit = denom > 1e-6  # 이 조건 아니면 그 픽셀은 지평선 위(하늘)를 봄
+    a = a[ground_hit]
+    b = b[ground_hit]
+    denom = denom[ground_hit]
+
+    t = CAM1_HEIGHT_M / denom
+    x_vehicle = CAM1_X_OFFSET_M + t * (_CAM1_COS_THETA0 - b * _CAM1_SIN_THETA0)
+    y_vehicle = -t * a
+
+    valid = np.isfinite(x_vehicle) & np.isfinite(y_vehicle) & \
+        (x_vehicle > 0) & (x_vehicle < LANE_MAX_VALID_X)
+    return x_vehicle[valid], y_vehicle[valid]
+
+
+def _build_lane_line(xs, ys, side):
+    """xs, ys: base_link 좌표 점들(numpy). 점이 모자라면 None."""
+    n = len(xs)
+    if n < LANE_MIN_POINTS:
+        return None
+
+    deg = 3 if n >= 4 else (2 if n == 3 else 1)
+    try:
+        raw_coeff = np.polyfit(xs, ys, deg)
+    except np.linalg.LinAlgError:
+        return None
+
+    coeff = [0.0, 0.0, 0.0, 0.0]
+    for i, c in enumerate(raw_coeff[::-1]):
+        coeff[i] = float(c)
+
+    line = LaneLine()
+    line.side = side
+    line.type = LaneLine.TYPE_UNKNOWN    # CULane엔 실선/점선 라벨이 없음(위 블록주석 참고)
+    line.color = LaneLine.COLOR_UNKNOWN  # CULane엔 색상 라벨도 없음
+    line.coeff = coeff
+    line.x_min = float(np.min(xs))
+    line.x_max = float(np.max(xs))
+    # get_prediction이 고정 5점으로 보간해서 내보내므로(위 참고) 점 개수 기반
+    # confidence(lane_lines_publisher.py 방식)는 의미가 없음 - 대신 관측 길이
+    # (x_max-x_min)를 20m 기준으로 정규화. 길게 잡힐수록(먼 곳까지 안정적으로
+    # 추적됨) 신뢰도가 높다고 봄 - 검증 전 첫 추정치, 실측 후 조정 예정.
+    line.confidence = float(min(1.0, (line.x_max - line.x_min) / 20.0))
+    return line
 
 
 class ClrernetLaneNode:
@@ -95,6 +187,49 @@ class ClrernetLaneNode:
             CAMERA_TOPIC, CompressedImage, self.callback, queue_size=1, buff_size=2**24)
         self.debug_pub = rospy.Publisher(
             '/clrernet_lane_debug/compressed', CompressedImage, queue_size=1)
+        self.lane_pub = rospy.Publisher('/lane_lines', LaneLineArray, queue_size=1)
+
+    def _preds_to_lane_lines(self, preds, stamp):
+        """preds: get_prediction()의 원본 출력 - CULANE_SIZE(1640x590) 픽셀 좌표,
+        차선별 (x,y) 점 리스트. camera1 네이티브 해상도로 재스케일 -> base_link로
+        투영 -> 자차 기준 가장 가까운 좌/우 1개씩만 골라 LaneLineArray로 조립."""
+        scale_x = CAM1_IMG_W / float(CULANE_SIZE[0])
+        scale_y = CAM1_IMG_H / float(CULANE_SIZE[1])
+
+        left_candidates = []   # (mean_y, xs, ys) - y>0
+        right_candidates = []  # (mean_y, xs, ys) - y<0
+        for lane in preds:
+            if len(lane) < 2:
+                continue
+            us = np.array([p[0] for p in lane]) * scale_x
+            vs = np.array([p[1] for p in lane]) * scale_y
+            xs, ys = _cam1_pixels_to_vehicle_xy(us, vs)
+            if len(xs) < LANE_MIN_POINTS:
+                continue
+            mean_y = float(np.mean(ys))
+            if mean_y > 0:
+                left_candidates.append((mean_y, xs, ys))
+            elif mean_y < 0:
+                right_candidates.append((mean_y, xs, ys))
+
+        out = LaneLineArray()
+        out.header.stamp = stamp   # 카메라 원본 촬영 시각 (Planning 스펙, rospy.Time.now() 아님)
+        out.header.frame_id = "base_link"
+        out.lines = []
+
+        # 자차 중심(y=0)에 제일 가까운 것 = 지금 달리는 차로의 경계선.
+        if left_candidates:
+            _, xs, ys = min(left_candidates, key=lambda c: c[0])          # mean_y 최소(0에 가장 가까운 양수)
+            line = _build_lane_line(xs, ys, LaneLine.SIDE_LEFT)
+            if line is not None:
+                out.lines.append(line)
+        if right_candidates:
+            _, xs, ys = max(right_candidates, key=lambda c: c[0])         # mean_y 최대(0에 가장 가까운 음수)
+            line = _build_lane_line(xs, ys, LaneLine.SIDE_RIGHT)
+            if line is not None:
+                out.lines.append(line)
+
+        return out
 
     def _infer(self, img_bgr):
         """libs.api.inference.inference_one_image 를 그대로 따르되(파일 경로 대신
@@ -141,6 +276,15 @@ class ClrernetLaneNode:
             out_msg.format = "jpeg"
             out_msg.data = np.array(cv2.imencode('.jpg', dst)[1]).tobytes()
             self.debug_pub.publish(out_msg)
+
+            # !!! 2026-09-15 추가 !!! /lane_lines 발행 - 위 _preds_to_lane_lines 주석 참고
+            lane_msg = self._preds_to_lane_lines(preds, msg.header.stamp)
+            self.lane_pub.publish(lane_msg)
+            rospy.loginfo_throttle(
+                1.0, "[clrernet_lane_node] /lane_lines: %d개 선(%s)", len(lane_msg.lines),
+                ", ".join("side=%d x=[%.1f,%.1f] conf=%.2f" %
+                          (l.side, l.x_min, l.x_max, l.confidence) for l in lane_msg.lines)
+                if lane_msg.lines else "없음")
 
             rospy.loginfo_throttle(
                 1.0, "[clrernet_lane_node] %d개 라인 검출", len(preds))
