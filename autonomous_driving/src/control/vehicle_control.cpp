@@ -172,11 +172,11 @@ class VehicleControllerNode {
         // 4. PID Parameters
         // ====================================================================
 
-        pnh_.param<double>("pid/kp", kp_, 0.55);
+        pnh_.param<double>("pid/kp", kp_, 0.45);
 
-        pnh_.param<double>("pid/ki", ki_, 0.05);
+        pnh_.param<double>("pid/ki", ki_, 0.08);
 
-        pnh_.param<double>("pid/kd", kd_, 0.1);
+        pnh_.param<double>("pid/kd", kd_, 0.04);
 
         pnh_.param<double>("pid/integral_limit", integral_limit_, 5.0);
 
@@ -206,6 +206,12 @@ class VehicleControllerNode {
 
         integral_error_ = 0.0;
         prev_speed_error_ = 0.0;
+        pid_initialized_ = false;
+        pid_p_term_ = 0.0;
+        pid_i_term_ = 0.0;
+        pid_d_term_ = 0.0;
+        pid_raw_output_ = 0.0;
+        pid_speed_error_ = 0.0;
         filtered_steering_ = 0.0;
         steering_filter_initialized_ = false;
 
@@ -264,6 +270,13 @@ class VehicleControllerNode {
                 << "lateral_error_m,"
                 << "heading_error_rad,"
                 << "speed_kph,"
+                << "target_speed_kph,"
+                << "speed_error_mps,"
+                << "pid_p,"
+                << "pid_i,"
+                << "pid_d,"
+                << "pid_raw,"
+                << "integral_error,"
                 << "target_x,"
                 << "target_y,"
                 << "lookahead_distance,"
@@ -453,6 +466,14 @@ class VehicleControllerNode {
 
     double integral_error_;
     double prev_speed_error_;
+
+    // PID 디버깅/로그용 값
+    bool pid_initialized_;
+    double pid_p_term_;
+    double pid_i_term_;
+    double pid_d_term_;
+    double pid_raw_output_;
+    double pid_speed_error_;
 
     double control_period_;
 
@@ -1400,48 +1421,114 @@ class VehicleControllerNode {
     // ========================================================================
 
     void computePID(double target_speed, double &accel, double &brake) {
+        // ====================================================================
+        // 1. Speed error
+        // ====================================================================
         const double speed_error = target_speed - current_speed_;
+        pid_speed_error_ = speed_error;
 
-        // --------------------------------------------------------------------
-        // Integral
-        // --------------------------------------------------------------------
+        // ====================================================================
+        // 2. Derivative
+        // 첫 PID 호출에서는 prev_error가 의미가 없으므로 D항을 0으로 둔다.
+        // ====================================================================
+        double derivative = 0.0;
 
-        integral_error_ += speed_error * control_period_;
+        if (pid_initialized_) {
+            derivative =
+                (speed_error - prev_speed_error_) /
+                std::max(control_period_, 1e-6);
+        }
+        else {
+            pid_initialized_ = true;
+        }
 
-        integral_error_ = clampValue(integral_error_, -integral_limit_, integral_limit_);
+        // ====================================================================
+        // 3. 현재 적분값으로 saturation 전 PID 출력 계산
+        // ====================================================================
+        double p_term = kp_ * speed_error;
+        double i_term = ki_ * integral_error_;
+        double d_term = kd_ * derivative;
 
-        // --------------------------------------------------------------------
-        // Derivative
-        // --------------------------------------------------------------------
+        double pid_unsat = p_term + i_term + d_term;
 
-        const double derivative = (speed_error - prev_speed_error_) / control_period_;
+        // MORAI throttle mode에서 사용할 command 범위
+        const double max_accel_cmd = 1.0;
+        const double max_brake_cmd = 0.65;
 
-        prev_speed_error_ = speed_error;
+        // ====================================================================
+        // 4. Anti-windup : Conditional Integration
+        //
+        // (1) 출력이 포화되지 않았으면 적분 허용
+        // (2) accel 방향으로 포화됐지만 error < 0이면 적분 허용
+        //     -> 기존 양의 integral을 줄이는 방향
+        // (3) brake 방향으로 포화됐지만 error > 0이면 적분 허용
+        //     -> 기존 음의 integral을 줄이는 방향
+        // ====================================================================
+        const bool not_saturated =
+            (pid_unsat < max_accel_cmd) &&
+            (pid_unsat > -max_brake_cmd);
 
-        // --------------------------------------------------------------------
-        // PID
-        // --------------------------------------------------------------------
+        const bool unwind_accel_saturation =
+            (pid_unsat >= max_accel_cmd) &&
+            (speed_error < 0.0);
 
-        const double pid_output = kp_ * speed_error + ki_ * integral_error_ + kd_ * derivative;
+        const bool unwind_brake_saturation =
+            (pid_unsat <= -max_brake_cmd) &&
+            (speed_error > 0.0);
 
-        // --------------------------------------------------------------------
-        // PID -> MORAI accel / brake
-        // --------------------------------------------------------------------
+        if (not_saturated ||
+            unwind_accel_saturation ||
+            unwind_brake_saturation)
+        {
+            integral_error_ += speed_error * control_period_;
 
+            // 2차 안전장치: integral 자체도 제한
+            integral_error_ =
+                clampValue(
+                    integral_error_,
+                    -integral_limit_,
+                    integral_limit_);
+        }
+
+        // ====================================================================
+        // 5. 적분 업데이트 후 PID를 다시 계산
+        // ====================================================================
+        p_term = kp_ * speed_error;
+        i_term = ki_ * integral_error_;
+        d_term = kd_ * derivative;
+
+        pid_unsat = p_term + i_term + d_term;
+
+        // 디버깅 및 CSV 저장용
+        pid_p_term_ = p_term;
+        pid_i_term_ = i_term;
+        pid_d_term_ = d_term;
+        pid_raw_output_ = pid_unsat;
+
+        // ====================================================================
+        // 6. PID -> MORAI accel / brake
+        // ====================================================================
         accel = 0.0;
-
         brake = 0.0;
 
-        if (pid_output >= 0.0) {
-            accel = clampValue(pid_output, 0.0, 1.0);
+        // 목표속도 근처에서 accel <-> brake가 빠르게 전환되는 현상을 줄임
+        const double deadband = 0.03;
 
+        if (pid_unsat > deadband) {
+            accel = clampValue(pid_unsat, 0.0, max_accel_cmd);
             brake = 0.0;
+        }
+        else if (pid_unsat < -deadband) {
+            accel = 0.0;
+            brake = clampValue(-pid_unsat, 0.0, max_brake_cmd);
         }
         else {
             accel = 0.0;
-
-            brake = clampValue(-pid_output, 0.0, 0.65);
+            brake = 0.0;
         }
+
+        // 다음 제어주기의 derivative 계산용
+        prev_speed_error_ = speed_error;
     }
 
     // ========================================================================
@@ -1756,6 +1843,13 @@ class VehicleControllerNode {
                 << lateral_error << ","
                 << heading_error << ","
                 << current_speed_ * 3.6 << ","
+                << target_speed_kph << ","
+                << pid_speed_error_ << ","
+                << pid_p_term_ << ","
+                << pid_i_term_ << ","
+                << pid_d_term_ << ","
+                << pid_raw_output_ << ","
+                << integral_error_ << ","
                 << target.x << ","
                 << target.y << ","
                 << actual_lookahead << ","
@@ -1774,54 +1868,35 @@ class VehicleControllerNode {
                 << speed_source
                 << "\n";
         }
-        ROS_INFO_THROTTLE(0.2,
-
+        ROS_INFO_THROTTLE(
+            0.2,
             "[BASIC PP+PID] "
             "nearest=%zu | "
             "target=%zu | "
             "pos=(%.2f, %.2f) | "
-            "yaw=%.3f | "
             "e_y=%.3f m | "
-            "e_psi=%.3f rad (%.2f deg) | "
+            "e_psi=%.2f deg | "
             "v=%.2f/%.2f km/h | "
-            "Ld=%.2f | "
-            "targetXY=(%.2f, %.2f) | "
-            "alpha=%.3f rad | "
-            "PP=%.2f deg | "
-            "H=%.2f deg | "
-            "LAT=%.2f deg | "
-            "FINAL=%.2f deg | "
-            "accel=%.3f | "
-            "brake=%.3f | "
-            "path=%s | "
-            "speed_src=%s",
-
-        nearest_idx,
-
-        target_idx,
-
-        current_x_, current_y_,
-
-        current_yaw_,
-
-        lateral_error,
-
-        heading_error, heading_error * 180.0 / M_PI,
-
-        current_speed_ * 3.6, target_speed_kph,
-
-        actual_lookahead,
-
-        target.x, target.y,
-
-        alpha,
-
-            steering_pp * 180.0 / M_PI,
-            steering_heading * 180.0 / M_PI,
-            steering_lateral * 180.0 / M_PI,
+            "P=%.3f I=%.3f D=%.3f | "
+            "PID_raw=%.3f | "
+            "I_state=%.3f | "
+            "accel=%.3f brake=%.3f | "
+            "steer=%.2f deg | "
+            "path=%s | speed_src=%s",
+            nearest_idx,
+            target_idx,
+            current_x_, current_y_,
+            lateral_error,
+            heading_error * 180.0 / M_PI,
+            current_speed_ * 3.6, target_speed_kph,
+            pid_p_term_, pid_i_term_, pid_d_term_,
+            pid_raw_output_,
+            integral_error_,
+            accel, brake,
             steering * 180.0 / M_PI,
+            path_source,
+            speed_source);
 
-        accel, brake, path_source, speed_source);
     }
 };
 
