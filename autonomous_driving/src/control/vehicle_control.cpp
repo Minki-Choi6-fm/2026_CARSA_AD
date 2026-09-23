@@ -92,6 +92,7 @@ class VehicleControllerNode {
         // 안전장치다.
         // --------------------------------------------------------------------
         pnh_.param<double>("max_speed_kph", max_speed_kph_, 25.0);
+        pnh_.param("require_target_velocity", require_target_velocity_, false);
 
         max_speed_mps_ = max_speed_kph_ / 3.6;
 
@@ -483,6 +484,7 @@ class VehicleControllerNode {
     // behavior_fsm이 보내는 목표 속도
     // 단위: m/s
     double target_velocity_mps_ = 0.0;
+    bool require_target_velocity_ = false;
 
     // planning 데이터가 한 번이라도 들어왔는지 확인
     bool is_lattice_path_received_ = false;
@@ -1400,6 +1402,14 @@ class VehicleControllerNode {
     // ========================================================================
 
     void computePID(double target_speed, double &accel, double &brake) {
+        if (require_target_velocity_ && target_speed <= 0.01) {
+            // Explicit stop/hold overrides residual positive PID integral.
+            accel = 0.0;
+            brake = 0.65;
+            integral_error_ = 0.0;
+            prev_speed_error_ = 0.0;
+            return;
+        }
         const double speed_error = target_speed - current_speed_;
 
         // --------------------------------------------------------------------
@@ -1668,6 +1678,10 @@ class VehicleControllerNode {
 
         if (target_velocity_fresh) {
             target_speed = std::min(curvature_speed_mps, target_velocity_mps_);
+        }
+        else if (require_target_velocity_) {
+            target_speed = 0.0;
+            speed_source = "STALE_STOP";
         }
 
         // --------------------------------------------------------------------

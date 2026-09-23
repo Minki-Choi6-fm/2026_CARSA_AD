@@ -256,6 +256,7 @@
     <param name="log_csv_path"   value="$(arg control_log)"/>
     <param name="max_speed_kph"  value="$(arg max_speed_kph)"/>
     <param name="reference_speed_kph" value="$(arg reference_speed_kph)"/>
+    <param name="require_target_velocity" value="$(arg traffic_light)"/>
   </node>
 
   <!-- 장애물 공급원 전환 (2026-08-27 추가. docs/24-perception_integration_design.md)
@@ -300,6 +301,7 @@
   <node if="$(arg acc)" pkg="autonomous_driving" type="behavior_fsm" name="behavior_fsm" output="screen">
     <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
     <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>
+    <param name="require_traffic_light" value="$(arg traffic_light)"/>
   </node>
 
   <!-- 신호등 (2026-09-07 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
@@ -310,7 +312,9 @@
          camera1 -> traffic_light_yolo   -> /traffic_light_active   (켜진 색)
          odom    -> light_index_locator  -> rosparam /light_index   (몇 번 신호등)
                     traffic_light_decision -> /traffic_light_decision (행동 이름)
-         odom    -> traffic_light_limit  -> /speed_limit/traffic_light (m/s)
+         traffic_light_yolo -> /traffic_light_observation (원본 stamp/새 색상)
+         observation + odom + traffic_stoplines.csv
+                 -> traffic_light_limit -> /speed_limit/traffic_light (m/s)
                                             -> behavior_fsm 이 min() 에 넣는다
 
        ⚠️ traffic_light_yolo 는 래퍼로 띄운다. ultralytics/torch 가 시스템 파이썬
@@ -328,7 +332,9 @@
     <node pkg="autonomous_driving" type="traffic_light_decision.py"
           name="traffic_light_decision" output="screen"/>
     <node pkg="autonomous_driving" type="traffic_light_limit.py"
-          name="traffic_light_limit" output="screen"/>
+          name="traffic_light_limit" output="screen">
+      <param name="waypoint_csv" value="$(arg waypoint_csv)"/>
+    </node>
   </group>
 
   <!-- 차선중앙 추종 (2026-09-15 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)

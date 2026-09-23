@@ -12,9 +12,11 @@ Front 카메라(/camera1/image_jpeg/compressed)를 구독해서
 발행:
   /traffic_light_status            (std_msgs/String) - "RED"/"YELLOW"/"GREEN"/"NONE"
   /traffic_light_active            (std_msgs/String) - 동시에 켜진 색 전부, 예: "RED,GREEN_ARROW_LEFT"
+  /traffic_light_observation       (std_msgs/String) - 새 프레임의 stamp/colors JSON (planning 입력)
   /traffic_light_debug/compressed  (sensor_msgs/CompressedImage) - 디버그용
 """
 import os
+import json
 
 import cv2
 import numpy as np
@@ -90,10 +92,12 @@ class TrafficLightYolo:
 
         rospy.loginfo("[traffic_light_yolo] loading YOLO model: %s", model_path)
         self.model = YOLO(model_path)  # COCO 사전학습. class 9 = traffic light
+        self.imgsz = int(rospy.get_param('~imgsz', YOLO_IMGSZ))
         rospy.loginfo("[traffic_light_yolo] model loaded")
 
         self.status_pub = rospy.Publisher('/traffic_light_status', String, queue_size=1)
         self.active_pub = rospy.Publisher('/traffic_light_active', String, queue_size=1)
+        self.observation_pub = rospy.Publisher('/traffic_light_observation', String, queue_size=1)
         self.debug_pub = rospy.Publisher('/traffic_light_debug/compressed', CompressedImage, queue_size=1)
         self.sub = rospy.Subscriber('/camera1/image_jpeg/compressed', CompressedImage,
                                      self._on_image, queue_size=1, buff_size=2**24)
@@ -112,7 +116,7 @@ class TrafficLightYolo:
         # 1단계: YOLO로 신호등 위치 검출. LOW_CONF_THRESHOLD로 넉넉하게 후보를 받고,
         # 아래에서 색 정보와 교차검증해서 최종 채택 여부를 결정함 (오탐 방지 이중 장치)
         results = self.model(frame, classes=[TRAFFIC_LIGHT_CLASS_ID],
-                              conf=LOW_CONF_THRESHOLD, imgsz=YOLO_IMGSZ, verbose=False)
+                              conf=LOW_CONF_THRESHOLD, imgsz=self.imgsz, verbose=False)
 
         debug = frame.copy()
         candidates = []  # (active_colors: list, area, x1, y1, x2, y2, conf)
@@ -175,6 +179,11 @@ class TrafficLightYolo:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         else:
             active_colors = []
+
+        # Planning consumes only this frame, before temporal smoothing/0.8s hold.
+        # Preserve the image timestamp so slow inference cannot refresh old green.
+        self.observation_pub.publish(String(data=json.dumps({
+            'stamp': msg.header.stamp.to_sec(), 'colors': list(active_colors)})))
 
         # 화살표 유무는 원/화살표 경계선에서 프레임마다 흔들릴 수 있어서,
         # 최근 N프레임 다수결로 따로 안정화함 (초록이 꺼지면 히스토리 리셋).
