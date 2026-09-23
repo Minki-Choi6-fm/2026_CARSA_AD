@@ -40,8 +40,8 @@
 //      -> 실측에서 음영구역 오차가 오히려 26m까지 튀어서 폐기.
 //         나중에 MGeo 기반으로 제대로 다시 설계할 것.
 //
-//   !!! 이 파일에 흡수된 것 (2026-09-01) !!!
-//   4) wheel_speed_scaler.py (sim_rate 패키지)의 시뮬 배속 보정 로직
+//   !!! 시뮬 배속(r) 보정은 2026-09-22 에 제거됨 (팀이 r 미사용으로 정함) !!!
+//   4) wheel_speed_scaler.py (구 sim_rate 패키지)의 시뮬 배속 보정 로직
 //      -> 원래는 /odom/wheel_speed 와 EKF 사이에 별도 노드로 끼워 넣어
 //         "팀 코드는 안 건드린다"는 원칙을 지켰음. 사용자 요청으로 이번에
 //         EgoSpeedPreprocessor 안으로 직접 합침. 대신 앞으로 이 파일을
@@ -50,9 +50,8 @@
 //      -> 이 병합으로 wheel_speed_scaler.py 노드와 /odom/wheel_speed_scaled
 //         토픽은 더 이상 필요 없음. ekf.yaml의 odom1은 이제 이 노드가 내는
 //         /odom/wheel_speed 를 그대로 봐야 함(런치파일/설정 갱신 필요).
-//      -> sim_rate_estimator.py(배속 r 자체를 GPS로 추정하는 노드)는 하는 일이
-//         완전히 다르므로(GPS 궤적 비교) 합치지 않고 그대로 별도 노드로 둠.
-//         이 노드는 그 노드가 발행하는 /sim_rate 만 구독한다.
+//      -> 2026-09-22: 배속 보정 자체를 안 쓰기로 해서 이 블록과 추정 노드를
+//         모두 제거함. 자세한 배경은 localization_node.cpp 상단 주석 참고.
 // ============================================================================
 
 #include <ros/ros.h>
@@ -62,7 +61,6 @@
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <sensor_msgs/NavSatFix.h>
 #include <sensor_msgs/Imu.h>
-#include <std_msgs/Float64.h>
 
 #include <algorithm>
 #include <cmath>
@@ -300,19 +298,11 @@ public:
         fixed_gyro_var_ = gyro_std * gyro_std;
         fixed_accel_var_ = accel_std * accel_std;
 
-        // ★ 2026-09-08 추가 !!! 종가속도(x) EKF 재활성화용 배속(sim_rate) 보정 파라미터.
-        // EgoSpeedPreprocessor의 vx 보정과 똑같은 패턴/기본값 재사용.
-        pnh.param("sim_rate_rel_std", sim_rate_rel_std_, sim_rate_rel_std_);
-        pnh.param("sim_rate_stale_warn_sec", sim_rate_stale_warn_sec_, sim_rate_stale_warn_sec_);
-        pnh.param("sim_rate_clamp_lo", sim_rate_clamp_lo_, sim_rate_clamp_lo_);
-        pnh.param("sim_rate_clamp_hi", sim_rate_clamp_hi_, sim_rate_clamp_hi_);
-
         pub_ = nh.advertise<sensor_msgs::Imu>("/imu/ekf", 1);
         sub_ = nh.subscribe("/imu", 1, &ImuPreprocessor::callback, this);
         speed_sub_ = nh.subscribe("/ego_status", 1, &ImuPreprocessor::speedCallback, this);
-        rate_sub_ = nh.subscribe("/sim_rate", 1, &ImuPreprocessor::rateCallback, this);
         ROS_INFO("[localization/imu] 시작 - adaptive_noise=%s(window=%d), ori=%.3frad(고정) "
-                 "gyro/accel 초기값=%.3f/%.2f, 종가속도(x) EKF 반영(배속보정 포함, /sim_rate 대기중)",
+                 "gyro/accel 초기값=%.3f/%.2f, 종가속도(x) EKF 반영",
                  adaptive_noise_ ? "true" : "false", window_size, ori_std, gyro_std, accel_std);
     }
 
@@ -372,30 +362,11 @@ private:
         double gyro_var = adaptive_noise_ ? std::pow(gyro_est_->stdDev(), 2) : fixed_gyro_var_;
         double accel_var = adaptive_noise_ ? std::pow(accel_est_->stdDev(), 2) : fixed_accel_var_;
 
-        // ★ 2026-09-08 추가 !!! 종가속도(x) 배속보정 후 EKF로 내보냄. 급가속/제동시
+        // ★ 2026-09-08 추가 !!! 종가속도(x)를 EKF로 내보냄. 급가속/제동시
         // EKF가 "다음 측정치가 올 때까지 등속이라고 예측"하던 문제(속도계 보정을 기다려야만
         // 반응했음)를 예측 단계에서부터 바로 알게 해서 줄이려는 목적 - 상세 배경은
-        // ekf.yaml imu0_config 주석 참고. vx와 같은 패턴(직접 측정된 순간값이라 r을 한 번만
-        // 곱함 - vy처럼 우리가 벽시계 dt로 직접 적분해서 만든 값이 아니므로 r² 아님).
-        // /sim_rate 아직 없으면 r=1.0(무보정)으로 통과.
-        double ax_raw = out.linear_acceleration.x;
-        double ax_pub = ax_raw;
-        double accel_var_x = accel_var;
-        if (has_sim_rate_) {
-            ros::Time now = ros::Time::now();
-            double age = (now - sim_rate_time_).toSec();
-            if (age > sim_rate_stale_warn_sec_ &&
-                (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 10.0)) {
-                ROS_WARN("[localization/imu] /sim_rate 가 %.1f초째 없다. r=%.3f 을 유지한다",
-                         age, sim_rate_);
-                last_warn_time_ = now;
-            }
-            double r = sim_rate_;
-            double var_r = std::pow(r * sim_rate_rel_std_, 2);
-            ax_pub = r * ax_raw;
-            accel_var_x = r * r * accel_var + ax_raw * ax_raw * var_r;
-        }
-        out.linear_acceleration.x = ax_pub;
+        // ekf.yaml imu0_config 주석 참고.
+        const double accel_var_x = accel_var;   // [2026-09-22] 배속(r) 보정 제거
 
         std::fill(out.orientation_covariance.begin(), out.orientation_covariance.end(), 0.0);
         out.orientation_covariance[0] = ori_var_;
@@ -417,16 +388,6 @@ private:
         pub_.publish(out);
     }
 
-    // ★ sim_rate_estimator.py 가 GPS로 추정해 발행하는 배속 r̂ 구독.
-    //   클램프 범위 밖 값(이상치)은 무시하고 직전 값을 그대로 유지한다.
-    void rateCallback(const std_msgs::Float64::ConstPtr& msg) {
-        if (msg->data >= sim_rate_clamp_lo_ && msg->data <= sim_rate_clamp_hi_) {
-            sim_rate_ = msg->data;
-            has_sim_rate_ = true;
-            sim_rate_time_ = ros::Time::now();
-        }
-    }
-
     bool dt_ok(const ros::Time& stamp) {
         if (!has_prev_) return false;
         double dt = (stamp - prev_time_).toSec();
@@ -442,18 +403,8 @@ private:
     ros::Time prev_time_;
     double prev_yaw_ = 0.0, prev_vx_ = 0.0, vx_ = 0.0;
 
-    // ★ 배속 보정 상태 (EgoSpeedPreprocessor와 동일 패턴)
-    double sim_rate_rel_std_ = 0.072;
-    double sim_rate_stale_warn_sec_ = 5.0;
-    double sim_rate_clamp_lo_ = 0.2;
-    double sim_rate_clamp_hi_ = 1.5;
-    double sim_rate_ = 1.0;
-    bool has_sim_rate_ = false;
-    ros::Time sim_rate_time_;
-    ros::Time last_warn_time_;
-
     ros::Publisher pub_;
-    ros::Subscriber sub_, speed_sub_, rate_sub_;
+    ros::Subscriber sub_, speed_sub_;
 };
 
 // ============================================================================
@@ -465,19 +416,7 @@ private:
 //
 //    pose는 쓰지 않고 twist.linear.x(종방향 속도)만 융합한다.
 //
-//    ★ 시뮬 배속 보정 (구 wheel_speed_scaler.py, 2026-09-01 흡수)
-//    MORAI는 물리를 "시뮬 시간"으로 돌리는데 이 노드엔 /clock이 없어 모든 dt가
-//    벽시계 기준이다. vx는 실측값이라 단위 환산(×r)만 하면 되지만, vy는 아래
-//    imuCallback에서 (ay - vx·ω)를 벽시계 dt로 적분해서 "만든" 값이라 적분
-//    자체에 이미 1/r배 오차가 누적돼 있다 - 그래서 vy는 r을 두 번(×r²) 곱해야
-//    한다(한 번은 적분오차 되돌리기, 한 번은 단위환산). 공분산도 델타법으로
-//    같이 조정한다:
-//        var(r·vx)  = r²·var(vx)  + vx²·var(r)
-//        var(r²·vy) = r⁴·var(vy)  + (2r·vy)²·var(r)
-//    /sim_rate(배속 r 자체를 GPS로 추정하는 sim_rate_estimator.py 노드가 발행)가
-//    아직 안 왔으면 r=1.0으로 보정 없이 그대로 내보낸다(0을 쓰면 속도가 0이
-//    돼 EKF가 "차가 멈췄다"고 오판하므로 절대 0을 기본값으로 두면 안 됨).
-//    /sim_rate가 끊기면 직전 r을 유지한다(1.0으로 되돌리면 주행 중 값이 튄다).
+//    [2026-09-22] 여기 있던 시뮬 배속(r) 보정은 제거됐다.
 // ============================================================================
 // !!! CONFIRM 2026-08-08 실측으로 확인 !!! /ego_status.velocity.y(차체 횡속도)가
 // 대회 제한 채널(9109)에서는 막혀있는 걸 확인함(9111 개발채널에서만 값이 나옴).
@@ -509,19 +448,11 @@ public:
         speed_var_ = speed_std * speed_std;
         vy_var_ = vy_std * vy_std;
 
-        // ★ 배속 보정 파라미터 (구 wheel_speed_scaler.py 파라미터 그대로 이식)
-        pnh.param("sim_rate_rel_std", sim_rate_rel_std_, sim_rate_rel_std_);  // r̂ 자체의 상대오차(실측 RMS)
-        pnh.param("sim_rate_stale_warn_sec", sim_rate_stale_warn_sec_, sim_rate_stale_warn_sec_);
-        pnh.param("sim_rate_clamp_lo", sim_rate_clamp_lo_, sim_rate_clamp_lo_);
-        pnh.param("sim_rate_clamp_hi", sim_rate_clamp_hi_, sim_rate_clamp_hi_);
-
         pub_ = nh.advertise<nav_msgs::Odometry>("/odom/wheel_speed", 1);
         speed_sub_ = nh.subscribe("/ego_status", 1, &EgoSpeedPreprocessor::speedCallback, this);
         imu_sub_ = nh.subscribe("/imu", 1, &EgoSpeedPreprocessor::imuCallback, this);
-        rate_sub_ = nh.subscribe("/sim_rate", 1, &EgoSpeedPreprocessor::rateCallback, this);
         ROS_INFO("[localization/speed] 시작 - vx 실측(%.2fm/s 노이즈) + "
-                 "vy는 IMU로 추정(%.2fm/s 노이즈, leak: 회전중=%.3f/s 직진중=%.3f/s) + "
-                 "시뮬배속 보정(/sim_rate 대기중, 올 때까지 r=1.0)",
+                 "vy는 IMU로 추정(%.2fm/s 노이즈, leak: 회전중=%.3f/s 직진중=%.3f/s)",
                  speed_std, vy_std, vy_leak_active_, vy_leak_idle_);
     }
 
@@ -529,16 +460,6 @@ private:
     void speedCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
         vx_ = msg->velocity.x / 3.6;  // km/h -> m/s (차체 종방향, 대회채널에서도 안 막힘)
         has_vx_ = true;
-    }
-
-    // ★ sim_rate_estimator.py 가 GPS로 추정해 발행하는 배속 r̂ 구독.
-    //   클램프 범위 밖 값(이상치)은 무시하고 직전 값을 그대로 유지한다.
-    void rateCallback(const std_msgs::Float64::ConstPtr& msg) {
-        if (msg->data >= sim_rate_clamp_lo_ && msg->data <= sim_rate_clamp_hi_) {
-            sim_rate_ = msg->data;
-            has_sim_rate_ = true;
-            sim_rate_time_ = ros::Time::now();
-        }
     }
 
     void imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
@@ -570,33 +491,11 @@ private:
 
         if (!has_vx_) return;  // vx 한 번도 못 받았으면 아직 발행 안 함
 
-        // ★ 배속 보정: vy_는 위에서 이미 (시뮬단위 가속도/요레이트를 벽시계 dt로
-        //   적분해서) 1/r배 부풀어 있는 상태다. vx_는 실측값이라 그대로 두고,
-        //   여기서 한 번에 스케일해서 발행한다. /sim_rate 가 아직 없으면 r=1.0
-        //   (무보정)으로 통과시킨다 - 대회장 머신이 빨라서 r≈1 이면 이 블록은
-        //   사실상 무동작이 된다.
-        double vx_pub = vx_;
-        double vy_pub = vy_;
-        double var_vx = speed_var_;
-        double var_vy = vy_var_;
-
-        if (has_sim_rate_) {
-            double age = (now - sim_rate_time_).toSec();
-            if (age > sim_rate_stale_warn_sec_) {
-                // 끊겨도 직전 r을 유지한다 - 1.0으로 되돌리면 주행 중 속도가 튄다.
-                if (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 10.0) {
-                    ROS_WARN("[localization/speed] /sim_rate 가 %.1f초째 없다. "
-                             "r=%.3f 을 유지한다 (sim_rate_estimator 확인)", age, sim_rate_);
-                    last_warn_time_ = now;
-                }
-            }
-            double r = sim_rate_;
-            double var_r = std::pow(r * sim_rate_rel_std_, 2);
-            vx_pub = r * vx_;
-            vy_pub = r * r * vy_;
-            var_vx = r * r * speed_var_ + vx_ * vx_ * var_r;
-            var_vy = std::pow(r, 4) * vy_var_ + std::pow(2.0 * r * vy_, 2) * var_r;
-        }
+        // [2026-09-22] 시뮬 배속(r) 보정 제거 - 팀이 r 미사용으로 정함.
+        const double vx_pub = vx_;
+        const double vy_pub = vy_;
+        const double var_vx = speed_var_;
+        const double var_vy = vy_var_;
 
         nav_msgs::Odometry out;
         out.header.stamp = now;
@@ -628,18 +527,8 @@ private:
     bool has_vx_ = false;
     ros::Time last_imu_time_;
 
-    // ★ 배속 보정 상태 (구 wheel_speed_scaler.py 멤버 그대로 이식)
-    double sim_rate_rel_std_ = 0.072;      // r̂ 자체의 상대 표준편차(실측 RMS)
-    double sim_rate_stale_warn_sec_ = 5.0;
-    double sim_rate_clamp_lo_ = 0.2;
-    double sim_rate_clamp_hi_ = 1.5;
-    double sim_rate_ = 1.0;
-    bool has_sim_rate_ = false;
-    ros::Time sim_rate_time_;
-    ros::Time last_warn_time_;
-
     ros::Publisher pub_;
-    ros::Subscriber speed_sub_, imu_sub_, rate_sub_;
+    ros::Subscriber speed_sub_, imu_sub_;
 };
 
 // ============================================================================
@@ -659,8 +548,7 @@ int main(int argc, char** argv) {
 
     ROS_INFO("[localization] 센서 전처리 준비 완료 - "
              "최종 출력 /odom은 ekf_localization_node가 발행함. "
-             "/odom/wheel_speed 는 이제 시뮬 배속(/sim_rate) 보정까지 마친 값임 "
-             "(별도 wheel_speed_scaler 노드 불필요).");
+             "/odom/wheel_speed 는 /ego_status 속도계 그대로임(시뮬 배속 보정 없음).");
 
     ros::spin();
     return 0;

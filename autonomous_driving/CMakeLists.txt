@@ -70,15 +70,6 @@ add_dependencies(ekf_localization_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${cat
 target_link_libraries(ekf_localization_node
   ${catkin_LIBRARIES}
 )
-# ---- localization 레이어: 시뮬 배속(r) 추정 노드 (원래 팀원 파이썬 노드를 C++로 이식,
-#      2026-09-02) - GPS/속도계/IMU로 GT 없이 r을 추정해서 /sim_rate로 발행.
-#      localization_node의 EgoSpeedPreprocessor가 이 토픽을 구독해서 /odom/wheel_speed를
-#      보정함. Eigen/OSQP 불필요 - 표준 메시지 타입만 씀. ----
-add_executable(sim_rate_estimator src/localization/sim_rate_estimator.cpp)
-add_dependencies(sim_rate_estimator ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(sim_rate_estimator
-  ${catkin_LIBRARIES}
-)
 # ---- perception 레이어: 카메라 그레이스케일 차선인식 노드 (C++ 전환) ----
 # 예전 Python 버전(scripts/lane_detection_node.py)은 참고용으로 남겨두되 더 이상 설치 안 함.
 # TODO: src/perception/lane_detection_node.cpp 아직 로컬에 없음 - 받으면 아래 주석 해제
