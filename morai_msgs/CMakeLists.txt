@@ -49,9 +49,9 @@ find_package(catkin REQUIRED COMPONENTS
    SyncModeAddObject.msg
    SyncModeInfo.msg
    WaitForTickResponse.msg
-   SyncModeCmd.msg   
+   SyncModeCmd.msg
    SyncModeRemoveObject.msg
-   SyncModeCmdResponse.msg  
+   SyncModeCmdResponse.msg
    WaitForTick.msg
    MapSpec.msg
    MapSpecIndex.msg
@@ -88,7 +88,7 @@ find_package(catkin REQUIRED COMPONENTS
    Obstacles.msg
    Transforms.msg
    GVDirectCmd.msg
-   GVStateCmd.msg      
+   GVStateCmd.msg
    TOF.msg
    RobotOutput.msg
    WheelControl.msg
@@ -148,9 +148,8 @@ find_package(catkin REQUIRED COMPONENTS
  )
 
 catkin_package(
-  CATKIN_DEPENDS 
+  CATKIN_DEPENDS
   std_msgs
   geometry_msgs
   message_runtime
 )
-

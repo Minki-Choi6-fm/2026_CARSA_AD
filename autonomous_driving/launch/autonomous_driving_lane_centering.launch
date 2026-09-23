@@ -339,7 +339,12 @@
       <param name="clrernet_root" value="$(arg clrernet_root)"/>
       <param name="device"        value="$(arg clrernet_device)"/>
     </node>
-    <node pkg="autonomous_driving" type="lane_path_fusion.py" name="lane_path_fusion" output="screen"/>
+    <node pkg="autonomous_driving" type="lane_path_fusion.py" name="lane_path_fusion" output="screen">
+      <!-- 2026-09-15: 보정이 너무 멀리서부터 걸린다는 실측 피드백으로 추가 -
+           lib/lane_fusion.py::lane_center_points 참고. 관측된 차선 시작점보다
+           최대 이만큼[m] 차 쪽으로 당겨서(기존 피팅을 짧게 외삽) 시작함. -->
+      <param name="near_extrapolate_m" value="5.0"/>
+    </node>
   </group>
 
   <!-- RViz -->

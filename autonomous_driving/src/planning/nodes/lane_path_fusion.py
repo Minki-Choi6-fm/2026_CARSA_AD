@@ -77,6 +77,7 @@ class LanePathFusion(object):
         self.lane_timeout = rospy.get_param('~lane_lines_timeout', LANE_LINES_TIMEOUT)
         self.odom_timeout = rospy.get_param('~odom_timeout', ODOM_TIMEOUT)
         self.min_gap = rospy.get_param('~stitch_min_gap', 1.0)
+        self.near_extrapolate_m = rospy.get_param('~near_extrapolate_m', 5.0)
 
         self.s_ego = None
         self.ego_x = self.ego_y = self.ego_yaw = 0.0
@@ -160,7 +161,7 @@ class LanePathFusion(object):
 
         result = build_corrected_path(
             mode, local_points, left, right, self.ego_x, self.ego_y, self.ego_yaw,
-            min_gap=self.min_gap)
+            min_gap=self.min_gap, near_extrapolate_m=self.near_extrapolate_m)
 
         rospy.loginfo_throttle(
             2.0, '[lane_path_fusion] mode=%s lane=%s points=%d',
