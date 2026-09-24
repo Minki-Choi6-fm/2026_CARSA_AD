@@ -2,9 +2,9 @@
 //
 // 구독:  /speed_limit/acc            (Float64)  크루즈·곡률·앞차   <- acc_planner
 //        /speed_limit/traffic_light  (Float64)  신호등             <- 담당자
-//        /speed_limit/pedestrian     (Float64)  보행자             <- perception 대기
+//        // /speed_limit/pedestrian     (Float64)  보행자 정지 제한    <- pedestrian_limit
 //        /speed_limit/intersection   (Float64)  교차로 접근 감속   <- 신호등 담당자
-//        /speed_limit/avoid          (Float64)  회피 불가          <- lattice (미구현)
+// /speed_limit/avoid          (Float64)  회피 기동 속도 제한 <- lattice_planner
 //        /ego_status                 (EgoVehicleStatus)  상승률 제한에 현재 속도가 필요
 // 발행:  /target_velocity            (Float64)  종방향 단일 권한 [m/s]
 //        /speed_limit/active         (String)   지금 이긴 제약 이름 (진단용)
@@ -40,7 +40,7 @@ enum LimitIdx {
   LIM_TRAFFIC_LIGHT,
   LIM_PEDESTRIAN,
   LIM_INTERSECTION,   // 신호등 담당자가 발행 (2026-08-10 인계)
-  LIM_AVOID,          // lattice 미구현
+  LIM_AVOID,          // lattice_planner 회피 기동 속도 제한
   LIM_HIGHWAY,        // 미구현 (v1 에서는 끈다 - 설계 5.1.2)
   LIM_COUNT
 };

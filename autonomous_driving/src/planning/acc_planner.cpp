@@ -16,9 +16,11 @@
 #include <morai_msgs/ObjectStatusList.h>
 #include <morai_msgs/ObjectStatus.h>
 #include <string>
-#include <algorithm>   // std::max (radius 계산)
+#include <algorithm> // std::max (radius 계산)
 
 #include "planning/acc_core.hpp"
+#include "object_adapter.hpp"
+#include "decision_core.hpp"
 
 // 타이머 주기. run() 에서 첫 틱의 dt 로도 쓰므로 상수로 둔다.
 // 클래스 멤버가 아니라 파일 스코프에 두는 이유: 이 패키지는 C++ 표준을 명시하지
@@ -46,30 +48,30 @@ public:
     // (2026-09-06: 이 값 비교 검증용이던 acc.launch/mock_lead_vehicle.cpp 는
     // 삭제됨 - 실제 대회 조합인 autonomous_driving.launch 만 남았다.)
     double cruise_kmh = 55.0, max_kmh = 60.0;
-    pnh.param("time_gap",           params_.time_gap,           params_.time_gap);
-    pnh.param("default_space",      params_.default_space,      params_.default_space);
-    pnh.param("vehicle_length",     params_.vehicle_length,     params_.vehicle_length);
+    pnh.param("time_gap", params_.time_gap, params_.time_gap);
+    pnh.param("default_space", params_.default_space, params_.default_space);
+    pnh.param("vehicle_length", params_.vehicle_length, params_.vehicle_length);
     pnh.param("distance_threshold", params_.distance_threshold, params_.distance_threshold);
-    pnh.param("lookahead",          params_.lookahead,          params_.lookahead);
-    pnh.param("lat_accel_limit",    params_.lat_accel_limit,    params_.lat_accel_limit);
-    pnh.param("brake_accel",        params_.brake_accel,        params_.brake_accel);
-    pnh.param("curve_baseline",     params_.curve_baseline,     params_.curve_baseline);
-    pnh.param("curve_min_speed",    params_.curve_min_speed,    params_.curve_min_speed);
-    pnh.param("accel_rate_limit",   params_.accel_rate_limit,   params_.accel_rate_limit);
-    pnh.param("rate_limit_windup",  params_.rate_limit_windup,  params_.rate_limit_windup);
-    pnh.param("rate_dt_max",        params_.rate_dt_max,        params_.rate_dt_max);
-    pnh.param("velocity_gain",      params_.velocity_gain,      params_.velocity_gain);
-    pnh.param("distance_gain",      params_.distance_gain,      params_.distance_gain);
-    pnh.param("cruise_speed_kmh",   cruise_kmh,                 cruise_kmh);
-    pnh.param("max_speed_kmh",      max_kmh,                    max_kmh);
+    pnh.param("lookahead", params_.lookahead, params_.lookahead);
+    pnh.param("lat_accel_limit", params_.lat_accel_limit, params_.lat_accel_limit);
+    pnh.param("brake_accel", params_.brake_accel, params_.brake_accel);
+    pnh.param("curve_baseline", params_.curve_baseline, params_.curve_baseline);
+    pnh.param("curve_min_speed", params_.curve_min_speed, params_.curve_min_speed);
+    pnh.param("accel_rate_limit", params_.accel_rate_limit, params_.accel_rate_limit);
+    pnh.param("rate_limit_windup", params_.rate_limit_windup, params_.rate_limit_windup);
+    pnh.param("rate_dt_max", params_.rate_dt_max, params_.rate_dt_max);
+    pnh.param("velocity_gain", params_.velocity_gain, params_.velocity_gain);
+    pnh.param("distance_gain", params_.distance_gain, params_.distance_gain);
+    pnh.param("cruise_speed_kmh", cruise_kmh, cruise_kmh);
+    pnh.param("max_speed_kmh", max_kmh, max_kmh);
     params_.cruise_speed = cruise_kmh / 3.6;
-    params_.max_speed    = max_kmh / 3.6;
+    params_.max_speed = max_kmh / 3.6;
 
-    sub_local_   = nh.subscribe("/local_path",   1, &AccPlanner::localCb,   this);
+    sub_local_ = nh.subscribe("/local_path", 1, &AccPlanner::localCb, this);
     sub_lattice_ = nh.subscribe("/lattice_path", 1, &AccPlanner::latticeCb, this);
-    sub_ego_     = nh.subscribe("/ego_status",   1, &AccPlanner::egoCb,     this);
+    sub_ego_ = nh.subscribe("/ego_status", 1, &AccPlanner::egoCb, this);
     sub_odom_ = nh.subscribe("/odom", 1, &AccPlanner::odomCb, this);
-    sub_obj_     = nh.subscribe("/Object_topic", 1, &AccPlanner::objCb,     this);
+    sub_obj_ = nh.subscribe("/Object_topic", 1, &AccPlanner::objCb, this);
     // 발행 토픽. behavior_fsm 이 종방향 단일 권한을 가지므로 기본값은 제약 토픽이다.
     //
     // acc_planner 는 이제 "크루즈·곡률·앞차를 고려하면 이 속도까지" 라는 **제약**만
@@ -77,8 +79,8 @@ public:
     // behavior_fsm 없이 단독으로 돌려보려면 이 값을 /target_velocity 로 바꾼다.
     std::string out_topic = "/speed_limit/acc";
     pnh.param<std::string>("output_topic", out_topic, out_topic);
-    pub_vel_     = nh.advertise<std_msgs::Float64>(out_topic, 1);
-    timer_       = nh.createTimer(ros::Duration(1.0 / kTimerHz), &AccPlanner::run, this);
+    pub_vel_ = nh.advertise<std_msgs::Float64>(out_topic, 1);
+    timer_ = nh.createTimer(ros::Duration(1.0 / kTimerHz), &AccPlanner::run, this);
     // ROS_INFO 포맷 문자열에는 한글을 쓰지 않는다. 컨테이너 로케일이 UTF-8 이
     // 아니라 로그 출력에서 '?' 로 깨진다(주석의 한글은 컴파일러가 처리하므로 무관).
     ROS_INFO("[acc_planner] started (cruise=%.1f km/h, cap=%.1f km/h, rate_limit=%.2f m/s^2)",
@@ -100,18 +102,37 @@ private:
   bool has_odom_ = false;
   ros::Subscriber sub_odom_;
 
-
-  void localCb(const nav_msgs::Path::ConstPtr& m)   { local_path_ = *m; has_local_ = true; }
+  void localCb(const nav_msgs::Path::ConstPtr &m)
+  {
+    local_path_ = *m;
+    has_local_ = true;
+  }
   // 속도만 쓴다. 위치는 odomCb 에서 받는다 - 대회 규정 채널(9109)은 position 을
   // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
-  void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
+  void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr &m)
+  {
+    ego_ = *m;
+    has_ego_ = true;
+  }
 
   // 위치는 /odom(GPS+IMU 융합)에서 받는다.
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
   //   바꿔놓은 값이라 실제 주행속도가 아니다. 속도는 계속 /ego_status 에서 받는다.
-  void odomCb(const nav_msgs::Odometry::ConstPtr& m) { odom_ = *m; has_odom_ = true; }
-  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m) { objs_ = *m; has_obj_ = true; }
-  void latticeCb(const nav_msgs::Path::ConstPtr& m) { lattice_path_ = *m; lattice_stamp_ = ros::Time::now(); }
+  void odomCb(const nav_msgs::Odometry::ConstPtr &m)
+  {
+    odom_ = *m;
+    has_odom_ = true;
+  }
+  void objCb(const morai_msgs::ObjectStatusList::ConstPtr &m)
+  {
+    objs_ = *m;
+    has_obj_ = true;
+  }
+  void latticeCb(const nav_msgs::Path::ConstPtr &m)
+  {
+    lattice_path_ = *m;
+    lattice_stamp_ = ros::Time::now();
+  }
 
   // 추종경로 선택 (path_tracker와 동일 규칙: lattice 최근 0.3s + 점 2개↑면 그것)
   std::vector<acc::Vec2> followPath()
@@ -120,8 +141,8 @@ private:
     bool lattice_fresh = !lattice_stamp_.isZero() &&
                          (ros::Time::now() - lattice_stamp_).toSec() < 0.3 &&
                          lattice_path_.poses.size() > 1;
-    const nav_msgs::Path& src = lattice_fresh ? lattice_path_ : local_path_;
-    for (const auto& ps : src.poses)
+    const nav_msgs::Path &src = lattice_fresh ? lattice_path_ : local_path_;
+    for (const auto &ps : src.poses)
       out.push_back({ps.pose.position.x, ps.pose.position.y});
     return out;
   }
@@ -136,31 +157,93 @@ private:
   // 2026-09-03: 원 근사(0.5*max(x,y)) 를 방향 있는 상자로 바꿨다. 원은 가드레일의
   // 길이를 옆으로 부풀려 경로 밖 2.51m 물체를 앞차로 잡았고 차가 멈췄다.
   // 자세한 이유는 acc_core.hpp 의 lateralHalfExtent 주석 참고.
-  std::vector<acc::ObjIn> gatherObjects()
+  std::vector<acc::ObjIn> gatherFollowObjects(
+      const std::vector<acc::Vec2> &path,
+      const acc::Vec2 &ego)
   {
-    std::vector<acc::ObjIn> v;
-    auto add = [&](const std::vector<morai_msgs::ObjectStatus>& list) {
-      for (const auto& o : list) {
-        acc::ObjIn in;
-        in.pos       = { o.position.x, o.position.y };
-        in.speed_mps = acc::speedKmhToMps(o.velocity.x, o.velocity.y);
-        // size 규약: x=length(주축), y=width(부축). heading 은 도 단위.
-        in.length    = o.size.x;
-        in.width     = o.size.y;
-        in.yaw       = o.heading * M_PI / 180.0;
-        // 인지가 크기를 아주 작게(또는 0으로) 주는 경우 대비. 상자 쪽이 비어 있으면
-        // acc_core 가 radius 로 폴백한다.
-        double r = 0.5 * std::max(o.size.x, o.size.y);
-        in.radius  = (r < 0.3) ? 0.3 : r;
-        v.push_back(in);
+    std::vector<acc::ObjIn> result;
+
+    // /Object_topic -> 공통 PlanningObject
+    const auto objects =
+        planning::fromObjectStatusList(
+            objs_,
+            true);
+
+    // ACC path -> Decision path
+    std::vector<planning::PathPoint> decision_path;
+    decision_path.reserve(path.size());
+
+    for (const auto &p : path)
+    {
+      planning::PathPoint dp;
+      dp.x = p.x;
+      dp.y = p.y;
+
+      decision_path.push_back(dp);
+    }
+
+    if (decision_path.size() < 2)
+      return result;
+
+    planning::DecisionParams decision_params;
+
+    // ACC와 Lattice에서 같은 차량폭 사용
+    decision_params.car_half_width =
+        params_.car_half_width;
+
+    decision_params.vehicle_lookahead =
+        params_.lookahead;
+
+    for (const auto &obj : objects)
+    {
+      const planning::PathRelation relation =
+          planning::computePathRelation(
+              obj,
+              ego.x,
+              ego.y,
+              decision_path,
+              decision_params);
+
+      const planning::DecisionAction action =
+          planning::decideObject(
+              obj,
+              relation,
+              decision_params);
+
+      // ACC는 FOLLOW 객체만 사용
+      if (action !=
+          planning::DecisionAction::Follow)
+      {
+        continue;
       }
-    };
-    add(objs_.npc_list);
-    add(objs_.obstacle_list);
-    return v;
+
+      acc::ObjIn in;
+
+      in.pos.x = obj.x;
+      in.pos.y = obj.y;
+
+      in.speed_mps =
+          obj.speedMps();
+
+      in.radius =
+          obj.radius;
+
+      in.length =
+          obj.length;
+
+      in.width =
+          obj.width;
+
+      in.yaw =
+          obj.yaw;
+
+      result.push_back(in);
+    }
+
+    return result;
   }
 
-  void run(const ros::TimerEvent&)
+  void run(const ros::TimerEvent &)
   {
     // 경로와 자차 상태는 없으면 계산 자체가 불가능하므로 발행 보류.
     //
@@ -169,24 +252,36 @@ private:
     // 안 떠 있으면 ACC 가 아무것도 발행하지 않았다 - 대회에서 perception 이 늦게
     // 뜨면 그동안 종방향 제어가 통째로 비는 셈이다. 객체가 없으면 크루즈 + 곡률
     // 제한만으로 목표속도를 낸다.
-    if (!(has_local_ && has_ego_ && has_odom_)) return;
+    if (!(has_local_ && has_ego_ && has_odom_))
+      return;
 
     std::vector<acc::Vec2> path = followPath();
-    if (path.empty()) return;
+    if (path.empty())
+      return;
 
     acc::Vec2 ego{odom_.pose.pose.position.x, odom_.pose.pose.position.y};
     // /ego_status 의 velocity 는 UDP 원본 그대로라 단위가 km/h 다(브릿지가 변환 안 함).
     // 객체와 똑같이 m/s 로 바꿔야 한다. 안 그러면 실제보다 3.6배 빠른 줄 알고 계산한다.
-    double ego_vel = acc::speedKmhToMps(ego_.velocity.x, ego_.velocity.y);  // m/s
+    double ego_vel = acc::speedKmhToMps(ego_.velocity.x, ego_.velocity.y); // m/s
 
-    std::vector<acc::ObjIn> objs = gatherObjects();
-    acc::Lead lead = acc::selectLead(path, ego, objs, params_);
+    std::vector<acc::ObjIn> follow_objs =
+        gatherFollowObjects(
+            path,
+            ego);
+
+    acc::Lead lead =
+        acc::selectLead(
+            path,
+            ego,
+            follow_objs,
+            params_);
     double target = acc::computeTargetVelocity(ego_vel, lead, params_);
 
     // 곡률 제한을 함께 반영한다. /target_velocity 가 종방향의 단일 권한이므로
     // 크루즈·앞차추종·곡률(나중엔 behavior 까지)을 여기서 모두 합쳐 최종값 하나로 낸다.
     double curve_limit = acc::curvatureSpeedLimit(path, params_);
-    if (curve_limit < target) {
+    if (curve_limit < target)
+    {
       ROS_INFO_THROTTLE(2.0, "[acc] curve limit: %.2f -> %.2f m/s (%.1f km/h)",
                         target, curve_limit, curve_limit * 3.6);
       target = curve_limit;
@@ -202,7 +297,7 @@ private:
   }
 };
 
-int main(int argc, char** argv)
+int main(int argc, char **argv)
 {
   ros::init(argc, argv, "acc_planner");
   AccPlanner ap;

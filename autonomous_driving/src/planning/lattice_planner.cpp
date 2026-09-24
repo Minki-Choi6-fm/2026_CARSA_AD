@@ -20,8 +20,10 @@
 
 // "제한 없음" 약속값(1e6)을 behavior 쪽과 공유한다. 두 곳에 따로 적으면 어긋난다.
 #include "planning/behavior_core.hpp"
-#include "planning/acc_core.hpp"   // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
-#include "planning/road_core.hpp"  // 옆 차로 유무 - 도로 밖 후보를 거른다
+#include "planning/acc_core.hpp"  // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
+#include "planning/road_core.hpp" // 옆 차로 유무 - 도로 밖 후보를 거른다
+#include "object_adapter.hpp"
+#include "decision_core.hpp"
 #include <ros/package.h>
 #include <string>
 #include <vector>
@@ -59,18 +61,21 @@ public:
     pnh.param<std::string>("lane_table",
                            lane_csv,
                            ros::package::getPath("autonomous_driving") + "/map/lane_table.csv");
-    if (lane_table_.load(lane_csv)) {
+    if (lane_table_.load(lane_csv))
+    {
       ROS_INFO("[lattice] lane_table %zu points (%s)", lane_table_.size(), lane_csv.c_str());
-    } else {
+    }
+    else
+    {
       ROS_ERROR("[lattice] cannot read lane_table: %s", lane_csv.c_str());
       ROS_ERROR("[lattice] every side offset will be rejected - avoidance is OFF");
       ROS_ERROR("[lattice] build it with: rosrun autonomous_driving build_lane_table.py");
     }
 
     sub_path_ = nh.subscribe("/local_path", 1, &LatticePlanner::pathCb, this);
-    sub_ego_  = nh.subscribe("/ego_status", 1, &LatticePlanner::egoCb, this);
+    sub_ego_ = nh.subscribe("/ego_status", 1, &LatticePlanner::egoCb, this);
     sub_odom_ = nh.subscribe("/odom", 1, &LatticePlanner::odomCb, this);
-    sub_obj_  = nh.subscribe("/Object_topic", 1, &LatticePlanner::objCb, this);
+    sub_obj_ = nh.subscribe("/Object_topic", 1, &LatticePlanner::objCb, this);
     pub_path_ = nh.advertise<nav_msgs::Path>("/lattice_path", 1);
     pub_cand_ = nh.advertise<visualization_msgs::MarkerArray>("/lattice_candidates", 1);
     // 종방향 제약. behavior_fsm 이 min() 으로 합친다(설계 5.1.1 의 미구현 항목).
@@ -118,7 +123,7 @@ private:
   // 비용을 |offset| 에 비례시켜 "충돌을 면하는 가장 작은 회피" 가 뽑히게 한다.
   //
   // 3차선 이상 구간이 확인되면 -2*LANE_WIDTH 를 추가한다.
-  const std::vector<double> LANE_OFFSET  = {0.0, -1.0, -2.0, -3.0, -LANE_WIDTH, LANE_WIDTH};
+  const std::vector<double> LANE_OFFSET = {0.0, -1.0, -2.0, -3.0, -LANE_WIDTH, LANE_WIDTH};
 
   // 비용.
   //
@@ -136,11 +141,11 @@ private:
   //
   // 우측 비용을 |offset| 에 비례시켜 충돌을 면하는 가장 작은 회피가 뽑히게 한다.
   //                                      0    -1.0  -2.0  -3.0  -3.51  +3.51
-  const std::vector<double> BASE_WEIGHT  = {0.0, 1.0, 2.0, 3.0,  4.0,   20.0};
-  const double CAR_HALF_WIDTH = 0.95;   // Ioniq5 폭 1.892 / 2
-  const double SAFE_MARGIN    = 0.5;    // 안전 여유
+  const std::vector<double> BASE_WEIGHT = {0.0, 1.0, 2.0, 3.0, 4.0, 20.0};
+  const double CAR_HALF_WIDTH = 0.95; // Ioniq5 폭 1.892 / 2
+  const double SAFE_MARGIN = 0.5;     // 안전 여유
   const double COLLISION_PENALTY = 100.0;
-  const double X_INTERVAL = 0.5;        // 후보경로 점 간격 [m]
+  const double X_INTERVAL = 0.5; // 후보경로 점 간격 [m]
 
   // 차선 변경 중 허용할 횡가속도 [m/s^2]. 0.3G.
   // ACC 의 곡률 기반 속도 제한(lat_accel_limit)과 같은 값이다. 타이어 한계는
@@ -171,7 +176,7 @@ private:
   //   속도 대가는 사실상 없다. ACC 가 이 장애물을 앞차로 보고 이미 17km/h 까지
   //   떨어뜨리고 있다(2026-08-19 실측). 지금은 그 대가를 치르면서 회피는 30m
   //   전에 시작해 이득을 하나도 못 받는 상태다.
-  const double MISSION_OBS_X = -60.610;   // 시나리오 objectList[0].pos
+  const double MISSION_OBS_X = -60.610; // 시나리오 objectList[0].pos
   const double MISSION_OBS_Y = -142.178;
   const double MISSION_MATCH_R = 5.0;     // 이 반경 안의 장애물이면 그 미션으로 본다
   const double MISSION_AVOID_SPAN = 13.0; // 정지선(315.9m) ~ 장애물(328.9m)
@@ -187,7 +192,7 @@ private:
   // 완화 예산 0.5G 안이라 물리적으로 가능하다 - 감속이 그 조건을 만들어준다.
   const double MISSION_STOP_X = -59.833;
   const double MISSION_STOP_Y = -155.393;
-  const double MISSION_STOP_MATCH_R = 3.0;  // local_path 에서 정지선을 찾는 허용 오차
+  const double MISSION_STOP_MATCH_R = 3.0; // local_path 에서 정지선을 찾는 허용 오차
 
   // 게이트를 물고 있어도 되는 속도 초과 허용률.
   //
@@ -196,8 +201,8 @@ private:
   // 것이므로 게이트를 놓고 일찍 나간다 - 따라갈 수 없는 경로를 명령해 회피가
   // 실패하는 것보다 낫다. 차선 접촉(3초당 5초)보다 충돌(15초)이 훨씬 비싸다.
   const double GATE_SPEED_TOLERANCE = 1.15;
-  const double AVOID_ACCEL_LIMIT = 4.90;  // 0.5G. 회피 기동 전용(크루즈 곡률제한은 0.3G 그대로)
-  const double AVOID_BRAKE_ACCEL = 2.0;   // 감속 상한을 거리로 풀 때 쓰는 감속도. ACC 와 같은 값
+  const double AVOID_ACCEL_LIMIT = 4.90; // 0.5G. 회피 기동 전용(크루즈 곡률제한은 0.3G 그대로)
+  const double AVOID_BRAKE_ACCEL = 2.0;  // 감속 상한을 거리로 풀 때 쓰는 감속도. ACC 와 같은 값
 
   // 회피 기동을 장애물 이만큼 앞에서 끝낸다 [m].
   // 차 길이가 4.635m 라 대략 한 대분이다. 0 으로 두면 장애물과 나란해지는 순간에야
@@ -218,8 +223,8 @@ private:
   // 이번에는 회피 후보와 같은 방식으로 **목표점을 도로 위에 못박는다**. 한 번
   // 걸어두면 차가 다가갈수록 남은 거리가 줄어 곡선이 가팔라지고, 그래서 실제로
   // 수렴한다. 8/19 방식과 정확히 반대 방향이다.
-  const double RETURN_DONE     = 0.25;  // 이 안이면 복귀 완료. 기준경로 원본을 낸다 [m]
-  const double RETURN_MIN_SPAN = 3.0;   // 목표점이 이보다 가까우면 놓고 다시 건다 [m]
+  const double RETURN_DONE = 0.25;    // 이 안이면 복귀 완료. 기준경로 원본을 낸다 [m]
+  const double RETURN_MIN_SPAN = 3.0; // 목표점이 이보다 가까우면 놓고 다시 건다 [m]
 
   // 복귀 전이 길이를 정하는 횡가속 예산 [m/s^2]. 0.3G.
   //
@@ -240,29 +245,45 @@ private:
   nav_msgs::Odometry odom_;
   bool has_odom_ = false;
   ros::Subscriber sub_odom_;
-  bool cand_shown_ = false;   // RViz 에 후보 마커가 떠 있는 상태인가
+  bool cand_shown_ = false; // RViz 에 후보 마커가 떠 있는 상태인가
   // 후보별 요구 횡가속도 [m/s^2]. generateCandidates 가 채우고 run 이 고른 것만 본다.
   std::vector<double> cand_accel_;
-  double cand_accel_limit_ = 2.94;   // 그때 적용한 예산(미션이면 완화값)
+  double cand_accel_limit_ = 2.94; // 그때 적용한 예산(미션이면 완화값)
 
   // 복귀 목표점 (world). ret_active_ 인 동안 도로 위에 고정된다.
   // 차가 아니라 도로를 기준으로 잡는 것이 이 기능의 핵심이다.
-  bool   ret_active_ = false;
+  bool ret_active_ = false;
   double ret_x_ = 0.0, ret_y_ = 0.0;
   // 직전에 회피하던 것이 미션 장애물이었나. 복귀 예산을 정하는 데 쓴다.
-  bool   last_mission_ = false;   // 매 틱 갱신
-  bool   ret_mission_  = false;   // latch 시점에 걸어두고 복귀가 끝날 때까지 유지
+  bool last_mission_ = false; // 매 틱 갱신
+  bool ret_mission_ = false;  // latch 시점에 걸어두고 복귀가 끝날 때까지 유지
 
-  void pathCb(const nav_msgs::Path::ConstPtr& m) { local_path_ = *m; has_path_ = true; }
+  void pathCb(const nav_msgs::Path::ConstPtr &m)
+  {
+    local_path_ = *m;
+    has_path_ = true;
+  }
   // 속도만 쓴다. 위치는 odomCb 에서 받는다 - 대회 규정 채널(9109)은 position 을
   // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
-  void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
+  void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr &m)
+  {
+    ego_ = *m;
+    has_ego_ = true;
+  }
 
   // 위치는 /odom(GPS+IMU 융합)에서 받는다.
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
   //   바꿔놓은 값이라 실제 주행속도가 아니다. 속도는 계속 /ego_status 에서 받는다.
-  void odomCb(const nav_msgs::Odometry::ConstPtr& m) { odom_ = *m; has_odom_ = true; }
-  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m) { objs_ = *m; has_obj_ = true; }
+  void odomCb(const nav_msgs::Odometry::ConstPtr &m)
+  {
+    odom_ = *m;
+    has_odom_ = true;
+  }
+  void objCb(const morai_msgs::ObjectStatusList::ConstPtr &m)
+  {
+    objs_ = *m;
+    has_obj_ = true;
+  }
 
   // 장애물 하나 = 위치 + 반경(size 반영)
   // 물체 하나. r 은 예전 원 근사(크기를 모를 때 폴백), len/wid/yaw 가 방향 있는 상자.
@@ -277,12 +298,11 @@ private:
   // 후보별 "도로 안인가". generateCandidates 가 채우고 selectLane 이 쓴다.
   std::vector<char> cand_allowed_;
 
-  struct Obs { double x, y, r, len, wid, yaw; };
-
   // 경로점 i 에서의 경로 진행방향 [rad]. 물체 방향과의 각도차를 내는 데 쓴다.
-  static double pathYawAt(const nav_msgs::Path& path, std::size_t i)
+  static double pathYawAt(const nav_msgs::Path &path, std::size_t i)
   {
-    if (path.poses.size() < 2) return 0.0;
+    if (path.poses.size() < 2)
+      return 0.0;
     std::size_t a = (i == 0) ? 0 : i - 1;
     std::size_t b = std::min(i + 1, path.poses.size() - 1);
     return std::atan2(path.poses[b].pose.position.y - path.poses[a].pose.position.y,
@@ -290,10 +310,17 @@ private:
   }
 
   // 물체가 이 경로점 방향 기준으로 차지하는 횡 반폭.
-  static double halfExtent(const Obs& o, double path_yaw)
+  static double halfExtent(
+      const planning::PlanningObject &o,
+      double path_yaw)
   {
-    if (o.len <= 0.0 && o.wid <= 0.0) return o.r;
-    return acc::lateralHalfExtent(o.len, o.wid, o.yaw - path_yaw);
+    if (o.length <= 0.0 && o.width <= 0.0)
+      return o.radius;
+
+    return acc::lateralHalfExtent(
+        o.length,
+        o.width,
+        o.yaw - path_yaw);
   }
 
   // 장애물 수집.
@@ -306,22 +333,116 @@ private:
   //   그래서 보행자는 회피를 촉발하지 않는다(blockedSpan 에서 제외).
   //   다만 다른 이유로 이미 회피 중이라면 보행자를 뚫고 가는 후보를 고르면
   //   안 되므로, 후보 충돌 검사에는 포함한다.
-  std::vector<Obs> gatherObstacles(bool with_pedestrian)
+  // /Object_topic 전체를 PlanningObject 형식으로 변환한다.
+  //
+  // with_pedestrian == false
+  //   Vehicle + StaticObstacle + StaticStructure
+  //
+  // with_pedestrian == true
+  //   위 객체 + Pedestrian
+  std::vector<planning::PlanningObject>
+  gatherObjects(bool with_pedestrian)
   {
-    std::vector<Obs> v;
-    auto add = [&](const std::vector<morai_msgs::ObjectStatus>& list) {
-      for (const auto& o : list) {
-        double r = 0.5 * std::max(o.size.x, o.size.y);   // size 반영 (리뷰 #4)
-        if (r < 0.3) r = 0.3;
-        // size 규약: x=length(주축), y=width(부축). heading 은 도 단위.
-        v.push_back({o.position.x, o.position.y, r,
-                     o.size.x, o.size.y, o.heading * M_PI / 180.0});
+    return planning::fromObjectStatusList(
+        objs_,
+        with_pedestrian);
+  }
+
+  // 실제 Lattice 회피를 "촉발"할 객체.
+  //
+  // 중요:
+  //   StaticStructure(터널벽, 가드레일 등)는 여기서 제외한다.
+  //   구조물 자체가 보였다는 이유만으로 차선을 변경하면 안 되기 때문이다.
+  //
+  //   그러나 StaticStructure를 완전히 버리는 것은 아니다.
+  //   후보 경로 충돌검사(selectLane)에서는 다시 사용한다.
+  //
+  // 현재 기존 동작을 최대한 유지하기 위해 Vehicle도 trigger에 포함한다.
+  // 이후 Decision Layer를 만들면서 Vehicle은 FOLLOW로 분리할 예정이다.
+  // nav_msgs::Path -> Decision Layer용 PathPoint 배열
+  std::vector<planning::PathPoint>
+  buildDecisionPath() const
+  {
+    std::vector<planning::PathPoint> path;
+    path.reserve(local_path_.poses.size());
+
+    for (const auto &pose : local_path_.poses)
+    {
+      planning::PathPoint p;
+
+      p.x = pose.pose.position.x;
+      p.y = pose.pose.position.y;
+
+      path.push_back(p);
+    }
+
+    return path;
+  }
+
+  // Decision Layer에서 AVOID로 판단된 객체만
+  // Lattice 회피 trigger로 사용한다.
+  std::vector<planning::PlanningObject>
+  gatherAvoidObstacles() const
+  {
+    // 모든 객체를 PlanningObject로 변환
+    const auto objects =
+        planning::fromObjectStatusList(
+            objs_,
+            true);
+
+    // local_path를 Decision용 path로 변환
+    const auto path =
+        buildDecisionPath();
+
+    std::vector<planning::PlanningObject> result;
+    result.reserve(objects.size());
+
+    if (path.size() < 2)
+      return result;
+
+    // 기존 lattice와 동일한 차량폭 / safety margin 사용
+    planning::DecisionParams params;
+
+    params.car_half_width =
+        CAR_HALF_WIDTH;
+
+    params.safety_margin =
+        SAFE_MARGIN;
+
+    // ego 위치는 /odom 사용
+    const double ego_x =
+        odom_.pose.pose.position.x;
+
+    const double ego_y =
+        odom_.pose.pose.position.y;
+
+    for (const auto &obj : objects)
+    {
+      // 객체와 현재 local path의 관계 계산
+      const planning::PathRelation relation =
+          planning::computePathRelation(
+              obj,
+              ego_x,
+              ego_y,
+              path,
+              params);
+
+      // FOLLOW / AVOID / STOP / BOUNDARY / IGNORE 판단
+      const planning::DecisionAction action =
+          planning::decideObject(
+              obj,
+              relation,
+              params);
+
+      // Lattice는 AVOID 객체만 받는다.
+      if (action ==
+          planning::DecisionAction::Avoid)
+      {
+        result.push_back(obj);
       }
-    };
-    add(objs_.npc_list);
-    add(objs_.obstacle_list);
-    if (with_pedestrian) add(objs_.pedestrian_list);
-    return v;
+    }
+
+    return result;
   }
 
   // 트리거 장애물이 "그 정적장애물 미션" 인가? 좌표로 판정한다.
@@ -329,11 +450,26 @@ private:
   // 자차 위치가 아니라 장애물 위치로 보는 이유: 장애물이 곧 그 미션의 정체다.
   // 자차 기준으로 구간을 잡으면 그 구간에 들어온 다른 물체(NPC 등)에까지
   // 예외가 적용된다.
-  bool isMissionObstacle(const std::vector<Obs>& obs) const
+  bool isMissionObstacle(
+      const std::vector<planning::PlanningObject> &obs) const
   {
-    for (const auto& o : obs)
-      if (std::hypot(o.x - MISSION_OBS_X, o.y - MISSION_OBS_Y) < MISSION_MATCH_R)
+    for (const auto &o : obs)
+    {
+      // 정적 장애물 미션이므로 StaticObstacle만 검사
+      if (o.object_class !=
+          planning::ObjectClass::StaticObstacle)
+      {
+        continue;
+      }
+
+      if (std::hypot(
+              o.x - MISSION_OBS_X,
+              o.y - MISSION_OBS_Y) < MISSION_MATCH_R)
+      {
         return true;
+      }
+    }
+
     return false;
   }
 
@@ -341,14 +477,19 @@ private:
   //
   // local_path 가 월드 좌표라 좌표만 알면 그 위에서 바로 찾을 수 있다.
   // path_tracker 가 전역 인덱스를 따로 발행할 필요가 없다.
-  double stoplineS(const std::vector<double>& cum) const
+  double stoplineS(const std::vector<double> &cum) const
   {
     int best = -1;
     double bd = MISSION_STOP_MATCH_R;
-    for (std::size_t i = 0; i < local_path_.poses.size(); ++i) {
+    for (std::size_t i = 0; i < local_path_.poses.size(); ++i)
+    {
       double d = std::hypot(local_path_.poses[i].pose.position.x - MISSION_STOP_X,
                             local_path_.poses[i].pose.position.y - MISSION_STOP_Y);
-      if (d < bd) { bd = d; best = static_cast<int>(i); }
+      if (d < bd)
+      {
+        bd = d;
+        best = static_cast<int>(i);
+      }
     }
     return (best < 0) ? -1.0 : cum[best];
   }
@@ -362,18 +503,19 @@ private:
     const int n = local_path_.poses.size();
     std::vector<double> cum(n, 0.0);
     for (int i = 1; i < n; ++i)
-      cum[i] = cum[i-1] + std::hypot(
-          local_path_.poses[i].pose.position.x - local_path_.poses[i-1].pose.position.x,
-          local_path_.poses[i].pose.position.y - local_path_.poses[i-1].pose.position.y);
+      cum[i] = cum[i - 1] + std::hypot(
+                                local_path_.poses[i].pose.position.x - local_path_.poses[i - 1].pose.position.x,
+                                local_path_.poses[i].pose.position.y - local_path_.poses[i - 1].pose.position.y);
     return cum;
   }
 
   // 기준경로가 장애물에 막히는 구간 [m]. 막힌 곳이 없으면 valid=false.
-  struct Span {
-    bool   valid = false;
-    double s_first = 0.0;   // 판정원에 들어가는 첫 점
-    double s_last  = 0.0;   // 빠져나오는 마지막 점
-    double mid() const { return 0.5 * (s_first + s_last); }   // 장애물의 경로상 위치
+  struct Span
+  {
+    bool valid = false;
+    double s_first = 0.0;                                   // 판정원에 들어가는 첫 점
+    double s_last = 0.0;                                    // 빠져나오는 마지막 점
+    double mid() const { return 0.5 * (s_first + s_last); } // 장애물의 경로상 위치
   };
 
   // 처음 막히는 "구간" 을 찾는다. 두 번째 장애물까지 삼키지 않도록 첫 연속 구간만.
@@ -382,25 +524,34 @@ private:
   // 배치하려면 위치가 필요해서 값으로 바꿨고, 그 다음엔 끝(s_last)도 필요해졌다.
   // offset 을 유지할 구간이 "장애물을 지날 때까지" 여야 하기 때문이다. 판정식 자체는
   // 처음 그대로다.
-  Span blockedSpan(const std::vector<Obs>& obs, const std::vector<double>& cum)
+  Span blockedSpan(
+      const std::vector<planning::PlanningObject> &obs,
+      const std::vector<double> &cum)
   {
     Span sp;
-    auto blocked = [&](std::size_t i) {
-      const auto& p = local_path_.poses[i];
+    auto blocked = [&](std::size_t i)
+    {
+      const auto &p = local_path_.poses[i];
       const double pyaw = pathYawAt(local_path_, i);
-      for (const auto& o : obs) {
+      for (const auto &o : obs)
+      {
         double d = std::hypot(p.pose.position.x - o.x, p.pose.position.y - o.y);
-        if (d < halfExtent(o, pyaw) + CAR_HALF_WIDTH + SAFE_MARGIN) return true;
+        if (d < halfExtent(o, pyaw) + CAR_HALF_WIDTH + SAFE_MARGIN)
+          return true;
       }
       return false;
     };
-    for (std::size_t i = 0; i < local_path_.poses.size(); ++i) {
-      if (!blocked(i)) continue;
+    for (std::size_t i = 0; i < local_path_.poses.size(); ++i)
+    {
+      if (!blocked(i))
+        continue;
       sp.valid = true;
       sp.s_first = cum[i];
-      sp.s_last  = cum[i];
-      for (std::size_t j = i + 1; j < local_path_.poses.size(); ++j) {
-        if (!blocked(j)) break;
+      sp.s_last = cum[i];
+      for (std::size_t j = i + 1; j < local_path_.poses.size(); ++j)
+      {
+        if (!blocked(j))
+          break;
         sp.s_last = cum[j];
       }
       break;
@@ -411,12 +562,13 @@ private:
   // 후보 경로 생성 (기준경로 시작점 기준 local 프레임 -> 3차곡선 -> map 복귀)
   // offset 0 후보도 의미가 있다. 3차곡선이 차의 현재 횡위치(egoy)에서 기준경로로
   // 부드럽게 복귀시키므로, "그대로 간다" 가 곧 "제 차선으로 돌아온다" 가 된다.
-  std::vector<nav_msgs::Path> generateCandidates(const std::vector<double>& cum, const Span& sp,
+  std::vector<nav_msgs::Path> generateCandidates(const std::vector<double> &cum, const Span &sp,
                                                  bool mission)
   {
     std::vector<nav_msgs::Path> out;
     const int n = local_path_.poses.size();
-    if (n < 3) return out;
+    if (n < 3)
+      return out;
 
     // 기동에 쓸 횡가속도 예산. 정적장애물 미션에서만 0.5G 로 완화한다(상수 주석 참고).
     const double a_lat = mission ? AVOID_ACCEL_LIMIT : LAT_ACCEL_LIMIT;
@@ -453,7 +605,8 @@ private:
     // 가장 큰 회피(3.51m)를 시작하기에 이미 늦은 시점에야 알아차린다. 그래서
     // 이 후보만은 최대 offset 기준(d_max) 길이를 그대로 쓴다.
     double d_max = 0.0;
-    for (double off : LANE_OFFSET) d_max = std::max(d_max, std::fabs(off));
+    for (double off : LANE_OFFSET)
+      d_max = std::max(d_max, std::fabs(off));
     const double reach0 = std::max(v_mps * std::sqrt(6.0 * d_max / LAT_ACCEL_LIMIT),
                                    MIN_TRANSITION);
 
@@ -461,7 +614,8 @@ private:
     cand_allowed_.clear();
     cand_accel_limit_ = a_lat;
 
-    for (double off : LANE_OFFSET) {
+    for (double off : LANE_OFFSET)
+    {
       nav_msgs::Path cand;
       cand.header.frame_id = "map";
       const double a_off = std::fabs(off);
@@ -478,8 +632,8 @@ private:
       // offset 마다 따로 구하면 모든 후보가 균일하게 0.3G 를 쓴다.
       //   55km/h:  1.0m -> 21.8m,  2.0m -> 30.9m,  3.51m -> 40.9m (예전엔 전부 40.9m)
       const double L = (a_off < 1e-9)
-          ? reach0
-          : std::max(v_mps * std::sqrt(6.0 * a_off / a_lat), MIN_TRANSITION);
+                           ? reach0
+                           : std::max(v_mps * std::sqrt(6.0 * a_off / a_lat), MIN_TRANSITION);
 
       // ② 기동을 최대한 늦게 시작한다.
       //
@@ -511,14 +665,17 @@ private:
       // 셋을 다 못 지키면 ③부터 버린다. ②까지 버려야 하면 그건 "제때 못 피한다" 는
       // 뜻이고, 조용히 넘어가지 않도록 경고를 낸다.
       double x_end, hold_end;
-      if (a_off < 1e-9) {
+      if (a_off < 1e-9)
+      {
         // 후보 0 은 기동이 아니라 탐지 지평이다. 차 기준이 맞다.
-        x_end    = reach0;
-        hold_end = reach0;   // 아래에서 TAIL_EXTEND 로 조금 연장한다
-      } else {
-        const double s_mid = sp.mid();                       // 장애물의 경로상 위치
+        x_end = reach0;
+        hold_end = reach0; // 아래에서 TAIL_EXTEND 로 조금 연장한다
+      }
+      else
+      {
+        const double s_mid = sp.mid(); // 장애물의 경로상 위치
         x_end = std::min(s_mid, std::max(s_mid - COMPLETE_MARGIN, L));
-        x_end = std::max(x_end, 2.0);                        // 퇴화 방지
+        x_end = std::max(x_end, 2.0); // 퇴화 방지
         // 유지 구간: 장애물을 완전히 지날 때까지 offset 을 물고 간다.
         // 이게 없으면 후보 경로가 장애물 최근접점 앞에서 끊겨, 충돌검사가
         // "안 부딪힌다" 고 잘못 판정한다(경로가 거기까지 안 가니까).
@@ -541,26 +698,37 @@ private:
       // 그래서 "우리가 요청한 상한을 차가 따라오고 있는가" 를 본다.
       // 따라오고 있으면 도착 시점 속도가 보장되므로 게이트를 물고,
       // 벗어나 있으면(감속이 안 걸림) 게이트를 놓고 일찍 나간다.
-      if (mission && a_off > 1e-9 && s_gate >= 0.0 && s_gate > x_start) {
+      if (mission && a_off > 1e-9 && s_gate >= 0.0 && s_gate > x_start)
+      {
         const double v_allow = missionSpeedLimit(sp, off);
         const double span = x_end - s_gate;
-        if (span > 1.0 && v_mps <= v_allow * GATE_SPEED_TOLERANCE) {
+        if (span > 1.0 && v_mps <= v_allow * GATE_SPEED_TOLERANCE)
+        {
           x_start = s_gate;
-        } else {
+        }
+        else
+        {
           ROS_WARN_THROTTLE(1.0,
-              "[lattice] stopline gate released: v=%.1f > allow %.1f km/h (span %.1fm)",
-              v_mps * 3.6, v_allow * 3.6, span);
+                            "[lattice] stopline gate released: v=%.1f > allow %.1f km/h (span %.1fm)",
+                            v_mps * 3.6, v_allow * 3.6, span);
         }
       }
 
       // 거리 -> 인덱스
       int i_start = 0;
-      while (i_start + 1 < n && cum[i_start] < x_start) ++i_start;
+      while (i_start + 1 < n && cum[i_start] < x_start)
+        ++i_start;
       int i_end = i_start;
-      while (i_end + 1 < n && cum[i_end] < x_end) ++i_end;
-      if (i_end < i_start + 2) { out.push_back(cand); continue; }  // 남은 경로가 짧다
+      while (i_end + 1 < n && cum[i_end] < x_end)
+        ++i_end;
+      if (i_end < i_start + 2)
+      {
+        out.push_back(cand);
+        continue;
+      } // 남은 경로가 짧다
       int i_hold = i_end;
-      while (i_hold + 1 < n && cum[i_hold] < hold_end) ++i_hold;
+      while (i_hold + 1 < n && cum[i_hold] < hold_end)
+        ++i_hold;
 
       // ③ 도로 경계 게이트 (2026-09-03)
       //
@@ -581,38 +749,44 @@ private:
       // 차로 안에서 비켜가는 수준(|offset| <= kNudgeMax)은 게이트 대상이 아니다.
       // 옆 차로가 없어도 해야 한다 - 안 그러면 편도 1차선 구간의 정적장애물 앞에서
       // 그냥 선다(2026-09-03 실측). 자세한 근거는 road_core.hpp kNudgeMax 주석.
-      if (a_off > 1e-9 && !road::isNudge(off)) {
-        if (!lane_table_.loaded()) {
+      if (a_off > 1e-9 && !road::isNudge(off))
+      {
+        if (!lane_table_.loaded())
+        {
           cand_allowed_.back() = 0;
           out.push_back(cand);
           continue;
         }
-        const auto& p0 = local_path_.poses[i_start].pose.position;
-        const auto& p1 = local_path_.poses[std::min(i_hold, n - 1)].pose.position;
+        const auto &p0 = local_path_.poses[i_start].pose.position;
+        const auto &p1 = local_path_.poses[std::min(i_hold, n - 1)].pose.position;
         const std::size_t g0 = lane_table_.nearestIndex(p0.x, p0.y);
         const std::size_t g1 = lane_table_.nearestIndex(p1.x, p1.y);
 
-        if (g0 == road::kNoIndex || g1 == road::kNoIndex) {
+        if (g0 == road::kNoIndex || g1 == road::kNoIndex)
+        {
           // 전역경로에서 3m 넘게 떨어져 있다. 오프라인 테스트의 가짜 경로이거나,
           // 실주행이라면 위치추정이 크게 틀어진 것이다. 후자라면 lattice 의 전제
           // (local_path 가 전역경로의 조각이다) 자체가 깨진 상태라 게이트만의
           // 문제가 아니다. 조용히 회피를 끄면 원인을 못 찾으므로 경고를 낸다.
           ROS_WARN_THROTTLE(5.0,
-              "[lattice] local_path is >3m off the global path "
-              "- road boundary gate not applied");
-        } else if (!road::offsetAllowed(lane_table_, off, g0, g1)) {
+                            "[lattice] local_path is >3m off the global path "
+                            "- road boundary gate not applied");
+        }
+        else if (!road::offsetAllowed(lane_table_, off, g0, g1))
+        {
           cand_allowed_.back() = 0;
           ROS_INFO_THROTTLE(2.0,
-              "[lattice] offset %+.2f m is off-road - candidate rejected (wp %zu~%zu)",
-              off, g0, g1);
-          out.push_back(cand);   // 자리는 지킨다 (인덱스 정렬)
+                            "[lattice] offset %+.2f m is off-road - candidate rejected (wp %zu~%zu)",
+                            off, g0, g1);
+          out.push_back(cand); // 자리는 지킨다 (인덱스 정렬)
           continue;
         }
       }
 
       // 기동 전 구간은 기준경로를 그대로 붙인다. 회피할 이유가 없을 때 raw
       // local_path 를 내보내는 것과 같은 상태이므로 새로 만들 것이 없다.
-      for (int i = 0; i < i_start; ++i) cand.poses.push_back(local_path_.poses[i]);
+      for (int i = 0; i < i_start; ++i)
+        cand.poses.push_back(local_path_.poses[i]);
 
       // 좌표변환 기준을 기동 시작점으로 잡는다. 직선 프레임을 47m 씩 끌고 가면
       // 곡선 구간에서 오차가 커지므로, 시작점을 뒤로 옮기는 편이 오히려 정확하다.
@@ -624,21 +798,28 @@ private:
       double c = std::cos(theta), sn = std::sin(theta);
 
       // world -> local (역변환)
-      auto toLocal = [&](double x, double y, double& lx, double& ly) {
+      auto toLocal = [&](double x, double y, double &lx, double &ly)
+      {
         double dx = x - sx, dy = y - sy;
-        lx =  c * dx + sn * dy;
+        lx = c * dx + sn * dy;
         ly = -sn * dx + c * dy;
       };
       // local -> world
-      auto toWorld = [&](double lx, double ly, double& x, double& y) {
+      auto toWorld = [&](double lx, double ly, double &x, double &y)
+      {
         x = sx + c * lx - sn * ly;
         y = sy + sn * lx + c * ly;
       };
 
-      double ex, ey; toLocal(local_path_.poses[i_end].pose.position.x,
-                             local_path_.poses[i_end].pose.position.y, ex, ey);
+      double ex, ey;
+      toLocal(local_path_.poses[i_end].pose.position.x,
+              local_path_.poses[i_end].pose.position.y, ex, ey);
       double xf = ex;
-      if (xf < 1.0) { out.push_back(cand); continue; }
+      if (xf < 1.0)
+      {
+        out.push_back(cand);
+        continue;
+      }
 
       // 시작 횡위치.
       //   지연 없이 지금 시작하는 경우(i_start==0)에만 차의 실제 횡위치에서
@@ -646,12 +827,13 @@ private:
       //   표현하고, 이미 회피 중일 때도 지금 있는 자리에서 이어진다.
       //   지연된 경우엔 그 지점까지 기준경로를 따라가 있으므로 0 에서 시작한다.
       double ps = 0.0;
-      if (i_start == 0) {
+      if (i_start == 0)
+      {
         double egox, egoy;
         toLocal(odom_.pose.pose.position.x, odom_.pose.pose.position.y, egox, egoy);
         ps = egoy;
       }
-      double pf = ey + off;      // 끝 횡위치 (offset)
+      double pf = ey + off; // 끝 횡위치 (offset)
 
       // 3차곡선: y(0)=ps, y'(0)=0, y(xf)=pf, y'(xf)=0
       double a0 = ps, a1 = 0.0;
@@ -668,12 +850,14 @@ private:
       // (-1.0 등)은 늘 압축돼 한계를 넘는데, 어차피 선택되지 않는다. 그것까지
       // 경고하면 진짜 위험한 경우가 묻힌다. run() 에서 **고른 후보만** 본다.
       cand_accel_.back() = (xf > 1e-6)
-          ? 6.0 * std::fabs(pf - ps) / (xf * xf) * v_mps * v_mps
-          : 0.0;
+                               ? 6.0 * std::fabs(pf - ps) / (xf * xf) * v_mps * v_mps
+                               : 0.0;
 
-      for (double x = 0.0; x < xf; x += X_INTERVAL) {
+      for (double x = 0.0; x < xf; x += X_INTERVAL)
+      {
         double y = a3 * x * x * x + a2 * x * x + a1 * x + a0;
-        double wx, wy; toWorld(x, y, wx, wy);
+        double wx, wy;
+        toWorld(x, y, wx, wy);
         geometry_msgs::PoseStamped ps_msg;
         ps_msg.header.frame_id = "map";
         ps_msg.pose.position.x = wx;
@@ -706,7 +890,8 @@ private:
       const int TAIL_EXTEND = 12;
       const int tail_last = (a_off < 1e-9) ? std::min(n - 1, i_end + TAIL_EXTEND - 1)
                                            : i_hold;
-      for (int i = i_end; i <= tail_last && i < n; ++i) {
+      for (int i = i_end; i <= tail_last && i < n; ++i)
+      {
         // 경로 접선 -> 좌측 법선. 법선 방향으로 off 만큼 민다.
         int a = (i > 0) ? i - 1 : i;
         int b = (i + 1 < n) ? i + 1 : i;
@@ -714,9 +899,10 @@ private:
         double ty = local_path_.poses[b].pose.position.y - local_path_.poses[a].pose.position.y;
         double tl = std::hypot(tx, ty);
         geometry_msgs::PoseStamped tp = local_path_.poses[i];
-        if (tl > 1e-9) {
+        if (tl > 1e-9)
+        {
           tp.pose.position.x += (-ty / tl) * off;
-          tp.pose.position.y += ( tx / tl) * off;
+          tp.pose.position.y += (tx / tl) * off;
         }
         cand.poses.push_back(tp);
       }
@@ -726,20 +912,24 @@ private:
   }
 
   // 충돌검사 -> 각 후보 비용 계산 -> 최소비용 선택. blocked[]도 채움.
-  int selectLane(const std::vector<nav_msgs::Path>& cands,
-                 const std::vector<Obs>& obs, std::vector<bool>& blocked)
+  int selectLane(
+      const std::vector<nav_msgs::Path> &cands,
+      const std::vector<planning::PlanningObject> &obs,
+      std::vector<bool> &blocked)
   {
     std::vector<double> weight = BASE_WEIGHT;
     blocked.assign(cands.size(), false);
 
-    for (size_t i = 0; i < cands.size(); ++i) {
+    for (size_t i = 0; i < cands.size(); ++i)
+    {
       // 도로 밖 후보는 충돌과 같은 무게로 막는다.
       //
       // 벌점만 주고 넘어가면 안 된다. 도로 밖 후보는 generateCandidates 가
       // 점을 하나도 안 넣고 반환하는데, 그러면 아래 충돌 검사가 "부딪히는 점이
       // 없다" 로 통과시켜 버린다. 기준경로(비용 0)가 막혔을 때 비용 1~4 짜리
       // 빈 후보가 최소값이 되어 뽑히고, lattice 가 빈 경로를 발행하게 된다.
-      if (i < cand_allowed_.size() && !cand_allowed_[i]) {
+      if (i < cand_allowed_.size() && !cand_allowed_[i])
+      {
         weight[i] += COLLISION_PENALTY;
         blocked[i] = true;
         continue;
@@ -752,8 +942,9 @@ private:
       // 충돌하느냐" 로 순위가 매겨지고, 중앙선 회피 같은 기본 비용(20)이
       // 수백 점의 벌점 앞에서 무의미해진다.
       bool hit = false;
-      for (std::size_t k = 0; k < cands[i].poses.size(); ++k) {
-        const auto& p = cands[i].poses[k];
+      for (std::size_t k = 0; k < cands[i].poses.size(); ++k)
+      {
+        const auto &p = cands[i].poses[k];
         // ⚠️ 각도는 "기준경로" 방향으로 잰다. 후보 자신의 방향이 아니다.
         //
         // 후보의 방향을 쓰면 회피 전이 구간에서 후보가 기울어 있는 만큼 물체의
@@ -766,16 +957,20 @@ private:
         // 2026-09-02 같은 불일치가 안 생긴다.
         const double pyaw = pathYawAt(local_path_,
                                       std::min(k, local_path_.poses.size() - 1));
-        for (const auto& o : obs) {
+        for (const auto &o : obs)
+        {
           double d = std::hypot(p.pose.position.x - o.x, p.pose.position.y - o.y);
-          if (d < halfExtent(o, pyaw) + CAR_HALF_WIDTH + SAFE_MARGIN) {  // 상자 판정
+          if (d < halfExtent(o, pyaw) + CAR_HALF_WIDTH + SAFE_MARGIN)
+          { // 상자 판정
             hit = true;
             break;
           }
         }
-        if (hit) break;
+        if (hit)
+          break;
       }
-      if (hit) {
+      if (hit)
+      {
         weight[i] += COLLISION_PENALTY;
         blocked[i] = true;
       }
@@ -798,7 +993,8 @@ private:
   // 이미 지운 상태면 매 틱 쏘지 않는다. 상태가 바뀔 때만 한 번 보낸다.
   void clearCandidates()
   {
-    if (!cand_shown_) return;
+    if (!cand_shown_)
+      return;
     visualization_msgs::MarkerArray arr;
     visualization_msgs::Marker del;
     del.action = visualization_msgs::Marker::DELETEALL;
@@ -807,27 +1003,48 @@ private:
     cand_shown_ = false;
   }
 
-  void publishCandidates(const std::vector<nav_msgs::Path>& cands, int best,
-                         const std::vector<bool>& blocked)
+  void publishCandidates(const std::vector<nav_msgs::Path> &cands, int best,
+                         const std::vector<bool> &blocked)
   {
     visualization_msgs::MarkerArray arr;
-    visualization_msgs::Marker del; del.action = visualization_msgs::Marker::DELETEALL;
+    visualization_msgs::Marker del;
+    del.action = visualization_msgs::Marker::DELETEALL;
     arr.markers.push_back(del);
-    for (size_t i = 0; i < cands.size(); ++i) {
+    for (size_t i = 0; i < cands.size(); ++i)
+    {
       visualization_msgs::Marker m;
       m.header.frame_id = "map";
       m.header.stamp = ros::Time::now();
-      m.ns = "lattice"; m.id = i;
+      m.ns = "lattice";
+      m.id = i;
       m.type = visualization_msgs::Marker::LINE_STRIP;
       m.action = visualization_msgs::Marker::ADD;
       m.scale.x = (static_cast<int>(i) == best) ? 0.3 : 0.1;
       m.color.a = 0.9;
-      if (static_cast<int>(i) == best) { m.color.r = 0.1; m.color.g = 1.0; m.color.b = 0.1; }  // 초록=선택
-      else if (blocked[i])            { m.color.r = 1.0; m.color.g = 0.1; m.color.b = 0.1; }  // 빨강=충돌
-      else                            { m.color.r = 0.6; m.color.g = 0.6; m.color.b = 0.6; }  // 회색=여유
-      for (const auto& p : cands[i].poses) {
+      if (static_cast<int>(i) == best)
+      {
+        m.color.r = 0.1;
+        m.color.g = 1.0;
+        m.color.b = 0.1;
+      } // 초록=선택
+      else if (blocked[i])
+      {
+        m.color.r = 1.0;
+        m.color.g = 0.1;
+        m.color.b = 0.1;
+      } // 빨강=충돌
+      else
+      {
+        m.color.r = 0.6;
+        m.color.g = 0.6;
+        m.color.b = 0.6;
+      } // 회색=여유
+      for (const auto &p : cands[i].poses)
+      {
         geometry_msgs::Point pt;
-        pt.x = p.pose.position.x; pt.y = p.pose.position.y; pt.z = 0.2;
+        pt.x = p.pose.position.x;
+        pt.y = p.pose.position.y;
+        pt.z = 0.2;
         m.points.push_back(pt);
       }
       arr.markers.push_back(m);
@@ -838,7 +1055,8 @@ private:
 
   void publishAvoidLimit(double v)
   {
-    std_msgs::Float64 m; m.data = v;
+    std_msgs::Float64 m;
+    m.data = v;
     pub_avoid_.publish(m);
   }
 
@@ -855,14 +1073,14 @@ private:
   //
   // ②가 없으면 장애물이 local_path 에 들어오는 70m 전부터 24km/h 로 기어간다.
   // acc_core 의 curvatureSpeedLimit() 과 같은 꼴이라 "이제 감속 시작" 판단이 필요 없다.
-  double missionSpeedLimit(const Span& sp, double off) const
+  double missionSpeedLimit(const Span &sp, double off) const
   {
     const double D = std::fabs(off);
-    if (D < 1e-9) return behavior::kNoLimit;              // 회피 안 함 -> 제한할 이유 없음
+    if (D < 1e-9)
+      return behavior::kNoLimit; // 회피 안 함 -> 제한할 이유 없음
 
-    const double v_avoid = std::sqrt(AVOID_ACCEL_LIMIT * MISSION_AVOID_SPAN * MISSION_AVOID_SPAN
-                                     / (6.0 * D));
-    const double d = std::max(0.0, sp.mid() - MISSION_AVOID_SPAN);   // 기동 시작점까지
+    const double v_avoid = std::sqrt(AVOID_ACCEL_LIMIT * MISSION_AVOID_SPAN * MISSION_AVOID_SPAN / (6.0 * D));
+    const double d = std::max(0.0, sp.mid() - MISSION_AVOID_SPAN); // 기동 시작점까지
     return std::sqrt(v_avoid * v_avoid + 2.0 * AVOID_BRAKE_ACCEL * d);
   }
 
@@ -870,10 +1088,11 @@ private:
   // 그때는 호출자가 기준경로 원본을 낸다.
   //
   // 좌표 프레임은 generateCandidates 와 같은 방식으로 기준경로 시작점에 잡는다.
-  bool buildReturnPath(nav_msgs::Path& out)
+  bool buildReturnPath(nav_msgs::Path &out)
   {
     const int n = static_cast<int>(local_path_.poses.size());
-    if (n < 3) return false;
+    if (n < 3)
+      return false;
 
     const double sx = local_path_.poses[0].pose.position.x;
     const double sy = local_path_.poses[0].pose.position.y;
@@ -882,12 +1101,14 @@ private:
     const double theta = std::atan2(ny - sy, nx - sx);
     const double c = std::cos(theta), sn = std::sin(theta);
 
-    auto toLocal = [&](double x, double y, double& lx, double& ly) {
+    auto toLocal = [&](double x, double y, double &lx, double &ly)
+    {
       const double dx = x - sx, dy = y - sy;
-      lx =  c * dx + sn * dy;
+      lx = c * dx + sn * dy;
       ly = -sn * dx + c * dy;
     };
-    auto toWorld = [&](double lx, double ly, double& x, double& y) {
+    auto toWorld = [&](double lx, double ly, double &x, double &y)
+    {
       x = sx + c * lx - sn * ly;
       y = sy + sn * lx + c * ly;
     };
@@ -896,7 +1117,11 @@ private:
     toLocal(odom_.pose.pose.position.x, odom_.pose.pose.position.y, egox, egoy);
 
     // 차로 안으로 들어왔으면 복귀 끝. 걸어둔 목표점을 놓는다.
-    if (std::fabs(egoy) < RETURN_DONE) { ret_active_ = false; return false; }
+    if (std::fabs(egoy) < RETURN_DONE)
+    {
+      ret_active_ = false;
+      return false;
+    }
 
     const double v_mps = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
     const std::vector<double> cum = cumulativeS();
@@ -910,17 +1135,25 @@ private:
     //
     // latch 시점에 걸어두고 복귀가 끝날 때까지 바꾸지 않는다. 매 틱 다시 판정하면
     // 복귀 도중에 예산이 바뀌어 곡선이 튄다.
-    if (!ret_active_) ret_mission_ = last_mission_;
+    if (!ret_active_)
+      ret_mission_ = last_mission_;
     const double a_ret = ret_mission_ ? AVOID_ACCEL_LIMIT : RETURN_ACCEL_LIMIT;
 
     // 목표점을 건다(latch). 한 번 걸면 도로 위에 고정이라 차를 따라오지 않는다.
-    if (!ret_active_) {
+    if (!ret_active_)
+    {
       const double L = std::max(MIN_TRANSITION,
-          v_mps * std::sqrt(6.0 * std::fabs(egoy) / a_ret));
+                                v_mps * std::sqrt(6.0 * std::fabs(egoy) / a_ret));
       const double s_target = egox + L;
       int j = -1;
-      for (int i = 0; i < n; ++i) if (cum[i] >= s_target) { j = i; break; }
-      if (j < 0) return false;          // 남은 경로가 짧다. 이번 틱은 원본을 낸다
+      for (int i = 0; i < n; ++i)
+        if (cum[i] >= s_target)
+        {
+          j = i;
+          break;
+        }
+      if (j < 0)
+        return false; // 남은 경로가 짧다. 이번 틱은 원본을 낸다
       ret_x_ = local_path_.poses[j].pose.position.x;
       ret_y_ = local_path_.poses[j].pose.position.y;
       ret_active_ = true;
@@ -932,7 +1165,8 @@ private:
     double rx, ry;
     toLocal(ret_x_, ret_y_, rx, ry);
     const double xf = rx - egox;
-    if (xf < RETURN_MIN_SPAN) {         // 지나쳤거나 너무 가깝다. 놓고 다시 건다
+    if (xf < RETURN_MIN_SPAN)
+    { // 지나쳤거나 너무 가깝다. 놓고 다시 건다
       ret_active_ = false;
       return false;
     }
@@ -942,8 +1176,8 @@ private:
     // y'(0) 은 아직 0 이다. 차의 실제 헤딩을 넣는 것은 다음 단계로 분리했다.
     // 끝점 고정만으로 얼마나 좋아지는지를 먼저 재기 위해서다.
     const double ps = egoy, pf = ry;
-    const double D  = pf - ps;
-    const double a2 =  3.0 * D / (xf * xf);
+    const double D = pf - ps;
+    const double a2 = 3.0 * D / (xf * xf);
     const double a3 = -2.0 * D / (xf * xf * xf);
 
     // 요구 횡가속도(최대 곡률 6|D|/xf^2). 예산을 넘으면 차가 못 따라가 오버슈트가
@@ -951,12 +1185,13 @@ private:
     const double need = 6.0 * std::fabs(D) / (xf * xf) * v_mps * v_mps;
     if (need > a_ret)
       ROS_WARN_THROTTLE(1.0,
-          "[lattice] return needs %.2f m/s^2 (limit %.2f, span %.1fm) - overshoot likely",
-          need, a_ret, xf);
+                        "[lattice] return needs %.2f m/s^2 (limit %.2f, span %.1fm) - overshoot likely",
+                        need, a_ret, xf);
 
     out = nav_msgs::Path();
     out.header = local_path_.header;
-    for (double x = 0.0; x < xf; x += X_INTERVAL) {
+    for (double x = 0.0; x < xf; x += X_INTERVAL)
+    {
       const double y = ps + a2 * x * x + a3 * x * x * x;
       double wx, wy;
       toWorld(egox + x, y, wx, wy);
@@ -973,22 +1208,31 @@ private:
     // 최근접 인덱스를 다시 찾는다 - local_path 창이 앞으로 밀리기 때문이다.
     int j = 0;
     double bd = std::numeric_limits<double>::max();
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < n; ++i)
+    {
       const double d = std::hypot(local_path_.poses[i].pose.position.x - ret_x_,
                                   local_path_.poses[i].pose.position.y - ret_y_);
-      if (d < bd) { bd = d; j = i; }
+      if (d < bd)
+      {
+        bd = d;
+        j = i;
+      }
     }
-    for (int i = j + 1; i < n; ++i) out.poses.push_back(local_path_.poses[i]);
+    for (int i = j + 1; i < n; ++i)
+      out.poses.push_back(local_path_.poses[i]);
 
     return out.poses.size() > 1;
   }
 
-  void run(const ros::TimerEvent&)
+  void run(const ros::TimerEvent &)
   {
-    if (!(has_path_ && has_ego_ && has_obj_ && has_odom_)) return;
+    if (!(has_path_ && has_ego_ && has_obj_ && has_odom_))
+      return;
 
-    // 회피를 촉발할 대상: NPC + 정적장애물 (보행자 제외 - 보행자는 정지 대상)
-    std::vector<Obs> trigger_obs = gatherObstacles(false);
+    // Decision Layer에서 AVOID로 판단된 객체만
+    // Lattice 회피 trigger로 사용한다.
+    std::vector<planning::PlanningObject> trigger_obs =
+        gatherAvoidObstacles();
 
     // 경로 누적거리와 "처음 막히는 구간". 기동을 장애물 기준으로 배치하는 데 쓴다.
     std::vector<double> cum = cumulativeS();
@@ -1014,11 +1258,14 @@ private:
     //
     // 그때까지는 기준경로를 그대로 낸다. 회피 직후 한 틱 점프하고 pure_pursuit 이
     // 과보정해 CTE 가 0.2~0.5m 진동하지만(속도 비례), 차로 여유 0.809m 안이다.
-    if (trigger_obs.empty() || !sp.valid) {
+    if (trigger_obs.empty() || !sp.valid)
+    {
       nav_msgs::Path ret;
-      if (buildReturnPath(ret)) pub_path_.publish(ret);
-      else                      pub_path_.publish(local_path_);
-      publishAvoidLimit(behavior::kNoLimit);   // 제한 없음. 지나고 나면 여기로 돌아온다
+      if (buildReturnPath(ret))
+        pub_path_.publish(ret);
+      else
+        pub_path_.publish(local_path_);
+      publishAvoidLimit(behavior::kNoLimit); // 제한 없음. 지나고 나면 여기로 돌아온다
       clearCandidates();
       return;
     }
@@ -1028,10 +1275,11 @@ private:
 
     // 정적장애물 미션에서만 예외 처리(감속 + 횡가속 완화). 좌표로 판정한다.
     const bool mission = isMissionObstacle(trigger_obs);
-    last_mission_ = mission;   // 복귀 예산을 정할 때 쓴다
+    last_mission_ = mission; // 복귀 예산을 정할 때 쓴다
 
     std::vector<nav_msgs::Path> cands = generateCandidates(cum, sp, mission);
-    if (cands.empty()) {
+    if (cands.empty())
+    {
       pub_path_.publish(local_path_);
       publishAvoidLimit(behavior::kNoLimit);
       clearCandidates();
@@ -1040,7 +1288,8 @@ private:
 
     // 후보 충돌 검사에는 보행자도 포함한다. 이미 회피 중이라면 보행자를 뚫고
     // 가는 후보를 고르면 안 된다.
-    std::vector<Obs> obs = gatherObstacles(true);
+    std::vector<planning::PlanningObject> obs =
+        gatherObjects(true);
     std::vector<bool> blocked;
     int best = selectLane(cands, obs, blocked);
 
@@ -1048,8 +1297,8 @@ private:
     // 못 따라가 실제 여유가 계산보다 줄어든다.
     if (best < static_cast<int>(cand_accel_.size()) && cand_accel_[best] > cand_accel_limit_)
       ROS_WARN_THROTTLE(1.0,
-          "[lattice] chosen offset needs %.2f m/s^2 (limit %.2f) - too late to avoid smoothly",
-          cand_accel_[best], cand_accel_limit_);
+                        "[lattice] chosen offset needs %.2f m/s^2 (limit %.2f) - too late to avoid smoothly",
+                        cand_accel_[best], cand_accel_limit_);
 
     // 종방향 요청: 이 회피를 정해진 구간 안에서 끝내려면 얼마나 느려야 하는가.
     //
@@ -1062,7 +1311,7 @@ private:
   }
 };
 
-int main(int argc, char** argv)
+int main(int argc, char **argv)
 {
   ros::init(argc, argv, "lattice_planner");
   LatticePlanner lp;

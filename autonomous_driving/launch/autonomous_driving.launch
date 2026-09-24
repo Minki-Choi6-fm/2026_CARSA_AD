@@ -264,20 +264,42 @@
   <node pkg="autonomous_driving" type="object_viz" name="object_viz" output="screen"/>
 
   <!-- lattice 회피 경로 생성 -->
-  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen"/>
+<node pkg="autonomous_driving"
+      type="lattice_planner"
+      name="lattice_planner"
+      output="screen"/>
 
-  <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가
-       자체 TARGET_SPEED_KMH(20) 로 정속 주행한다. 켜면 크루즈 + 곡률 감속 +
-       앞차 추종 + 상승률 제한이 합성된 /target_velocity 가 나온다. -->
-  <node if="$(arg acc)" pkg="autonomous_driving" type="acc_planner" name="acc_planner" output="screen">
-    <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
-    <param name="lookahead"        value="$(arg lookahead)"/>
-  </node>
+<!-- ACC: Vehicle -> FOLLOW -> /speed_limit/acc -->
+<node if="$(arg acc)"
+      pkg="autonomous_driving"
+      type="acc_planner"
+      name="acc_planner"
+      output="screen">
+  <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
+  <param name="lookahead"        value="$(arg lookahead)"/>
+</node>
 
-  <node if="$(arg acc)" pkg="autonomous_driving" type="behavior_fsm" name="behavior_fsm" output="screen">
-    <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
-    <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>
-  </node>
+<!-- Pedestrian: Pedestrian -> STOP -> /speed_limit/pedestrian -->
+<node if="$(arg acc)"
+      pkg="autonomous_driving"
+      type="pedestrian_limit"
+      name="pedestrian_limit"
+      output="screen">
+  <param name="pedestrian_lookahead" value="40.0"/>
+  <param name="car_half_width"       value="0.95"/>
+  <param name="safety_margin"        value="0.5"/>
+  <param name="lattice_timeout"      value="0.2"/>
+</node>
+
+<!-- 최종 종방향 속도 제한 통합 -->
+<node if="$(arg acc)"
+      pkg="autonomous_driving"
+      type="behavior_fsm"
+      name="behavior_fsm"
+      output="screen">
+  <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
+  <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>
+</node>
 
   <!-- 신호등 (2026-09-07 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
 
