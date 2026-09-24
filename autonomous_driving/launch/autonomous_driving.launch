@@ -88,6 +88,7 @@
   <arg name="accel_rate_limit"  default="1.0"/>
   <arg name="traffic_light"     default="false"/>  <!-- 신호등 체인. 검증 후 true 로 -->
   <arg name="intersection"      default="false"/>  <!-- 교차로 접근 서행. 검증 후 true 로 -->
+  <arg name="lane_merge"        default="false"/>  <!-- K-City 콘 구간 선제 차로합류. 검증 후 true 로 -->
 
   <!-- === 위치추정 파이프라인 (localization_test.launch와 동일 구성) === -->
 
@@ -265,7 +266,15 @@
   <node pkg="autonomous_driving" type="object_viz" name="object_viz" output="screen"/>
 
   <!-- lattice 회피 경로 생성 -->
-  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen"/>
+  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen">
+    <!-- lane_merge:=false(기본) 면 존재하지 않는 경로를 줘서 lane_merge_table
+         로드가 조용히 실패하게 한다(WARN만 찍고 기능 꺼짐) - lattice_planner.cpp
+         생성자가 이미 그렇게 설계돼 있음(lane_table_ 과 달리 ERROR 아님). -->
+    <param if="$(arg lane_merge)" name="lane_merge_table"
+           value="$(find autonomous_driving)/config/lane_merge_table.csv"/>
+    <param unless="$(arg lane_merge)" name="lane_merge_table"
+           value="$(find autonomous_driving)/config/__lane_merge_disabled__.csv"/>
+  </node>
 
   <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가
        자체 TARGET_SPEED_KMH(20) 로 정속 주행한다. 켜면 크루즈 + 곡률 감속 +

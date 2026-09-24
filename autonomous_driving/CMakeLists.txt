@@ -152,3 +152,8 @@ catkin_add_gtest(behavior_core_test src/planning/test/behavior_core_test.cpp)
 if(TARGET behavior_core_test)
   target_link_libraries(behavior_core_test ${catkin_LIBRARIES} gtest_main)
 endif()
+
+catkin_add_gtest(lane_merge_core_test src/planning/test/lane_merge_core_test.cpp)
+if(TARGET lane_merge_core_test)
+  target_link_libraries(lane_merge_core_test ${catkin_LIBRARIES} gtest_main)
+endif()

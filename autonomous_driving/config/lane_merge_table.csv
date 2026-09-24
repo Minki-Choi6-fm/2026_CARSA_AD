@@ -1,0 +1,3 @@
+zone_id,start_x,start_y,end_x,end_y,lane_steps,match_r
+cone_merge_a,62.175,257.713,67.000,74.700,3,5.0
+cone_merge_b,67.000,74.700,75.213,-207.034,2,5.0
