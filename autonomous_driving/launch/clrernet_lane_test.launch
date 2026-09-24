@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<!--
+  CLRerNet(CULane pretrained) 차선인지 정성 테스트 (2026-09-06).
+  자세한 배경/설치는 docs/26-clrernet_lane_test.md 참고.
+
+  실행:  roslaunch autonomous_driving clrernet_lane_test.launch
+  전제:  udp_bridge (/camera1/image_jpeg/compressed) 가 떠 있어야 한다.
+         CLRerNet 전용 venv 설치가 끝나 있어야 한다 (docs/26- 참고).
+
+  기존 camera4 전용 lane_binarize.py/lane_lines_publisher.py 와는 별개다 -
+  둘 다 켜둬도 서로 안 건드림 (구독 카메라도 다름: camera1 vs camera4).
+  이 launch는 정성 확인(디버그 영상)까지만 한다 - /lane_lines 발행 없음.
+-->
+<launch>
+  <!-- CLRerNet clone 위치. docs/26- 안내대로 설치했으면 기본값 그대로 두면 됨. -->
+  <arg name="clrernet_root" default="$(env HOME)/clrernet"/>
+  <arg name="device" default="cuda:0"/>
+
+  <node pkg="autonomous_driving" type="run_clrernet_lane.sh" name="clrernet_lane_node" output="screen">
+    <param name="clrernet_root" value="$(arg clrernet_root)"/>
+    <param name="device" value="$(arg device)"/>
+  </node>
+</launch>
