@@ -8,6 +8,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from sklearn.cluster import DBSCAN
 from morai_msgs.msg import LidarCluster, LidarClusterArray
 
+import cluster_geometry
+
 # ---- ROI crop (라이다 좌표계 기준, m) ----
 # x=전방, y=좌측(+)/우측(-), z=위 (REP-103 오른손좌표계 표준, udp_bridge.py에서 2026-08-05
 # 이후 x,y스왑+y부호반전으로 이 관례 확정)
@@ -48,16 +50,8 @@ DBSCAN_MIN_SAMPLES = 5
 # 사람/차량/신호등 기둥 등 실제 관심 물체는 이보다 훨씬 큼.
 MIN_CLUSTER_HEIGHT_M = 0.3
 
-# ---- OBB 방향(yaw) 추정: L-shape fitting ----
-# PCA는 물체 모서리(두 면이 섞인 L자 형태)가 찍히면 점이 더 많은 면 쪽으로 주축이 쏠려
-# yaw가 틀어짐(상대 차량이 직진 중인데 이쪽으로 튼 것처럼 보일 수 있음) - 그래서 각도를
-# 탐색해서 점들이 사각형 변에 제일 가깝게 붙는 각도를 찾는 "closeness criterion"
-# (Zhang et al. 2017)으로 교체. 사각형은 90도 대칭이라 0~90도만 탐색하면 충분.
-# area-minimization 기준도 먼저 시도했으나, 옆면(김)/앞면(짧음) 길이차가 큰 L자에서
-# 합성 데이터 30케이스 검증 결과 평균오차 24.9도로 PCA(12.97도)보다도 부정확해서 폐기 -
-# closeness 기준은 같은 검증에서 평균오차 0.34도 (2026-08-06).
-LSHAPE_ANGLE_STEP_DEG = 1.0
-LSHAPE_CLOSENESS_EPS_M = 0.05  # 거리 0 나눗셈 방지 + 노이즈 바닥 클립
+# OBB 방향(yaw) 추정(L-shape fitting)은 cluster_geometry.py로 분리됨 - object_fusion_node.py도
+# 같은 알고리즘을 재사용하기 때문(2026-09-24).
 
 # ---- 긴 클러스터 곡률 기반 분할 ----
 # 커브 구간 가드레일처럼 길게 이어진 구조물은 물리적으로 계속 연결되어 있어서 DBSCAN이
@@ -155,9 +149,10 @@ class LidarNode:
                 continue  # noise
             raw_cluster_points = obstacle_points[labels == label]
             for cluster_points in self._split_curved_cluster(raw_cluster_points, self.dbscan_min_samples):
-                cluster = self._describe_cluster(cluster_points)
+                cluster = cluster_geometry.describe_cluster(cluster_points)
                 if cluster['height'] < self.min_cluster_height:
                     continue  # 연석 등 낮은 턱 걸러냄
+                cluster['points'] = cluster_points  # object_fusion_node 정밀 병합용 원본 포인트
                 clusters.append(cluster)
                 kept_points.append(cluster_points)
 
@@ -249,26 +244,6 @@ class LidarNode:
         return left + right
 
     @staticmethod
-    def _rectangle_fit_max_deviation(xy):
-        """이 클러스터 전체에 사각형(L-shape) 하나를 맞췄을 때, 네 변 중 가장 가까운
-        변까지도 가장 많이 벗어난 정도(상위 5% 지점 기준). 차 모서리(L자)처럼 실제로
-        두 개의 곧은 변으로 이루어진 물체는 이 값이 작고(전 구간 실측 평균오차 0.34도
-        수준), 커브 가드레일처럼 사각형 하나로 설명 안 되는 구조물은 이 값이 큼 - 이
-        둘을 구분해서, 차를 커브로 오인해 반토막 내는 걸 방지하기 위한 게이트로 사용.
-        단순 max가 아니라 95퍼센타일을 쓰는 이유: 사이드미러/안테나 같은 실제 돌출부나
-        센서 노이즈 점 한두 개가 껴있어도 그 소수 이상치 때문에 게이트가 뚫리지 않게 함
-        (실측 확인: 그 한두 점 때문에 뒤 분할단계에서 1~2점짜리 유령 클러스터 발생)."""
-        centroid = xy.mean(axis=0)
-        centered = xy - centroid
-        theta = LidarNode._fit_rectangle_angle(centered)
-        cos_a, sin_a = np.cos(theta), np.sin(theta)
-        p1 = centered[:, 0] * cos_a + centered[:, 1] * sin_a
-        p2 = -centered[:, 0] * sin_a + centered[:, 1] * cos_a
-        d1 = np.minimum(p1.max() - p1, p1 - p1.min())
-        d2 = np.minimum(p2.max() - p2, p2 - p2.min())
-        return float(np.percentile(np.minimum(d1, d2), 95))
-
-    @staticmethod
     def _split_curved_cluster(cluster_points, min_samples):
         """길고 휘어진 클러스터(커브 구간 가드레일 등)를 곡률 기준으로 여러 조각으로
         나눔. 짧은 클러스터, 이미 사각형 하나로 잘 설명되는 클러스터(차 모서리 등)는
@@ -282,7 +257,7 @@ class LidarNode:
         # 점"으로 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - L-shape
         # fitting(기존 알고리즘)으로 이 클러스터가 사각형 하나에 이미 잘 들어맞으면
         # (차 모서리처럼 두 곧은 변으로 설명 가능하면) 곡률 분할 자체를 건너뜀.
-        if LidarNode._rectangle_fit_max_deviation(xy) <= CURVATURE_SPLIT_RECT_RESIDUAL_M:
+        if cluster_geometry.rectangle_fit_max_deviation(xy) <= CURVATURE_SPLIT_RECT_RESIDUAL_M:
             return [cluster_points]
 
         centroid = xy.mean(axis=0)
@@ -299,72 +274,6 @@ class LidarNode:
         if len(ranges) <= 1:
             return [cluster_points]
         return [sorted_points[s:e] for s, e in ranges]
-
-    @staticmethod
-    def _fit_rectangle_angle(centered):
-        """L-shape fitting (closeness criterion): 0~90도를 탐색해서, 각 점을 그 각도의
-        사각형 두 변 중 가까운 쪽까지의 거리 합(의 역수)이 최대가 되는(=점들이 변에 제일
-        바짝 붙는) 각도를 찾음. PCA와 달리 모서리(L자) 뷰에서도 물체의 실제 변 방향에
-        안정적으로 맞춰짐."""
-        angles = np.arange(0.0, 90.0, LSHAPE_ANGLE_STEP_DEG) * np.pi / 180.0
-        cos_a, sin_a = np.cos(angles), np.sin(angles)
-        p1 = centered[:, 0:1] * cos_a + centered[:, 1:2] * sin_a    # (N, A)
-        p2 = -centered[:, 0:1] * sin_a + centered[:, 1:2] * cos_a   # (N, A)
-        d1 = np.minimum(p1.max(axis=0, keepdims=True) - p1, p1 - p1.min(axis=0, keepdims=True))
-        d2 = np.minimum(p2.max(axis=0, keepdims=True) - p2, p2 - p2.min(axis=0, keepdims=True))
-        d = np.maximum(np.minimum(d1, d2), LSHAPE_CLOSENESS_EPS_M)
-        score = (1.0 / d).sum(axis=0)
-        return angles[np.argmax(score)]
-
-    @staticmethod
-    def _describe_cluster(cluster_points):
-        """x/y 평면에서 L-shape fitting으로 주축을 찾아 OBB(회전된 박스)를 구성. z는 방향
-        계산에 안 쓰고 높이(두께)로만 사용 - 관심사는 수평 거리/크기지 z값 자체가 아니기 때문."""
-        xy = cluster_points[:, :2]
-        z = cluster_points[:, 2]
-
-        xy_centroid = xy.mean(axis=0)
-        centered = xy - xy_centroid
-
-        if cluster_points.shape[0] >= 2 and not np.allclose(centered, 0):
-            theta = LidarNode._fit_rectangle_angle(centered)
-            axis1 = np.array([np.cos(theta), np.sin(theta)], dtype=np.float32)
-            axis2 = np.array([-np.sin(theta), np.cos(theta)], dtype=np.float32)
-            proj1, proj2 = centered @ axis1, centered @ axis2
-            extent1 = proj1.max() - proj1.min()
-            extent2 = proj2.max() - proj2.min()
-            major_axis, minor_axis = (axis1, axis2) if extent1 >= extent2 else (axis2, axis1)
-        else:
-            major_axis = np.array([1.0, 0.0])
-            minor_axis = np.array([0.0, 1.0])
-
-        proj_major = centered @ major_axis
-        proj_minor = centered @ minor_axis
-        major_min, major_max = proj_major.min(), proj_major.max()
-        minor_min, minor_max = proj_minor.min(), proj_minor.max()
-        length = float(major_max - major_min)
-        width = float(minor_max - minor_min)
-
-        # 점들의 단순 평균이 아니라, 회전된 박스의 실제 중심으로 보정
-        center_offset = (major_min + major_max) / 2.0 * major_axis + (minor_min + minor_max) / 2.0 * minor_axis
-        center_xy = xy_centroid + center_offset
-        yaw = float(np.arctan2(major_axis[1], major_axis[0]))
-
-        z_min, z_max = float(z.min()), float(z.max())
-        height = z_max - z_min
-        center_z = (z_min + z_max) / 2.0
-
-        distance = float(np.linalg.norm(center_xy))
-
-        return {
-            'center': np.array([center_xy[0], center_xy[1], center_z]),
-            'length': length,   # 주축 방향 크기
-            'width': width,     # 부축 방향 크기
-            'height': height,
-            'yaw': yaw,         # 주축이 x축(라이다 전방축)과 이루는 각 [rad]
-            'distance': distance,
-            'num_points': cluster_points.shape[0],
-        }
 
     def _publish_markers(self, header, clusters):
         markers = MarkerArray()
@@ -421,6 +330,7 @@ class LidarNode:
         msg.yaw = cluster['yaw']
         msg.distance = cluster['distance']
         msg.num_points = cluster['num_points']
+        msg.points_flat = cluster['points'].reshape(-1).astype(np.float32).tolist()
         return msg
 
     def _publish_clusters(self, header, clusters):
