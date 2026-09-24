@@ -87,6 +87,7 @@
   <arg name="lookahead"         default="60.0"/>
   <arg name="accel_rate_limit"  default="1.0"/>
   <arg name="traffic_light"     default="false"/>  <!-- 신호등 체인. 검증 후 true 로 -->
+  <arg name="intersection"      default="false"/>  <!-- 교차로 접근 서행. 검증 후 true 로 -->
 
   <!-- === 위치추정 파이프라인 (localization_test.launch와 동일 구성) === -->
 
@@ -306,6 +307,23 @@
           name="traffic_light_decision" output="screen"/>
     <node pkg="autonomous_driving" type="traffic_light_limit.py"
           name="traffic_light_limit" output="screen"/>
+  </group>
+
+  <!-- 교차로 접근 서행 (2026-09-09 추가. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
+
+       roslaunch autonomous_driving autonomous_driving.launch intersection:=true
+
+       신호등 체인(traffic_light)과 달리 카메라/YOLO 가 필요 없다 - odom 만으로
+       config/stopline_table.csv 의 교차로 5개(우회전 전용인 550.6m 포함) 접근을
+       감지해서 서행 상한을 건다. 신호 색과 무관하게 항상 동작하므로 traffic_light
+       와 독립된 인자로 뒀다 (신호등 체인 없이도 켤 수 있다).
+
+         odom -> intersection_limit -> /speed_limit/intersection (m/s)
+                                       -> behavior_fsm 이 min() 에 넣는다
+  -->
+  <group if="$(arg intersection)">
+    <node pkg="autonomous_driving" type="intersection_limit.py"
+          name="intersection_limit" output="screen"/>
   </group>
 
   <!-- RViz -->
