@@ -59,6 +59,25 @@ MIN_CLUSTER_HEIGHT_M = 0.3
 LSHAPE_ANGLE_STEP_DEG = 1.0
 LSHAPE_CLOSENESS_EPS_M = 0.05  # 거리 0 나눗셈 방지 + 노이즈 바닥 클립
 
+# ---- 긴 클러스터 곡률 기반 분할 ----
+# 커브 구간 가드레일처럼 길게 이어진 구조물은 물리적으로 계속 연결되어 있어서 DBSCAN이
+# 전체를 하나의 클러스터로 묶어버림. 그 위에 OBB(사각형) 하나를 맞추면 휘어진 정도만큼
+# 폭이 실제보다 부풀려진 박스가 나와서 주행경로를 불필요하게 막는 문제가 실측 확인됨
+# (2026-09-24). 무조건 일정 길이로 자르지 않고, Ramer-Douglas-Peucker 방식으로 "양 끝을
+# 잇는 직선에서 가장 멀리 벗어난 점"을 찾아 그 벗어난 정도(≈곡률)가 기준을 넘을 때만
+# 재귀적으로 분할 - 곧은 구조물(똑바른 가드레일, 벽, 큰 차량 등)은 안 쪼개지고 그대로 유지됨.
+CURVATURE_SPLIT_MIN_LENGTH_M = 3.0   # 이보다 짧은 클러스터는 분할 검토 대상에서 제외(작은 물체 보호)
+CURVATURE_SPLIT_SAGITTA_M = 0.6      # 양끝 직선 대비 벗어난 거리가 이보다 크면 그 점에서 분할
+                                      # (2026-09-24: 0.3 -> 0.6 - 너무 민감해서 완화했다가, 5.0/1.0까지
+                                      # 널널하게 갔더니 이번엔 너무 안 쪼개져서 3.0/0.6으로 원복)
+
+# 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난 점"으로
+# 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - 분할 여부를 정하기 전에,
+# 기존 L-shape fitting으로 사각형 하나가 이 클러스터를 얼마나 잘 설명하는지부터 확인해서
+# 게이트로 씀. 위 SAGITTA_M(양끝 직선 기준)이랑은 측정 기준 자체가 달라 스케일이 다름 -
+# 실측: 차 모서리 최대편차 0.084m, 커브 가드레일 최대편차 0.330m로 명확히 구분됨.
+CURVATURE_SPLIT_RECT_RESIDUAL_M = 0.2  # 이 이하면 사각형으로 이미 잘 설명됨(=차 등 강체) -> 분할 안 함
+
 
 class LidarNode:
     def __init__(self):
@@ -134,12 +153,13 @@ class LidarNode:
         for label in set(labels):
             if label == -1:
                 continue  # noise
-            cluster_points = obstacle_points[labels == label]
-            cluster = self._describe_cluster(cluster_points)
-            if cluster['height'] < self.min_cluster_height:
-                continue  # 연석 등 낮은 턱 걸러냄
-            clusters.append(cluster)
-            kept_points.append(cluster_points)
+            raw_cluster_points = obstacle_points[labels == label]
+            for cluster_points in self._split_curved_cluster(raw_cluster_points, self.dbscan_min_samples):
+                cluster = self._describe_cluster(cluster_points)
+                if cluster['height'] < self.min_cluster_height:
+                    continue  # 연석 등 낮은 턱 걸러냄
+                clusters.append(cluster)
+                kept_points.append(cluster_points)
 
         filtered_cloud = np.concatenate(kept_points, axis=0) if kept_points else obstacle_points[:0]
         self.filtered_pub.publish(pc2.create_cloud_xyz32(cloud_msg.header, filtered_cloud))
@@ -194,6 +214,91 @@ class LidarNode:
         box.color.r, box.color.g, box.color.b, box.color.a = 1.0, 1.0, 0.0, 0.25
         box.lifetime = rospy.Duration(0.2)
         return box
+
+    @staticmethod
+    def _rdp_split_ranges(points_xy, min_samples):
+        """주축 방향으로 정렬된 (N,2) 배열을 받아, RDP 방식으로 (start, end) 인덱스
+        슬라이스 목록으로 분할. 양 끝을 잇는 직선에서 가장 멀리 벗어난 점의 거리가
+        CURVATURE_SPLIT_SAGITTA_M을 넘으면 그 점에서 재귀적으로 둘로 나눔 - 안 넘으면
+        (직선에 가까우면) 분할 없이 통째로 반환."""
+        n = points_xy.shape[0]
+        if n < 2 * min_samples:
+            return [(0, n)]
+
+        p0, p1 = points_xy[0], points_xy[-1]
+        edge = p1 - p0
+        edge_len = np.linalg.norm(edge)
+        if edge_len < 1e-6:
+            return [(0, n)]
+
+        to_points = points_xy - p0
+        cross = to_points[:, 0] * edge[1] - to_points[:, 1] * edge[0]
+        dist = np.abs(cross) / edge_len
+
+        idx_max = int(np.argmax(dist))
+        # 2026-09-24: 분할 지점 한쪽이 min_samples보다 작아지면(사이드미러/안테나 등 돌출
+        # 노이즈 점 한두 개가 우연히 최대편차로 뽑힌 경우) 실측으로 1~2점짜리 쓰레기
+        # 클러스터가 따로 생기는 문제 확인 - 양쪽 다 최소 점 개수 이상일 때만 분할.
+        if (dist[idx_max] <= CURVATURE_SPLIT_SAGITTA_M or idx_max in (0, n - 1)
+                or idx_max + 1 < min_samples or n - idx_max < min_samples):
+            return [(0, n)]
+
+        left = LidarNode._rdp_split_ranges(points_xy[:idx_max + 1], min_samples)
+        right = [(s + idx_max, e + idx_max)
+                 for s, e in LidarNode._rdp_split_ranges(points_xy[idx_max:], min_samples)]
+        return left + right
+
+    @staticmethod
+    def _rectangle_fit_max_deviation(xy):
+        """이 클러스터 전체에 사각형(L-shape) 하나를 맞췄을 때, 네 변 중 가장 가까운
+        변까지도 가장 많이 벗어난 정도(상위 5% 지점 기준). 차 모서리(L자)처럼 실제로
+        두 개의 곧은 변으로 이루어진 물체는 이 값이 작고(전 구간 실측 평균오차 0.34도
+        수준), 커브 가드레일처럼 사각형 하나로 설명 안 되는 구조물은 이 값이 큼 - 이
+        둘을 구분해서, 차를 커브로 오인해 반토막 내는 걸 방지하기 위한 게이트로 사용.
+        단순 max가 아니라 95퍼센타일을 쓰는 이유: 사이드미러/안테나 같은 실제 돌출부나
+        센서 노이즈 점 한두 개가 껴있어도 그 소수 이상치 때문에 게이트가 뚫리지 않게 함
+        (실측 확인: 그 한두 점 때문에 뒤 분할단계에서 1~2점짜리 유령 클러스터 발생)."""
+        centroid = xy.mean(axis=0)
+        centered = xy - centroid
+        theta = LidarNode._fit_rectangle_angle(centered)
+        cos_a, sin_a = np.cos(theta), np.sin(theta)
+        p1 = centered[:, 0] * cos_a + centered[:, 1] * sin_a
+        p2 = -centered[:, 0] * sin_a + centered[:, 1] * cos_a
+        d1 = np.minimum(p1.max() - p1, p1 - p1.min())
+        d2 = np.minimum(p2.max() - p2, p2 - p2.min())
+        return float(np.percentile(np.minimum(d1, d2), 95))
+
+    @staticmethod
+    def _split_curved_cluster(cluster_points, min_samples):
+        """길고 휘어진 클러스터(커브 구간 가드레일 등)를 곡률 기준으로 여러 조각으로
+        나눔. 짧은 클러스터, 이미 사각형 하나로 잘 설명되는 클러스터(차 모서리 등)는
+        그대로 1개짜리 리스트로 반환됨."""
+        xy = cluster_points[:, :2]
+        extent = float(np.ptp(xy, axis=0).max())
+        if extent < CURVATURE_SPLIT_MIN_LENGTH_M:
+            return [cluster_points]
+
+        # 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난
+        # 점"으로 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - L-shape
+        # fitting(기존 알고리즘)으로 이 클러스터가 사각형 하나에 이미 잘 들어맞으면
+        # (차 모서리처럼 두 곧은 변으로 설명 가능하면) 곡률 분할 자체를 건너뜀.
+        if LidarNode._rectangle_fit_max_deviation(xy) <= CURVATURE_SPLIT_RECT_RESIDUAL_M:
+            return [cluster_points]
+
+        centroid = xy.mean(axis=0)
+        centered = xy - centroid
+        cov = np.cov(centered.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        major_axis = eigvecs[:, np.argmax(eigvals)]
+
+        order = np.argsort(centered @ major_axis)
+        sorted_points = cluster_points[order]
+        sorted_xy = xy[order]
+
+        ranges = LidarNode._rdp_split_ranges(sorted_xy, min_samples)
+        if len(ranges) <= 1:
+            return [cluster_points]
+        return [sorted_points[s:e] for s, e in ranges]
 
     @staticmethod
     def _fit_rectangle_angle(centered):
