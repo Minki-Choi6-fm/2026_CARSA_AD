@@ -6,7 +6,7 @@ import numpy as np
 import rospy
 import message_filters
 from geometry_msgs.msg import Point, Vector3
-from autonomous_driving.msg import (
+from morai_msgs.msg import (
     LidarClusterArray, Detection2DArray, RecognizedObject, RecognizedObjectArray,
 )
 
@@ -47,9 +47,35 @@ class ObjectFusionNode:
         out = RecognizedObjectArray()
         out.header = cluster_msg.header
 
+        objs = []
+        matched_det_idx = []  # 각 obj가 매칭된 detections 인덱스 (안 됐으면 None)
         for cluster in cluster_msg.clusters:
-            out.objects.append(self._recognize(cluster, det_msg.detections))
+            obj, det_idx = self._recognize(cluster, det_msg.detections)
+            objs.append(obj)
+            matched_det_idx.append(det_idx)
 
+        # 2026-08-21: 서로 다른 클러스터 여러 개가 같은 YOLO 박스 안에 투영되면 전부
+        # 같은 클래스로 분류돼버림(예: 근접 시 DBSCAN이 범퍼/차체를 쪼갠 조각들이 전부
+        # 같은 차의 YOLO 박스 안에 들어감) - 트래킹까지 들어가서 같은 차가 ID 두 개로
+        # 갈라지거나 계속 ID가 바뀌는 원인으로 실측 확인됨. 같은 detection에 여러 클러스터가
+        # 매칭되면 포인트 수 제일 많은 것(진짜 본체일 가능성 제일 큼)만 인정하고 나머지는
+        # unknown/정적장애물로 되돌림 - 정적장애물은 어차피 tracking_node.py 대상이 아니라
+        # 트래킹 부작용이 없음.
+        groups = {}
+        for i, di in enumerate(matched_det_idx):
+            if di is not None:
+                groups.setdefault(di, []).append(i)
+        for di, indices in groups.items():
+            if len(indices) > 1:
+                winner = max(indices, key=lambda i: objs[i].num_points)
+                for i in indices:
+                    if i != winner:
+                        objs[i].class_name = UNKNOWN_CLASS
+                        objs[i].confidence = 0.0
+                        objs[i].type = TYPE_STATIC_OBSTACLE
+                        objs[i].unique_id = 0
+
+        out.objects = objs
         self.obj_pub.publish(out)
 
     @staticmethod
@@ -63,30 +89,36 @@ class ObjectFusionNode:
         obj.class_name = UNKNOWN_CLASS
         obj.confidence = 0.0
         obj.type = class_name_to_type(obj.class_name)
+        obj.unique_id = 0
 
         point_lidar = np.array([cluster.center.x, cluster.center.y, cluster.center.z], dtype=np.float32)
         result = calibration.project_point_to_camera(point_lidar)
         if result is None:
-            return obj  # 카메라 뒤쪽 - 매칭 불가, unknown/정적장애물로 유지
+            return obj, None  # 카메라 뒤쪽 - 매칭 불가, unknown/정적장애물로 유지
 
         pixel, _ = result
         u, v = pixel[0], pixel[1]
-        match = ObjectFusionNode._best_match(u, v, detections)
-        if match is not None:
+        match_idx = ObjectFusionNode._best_match_idx(u, v, detections)
+        if match_idx is not None:
+            match = detections[match_idx]
             obj.class_name = match.class_name
             obj.confidence = match.confidence
             obj.type = class_name_to_type(obj.class_name)
-        return obj
+            # 2026-09-15: ID를 여기서(카메라 ByteTrack 기준) 확정해서 넘김 - tracking_node가
+            # 더 이상 프레임 간 위치 매칭으로 ID를 새로 만들지 않고 이 값을 그대로 씀.
+            if match.track_id >= 0:
+                obj.unique_id = match.track_id
+        return obj, match_idx
 
     @staticmethod
-    def _best_match(u, v, detections):
-        """투영된 픽셀(u,v)을 포함하는 bbox들 중 확신도 가장 높은 것 선택."""
-        best, best_conf = None, -1.0
-        for det in detections:
+    def _best_match_idx(u, v, detections):
+        """투영된 픽셀(u,v)을 포함하는 bbox들 중 확신도 가장 높은 것의 인덱스 선택."""
+        best_idx, best_conf = None, -1.0
+        for i, det in enumerate(detections):
             if det.bbox_x1 <= u <= det.bbox_x2 and det.bbox_y1 <= v <= det.bbox_y2:
                 if det.confidence > best_conf:
-                    best, best_conf = det, det.confidence
-        return best
+                    best_idx, best_conf = i, det.confidence
+        return best_idx
 
 
 def main():

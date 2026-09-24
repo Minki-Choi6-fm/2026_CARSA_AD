@@ -9,7 +9,7 @@ import rospy
 import tf2_ros
 import tf2_geometry_msgs  # noqa: F401 - PointStamped용 do_transform_point 등록
 from geometry_msgs.msg import PointStamped
-from autonomous_driving.msg import RecognizedObjectArray
+from morai_msgs.msg import RecognizedObjectArray
 
 TARGET_FRAME = 'odom'
 TF_TIMEOUT_SEC = 0.1
@@ -37,9 +37,14 @@ class GlobalTransformNode:
         if not msg.objects:
             return
 
+        # 메시지 타임스탬프(라이다->클러스터링->융합 지나며 지연됨) 기준으로 조회하면
+        # tf 버퍼에 그 시점 데이터가 아직/이미 없어서 계속 실패함(2026-08-14 실측 확인 -
+        # tf 자체는 정상인데 이 타이밍 문제로 global_transform_node가 아예 발행을 못 함).
+        # odom이 30Hz로 충분히 빠르게 갱신되니 "최신 tf"를 써도 오차가 무시할 수준이라
+        # rospy.Time(0)(최신)으로 조회.
         try:
             tf = self.tf_buffer.lookup_transform(
-                TARGET_FRAME, msg.header.frame_id, msg.header.stamp,
+                TARGET_FRAME, msg.header.frame_id, rospy.Time(0),
                 rospy.Duration(TF_TIMEOUT_SEC))
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
                 tf2_ros.ExtrapolationException) as e:

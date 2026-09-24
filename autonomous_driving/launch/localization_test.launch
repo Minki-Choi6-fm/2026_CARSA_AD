@@ -3,9 +3,9 @@
   <!-- ============================================================
        localization_test.launch
          위치추정 파이프라인만 따로 켜서 /odom이 잘 나오는지 테스트할 때 쓰는
-         launch. vehicle_control/lane_detection_node/경로기록(waypoint_recorder_node)
-         전부 빼고, GPS/IMU 전처리 + navsat_transform_node + ekf_localization_node만
-         띄움 - /odom 발행까지만 확인하는 용도.
+         launch. vehicle_control/lane_detection_node 전부 빼고, GPS/IMU 전처리 +
+         navsat_transform_node + ekf_localization_node만 띄움 - /odom 발행까지만
+         확인하는 용도.
 
          localization_node의 waypoint_csv는 존재하지 않는 경로를 기본값으로 줘서
          (경로 로드 실패해도 안 죽고 GPS/IMU 전처리+/odom은 계속 돌아감) 경로추종
@@ -24,25 +24,56 @@
   <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_gps"
         args="0 0 0 0 0 0 base_link gps"/>
 
+  <!-- !!! 2026-09-14 추가 !!! perception.launch가 base_link->lidar tf를 요구하는데
+       (global_transform_node가 lidar->base_link->odom 경로로 조회함) 이 launch엔
+       원래 없어서, "localization_test.launch + perception.launch" 조합으로 띄우면
+       lidar 프레임 자체가 없다는 경고가 계속 뜸(실측 확인됨). autonomous_driving.launch
+       것과 동일 값(x=1.4, z=1.23 - MORAI 센서 설정과 일치해야 함, 2026-08-26 기준)으로
+       추가해서 이 launch만으로도 perception 테스트가 되게 함. -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="base_link_to_lidar"
+        args="1.4 0 1.23 0 0 0 base_link lidar"/>
+
+  <!-- !!! 2026-09-09 재설계 !!! ekf_localization_node의 출력을 더 이상 최종 /odom으로
+       안 씀(위치를 속도적분으로 만드는 방식이 급가감속 스파이크의 원인이었음 -
+       localization_node.cpp 상단 주석 참고). /odom/ekf_internal로 내부용 remap하고,
+       localization_node 안의 OdomBlender가 이걸(자세/속도만) + /odometry/gps(위치) +
+       /localization/gps_shadow(음영구간 신호)를 합쳐서 최종 /odom을 낸다.
+       navsat_transform_node도 안테나 오프셋 보정용 tf 조회 대상을 ekf_internal로 -
+       최종 /odom을 보게 하면 OdomBlender가 /odometry/gps를 기다리는 순환참조가 생김
+       (오프셋 자체는 0이라 어느 쪽을 봐도 계산값은 같음, 순환만 피하려는 목적). -->
   <node pkg="robot_localization" type="navsat_transform_node" name="navsat_transform_node" output="screen">
     <rosparam command="load" file="$(find autonomous_driving)/config/navsat_transform.yaml"/>
     <remap from="imu/data" to="/imu/ekf"/>
     <remap from="gps/fix" to="/gps/fix"/>
-    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/filtered" to="/odom/ekf_internal"/>
     <remap from="odometry/gps" to="/odometry/gps"/>
   </node>
 
   <node pkg="robot_localization" type="ekf_localization_node" name="ekf_localization_node" output="screen">
     <rosparam command="load" file="$(find autonomous_driving)/config/ekf.yaml"/>
-    <remap from="odometry/filtered" to="/odom"/>
+    <remap from="odometry/filtered" to="/odom/ekf_internal"/>
   </node>
 
   <node pkg="autonomous_driving" type="localization_node" name="localization_node" output="screen">
     <!-- GPS/IMU/속도계 노이즈 (실측 기반 고정값). 예전의 adaptive_noise(온라인
          노이즈 추정)는 코너링을 노이즈로 오인하는 문제로 폐기, 코드에서도 삭제됨 -->
-    <param name="gps/horizontal_std"        value="0.62"/>
+    <!-- !!! 2026-09-09 갱신 !!! 0.62 -> 0.08. /odometry/gps(스무딩 전 GPS 원본)를
+         diag_localization_error.py로 76초 조용한 구간(급가감속/음영구간 없음) 실측:
+         평균오차 0.109m, 중앙값 0.086m. 2D 등방 가우시안이면 반경오차는 레일리분포를
+         따르므로 표준편차 σ ≈ 평균/1.2533 ≈ 0.087m, σ ≈ 중앙값/1.1774 ≈ 0.073m -
+         중간값으로 0.08 채택. 예전 0.62는 다른 시점/조건에 잰 값이라 지금(대회가
+         노이즈 추가 안 하기로 한 이후)엔 7배 이상 과장돼있었음 - 위치 계산 자체엔
+         영향 없었지만(GPS를 직접 반영해서 씀, 이 값은 안 거침) /odom의 covariance
+         (Planning이 보수 주행 판단에 참고)가 부정확하게 과대평가되고 있었음.
+         ⚠️ 이 값은 이 PC/이 시점 실측치라 실제 대회장 환경에서 재확인 필요. -->
+    <param name="gps/horizontal_std"        value="0.08"/>
     <param name="gps/vertical_std"          value="1.0"/>
-    <param name="gps/adaptive_noise"        value="true"/>
+    <param name="gps/adaptive_noise"        value="false"/>  <!-- 2026-09-08: 급가속/제동시 expected_dist(등속가정)가
+         깨져서 GPS를 잘못 의심하는 문제 확인 -> 끔. 노이즈 안 건다는 대회 발표도 나왔으니
+         고정값(실측 0.62m)만으로 충분. 문제면 여기 되돌리면 됨. -->
+    <!-- !!! 2026-09-09 주석 정정 !!! 아래 주석은 낡음 - 그때는 IMU 종가속도 fusion이
+         꺼져있어서 정말 무관했는데, 이후 ekf.yaml에서 그걸 재활성화하면서 imu/adaptive_noise가
+         실제로 accel_var 계산에 쓰이게 됨. 검증 없이 true 유지 중 - 문제 생기면 false로. -->
     <param name="gps/window_size"           value="15"/>
     <param name="gps/min_std"               value="0.02"/>
     <param name="gps/max_reasonable_std"    value="5.0"/>
@@ -66,6 +97,12 @@
     <param name="imu/max_accel_std"         value="2.0"/>
 
     <param name="speed/speed_std"           value="0.2"/>
+
+    <!-- OdomBlender(최종 /odom 발행) 파라미터 - 2026-09-09 추가 -->
+    <param name="odom/blend_duration"              value="1.5"/>  <!-- 음영구간 복귀시 GPS로 수렴하는 시간[s] -->
+    <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>  <!-- 음영구간 경과시간^2 비례 분산 증가율 -->
+    <param name="odom/cross_track_clamp"           value="2.5"/>   <!-- 음영구간 횡방향 적분값 클램프[m] - 차선폭 정도 -->
+    <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
 
     <!-- 일부러 존재하지 않는 경로 - 로드 실패해도 GPS/IMU 전처리+/odom은
          계속 돌아감. 경로추종 계산만 비활성 상태로 대기(이 launch 목적엔 불필요). -->

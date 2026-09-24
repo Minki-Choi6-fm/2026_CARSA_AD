@@ -49,9 +49,9 @@ find_package(catkin REQUIRED COMPONENTS
    SyncModeAddObject.msg
    SyncModeInfo.msg
    WaitForTickResponse.msg
-   SyncModeCmd.msg   
+   SyncModeCmd.msg
    SyncModeRemoveObject.msg
-   SyncModeCmdResponse.msg  
+   SyncModeCmdResponse.msg
    WaitForTick.msg
    MapSpec.msg
    MapSpecIndex.msg
@@ -88,7 +88,7 @@ find_package(catkin REQUIRED COMPONENTS
    Obstacles.msg
    Transforms.msg
    GVDirectCmd.msg
-   GVStateCmd.msg      
+   GVStateCmd.msg
    TOF.msg
    RobotOutput.msg
    WheelControl.msg
@@ -100,6 +100,21 @@ find_package(catkin REQUIRED COMPONENTS
    ShipState.msg
    ShipCtrlCmd.msg
    ManipulatorControl.msg
+   # ---- autonomous_driving 팀 자체 인지 메시지 (2026-09-05 이관) ----
+   # 원래 autonomous_driving/msg/ 에 있었다. MORAI 공식 메시지는 아니고 이 팀의
+   # perception 파이프라인 내부 인터페이스지만, "우리 메시지끼리 모아둔다"는
+   # 방침에 따라 여기로 옮겼다.
+   Detection2D.msg          # camera_detection_node(YOLO) 2D 탐지 결과 하나
+   Detection2DArray.msg     # camera_detection_node -> 카메라 융합 노드 인터페이스
+   LidarCluster.msg         # lidar_node 클러스터링 결과 하나
+   LidarClusterArray.msg    # lidar_node -> 카메라 융합 노드 인터페이스
+   RecognizedObject.msg     # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
+   RecognizedObjectArray.msg
+   # ---- 차선인지 파이프라인 (yeonsoo 브랜치에서 이식) ----
+   # 원래 autonomous_driving/msg/ 에 있었다. 위와 같은 이유로 여기로 옮겨서 추가.
+   LanePixels.msg           # lane_binarize -> lane_lines_publisher 픽셀 좌표 인터페이스
+   LaneLine.msg             # 좌/우 차선 하나(3차 다항식 피팅 결과)
+   LaneLineArray.msg        # lane_lines_publisher 최종 발행 (Planning 팀 스펙)
  )
 
  add_service_files(
@@ -133,9 +148,8 @@ find_package(catkin REQUIRED COMPONENTS
  )
 
 catkin_package(
-  CATKIN_DEPENDS 
+  CATKIN_DEPENDS
   std_msgs
   geometry_msgs
   message_runtime
 )
-
