@@ -11,6 +11,7 @@
 #include <ros/ros.h>
 #include <nav_msgs/Path.h>
 #include <nav_msgs/Odometry.h>
+#include <std_msgs/Bool.h>
 #include <std_msgs/Float64.h>
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <morai_msgs/ObjectStatusList.h>
@@ -54,6 +55,7 @@ public:
     pnh.param("distance_threshold", params_.distance_threshold, params_.distance_threshold);
     pnh.param("lookahead", params_.lookahead, params_.lookahead);
     pnh.param("lat_accel_limit", params_.lat_accel_limit, params_.lat_accel_limit);
+    pnh.param("curve_limit_in_free_zone", curve_limit_in_free_zone_, false);
     pnh.param("brake_accel", params_.brake_accel, params_.brake_accel);
     pnh.param("curve_baseline", params_.curve_baseline, params_.curve_baseline);
     pnh.param("curve_min_speed", params_.curve_min_speed, params_.curve_min_speed);
@@ -71,6 +73,7 @@ public:
     sub_lattice_ = nh.subscribe("/lattice_path", 1, &AccPlanner::latticeCb, this);
     sub_ego_ = nh.subscribe("/ego_status", 1, &AccPlanner::egoCb, this);
     sub_odom_ = nh.subscribe("/odom", 1, &AccPlanner::odomCb, this);
+    sub_free_ = nh.subscribe("/zone/unlimited", 1, &AccPlanner::freeCb, this);
     sub_obj_ = nh.subscribe("/Object_topic", 1, &AccPlanner::objCb, this);
     // 발행 토픽. behavior_fsm 이 종방향 단일 권한을 가지므로 기본값은 제약 토픽이다.
     //
@@ -94,6 +97,11 @@ private:
   ros::Timer timer_;
 
   nav_msgs::Path local_path_, lattice_path_;
+  bool curve_limit_in_free_zone_ = false;   // false 면 속도 제한 없는 구간(고속도로)에서 곡률 제한을 안 건다
+  bool in_free_zone_ = false;
+  ros::Time free_zone_stamp_;
+  ros::Subscriber sub_free_;
+  void freeCb(const std_msgs::Bool::ConstPtr &m) { in_free_zone_ = m->data; free_zone_stamp_ = ros::Time::now(); }
   morai_msgs::EgoVehicleStatus ego_;
   morai_msgs::ObjectStatusList objs_;
   ros::Time lattice_stamp_;
@@ -279,7 +287,22 @@ private:
 
     // 곡률 제한을 함께 반영한다. /target_velocity 가 종방향의 단일 권한이므로
     // 크루즈·앞차추종·곡률(나중엔 behavior 까지)을 여기서 모두 합쳐 최종값 하나로 낸다.
-    double curve_limit = acc::curvatureSpeedLimit(path, params_);
+    // 곡률 제한은 "기준경로(/local_path)" 로 잰다. lattice 가 매 틱 새로 그리는 회피/합류 경로나
+    // 차선 융합이 만든 경로로 재면 그 경로의 흔들림이 그대로 속도 제한이 된다(2026-10-01 실주행:
+    // 빈 고속도로에서 "[acc] curve limit 27.78 -> 14.85 m/s" 가 틱마다 53~97km/h 로 요동쳐
+    // 팬텀 브레이킹이 됐다. 그 순간 앞차 계산 결과는 크루즈 그대로였다). 합류/회피 기동의 횡가속은
+    // lattice 가 후보를 만들 때 이미 예산(0.3G)으로 설계하고, 미션 구간은 avoid 제약이 따로 건다.
+    // 앞차(selectLead) 판정은 위의 followPath(lattice 경로 우선)를 그대로 쓴다 - 그쪽은 통로를 본다.
+    std::vector<acc::Vec2> ref_path;
+    for (const auto &ps : local_path_.poses)
+      ref_path.push_back({ps.pose.position.x, ps.pose.position.y});
+    // 제한 없는 구간(고속도로) 안에서는 곡률 제한을 안 건다 (2026-10-01 랩타임 우선): 합류 병목의
+    // 전역경로 S자가 실제로는 급하지 않은데 37km/h 까지 깎았다. 노드가 끊기면(1초) 평소대로 건다.
+    const bool free_zone = !curve_limit_in_free_zone_ && in_free_zone_ &&
+                           !free_zone_stamp_.isZero() &&
+                           (ros::Time::now() - free_zone_stamp_).toSec() < 1.0;
+    double curve_limit = free_zone ? params_.max_speed
+                                   : acc::curvatureSpeedLimit(ref_path.size() > 2 ? ref_path : path, params_);
     if (curve_limit < target)
     {
       ROS_INFO_THROTTLE(2.0, "[acc] curve limit: %.2f -> %.2f m/s (%.1f km/h)",

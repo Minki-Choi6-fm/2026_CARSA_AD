@@ -201,6 +201,22 @@ Visualization Manager:
         objects: true
       Queue Size: 100
       Value: true
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Marker Topic: /lane_fusion/markers
+      Name: LaneFusion
+      Namespaces:
+        {}
+      Queue Size: 100
+      Value: true
+    - Class: rviz/MarkerArray
+      Enabled: true
+      Marker Topic: /interrupt/markers
+      Name: Interrupt
+      Namespaces:
+        {}
+      Queue Size: 100
+      Value: true
     - Class: rviz/Image
       Enabled: false
       Image Topic: /camera1/detections

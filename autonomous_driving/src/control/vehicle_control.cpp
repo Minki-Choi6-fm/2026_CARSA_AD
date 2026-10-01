@@ -115,6 +115,12 @@ public:
 
         pnh_.param<double>("profile_max_accel", profile_max_accel_, 1.5);
 
+        // 곡률 프로파일(원래 전역경로 기준 정지 속도표)을 쓸지. false 면 FSM 목표(/target_velocity)만
+        // 따른다 (2026-10-01 랩타임 우선). 전역경로의 S자/지터가 실제 주행경로와 무관하게 속도를
+        // 깎아서 고속도로 합류 구간에서 팬텀 감속이 났다. 곡률 감속은 acc_planner 가 한다.
+        // FSM 이 끊기면(0.5초) 안전하게 이 프로파일로 폴백한다.
+        pnh_.param<bool>("use_curvature_profile", use_curvature_profile_, true);
+
         // ====================================================================
         // 3. Pure Pursuit Parameters
         // ====================================================================
@@ -161,6 +167,19 @@ public:
 
         pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 3.5);
 
+        // 속도 비례 룩어헤드 (2026-10-01). 직진 16m 고정이면 100km/h 에서 0.58초 앞밖에 안 봐서
+        // 차선 변경 같은 횡이동 구간에서 조향이 뒤늦게 따라붙었다. 구간별 기본 거리를 하한으로 두고
+        // 속도 x 계수 만큼 늘린다(상한 있음). 급커브(SHARP)는 늘리지 않는다.
+        pnh_.param<double>("lookahead/speed_gain_straight", ld_gain_straight_, 0.9);   // [s]
+        pnh_.param<double>("lookahead/straight_max", ld_straight_max_, 35.0);          // [m]
+        pnh_.param<double>("lookahead/speed_gain_curve", ld_gain_curve_, 0.5);         // [s]
+        pnh_.param<double>("lookahead/curve_max", ld_curve_max_, 20.0);                // [m]
+        // 직진/커브 판정 곡률 임계를 속도에 따라 키운다. 고속 차선 변경 곡선의 곡률(약 0.01)이 임계에
+        // 걸려 룩어헤드가 8.75m 로 줄어드는 것을 막는다. v_lo 이하 x1, v_hi 이상 x boost.
+        pnh_.param<double>("lookahead/kappa_speed_boost", kappa_speed_boost_, 2.0);
+        pnh_.param<double>("lookahead/kappa_boost_v_lo", kappa_boost_v_lo_, 10.0);     // [m/s]
+        pnh_.param<double>("lookahead/kappa_boost_v_hi", kappa_boost_v_hi_, 20.0);     // [m/s]
+
         pnh_.param<double>("lookahead/rate_up", lookahead_rate_up_, 2.5); // Ld 증가 최대 속도 [m/s]
 
         pnh_.param<double>("lookahead/rate_down", lookahead_rate_down_, 6); // Ld 감소 최대 속도 [m/s]
@@ -181,6 +200,12 @@ public:
         pnh_.param<double>("pid/kd", kd_, 0.03);
 
         pnh_.param<double>("pid/integral_limit", integral_limit_, 5.0);
+
+        // 적분 와인드업 억제: 가속 구간에서 쌓인 적분이 목표 도달 후에도 남아
+        // 60 km/h 위로 밀어 올리는 오버슈트 방지.
+        pnh_.param<double>("pid/integral_band_mps", integral_band_mps_, 0.8);
+
+        pnh_.param<double>("pid/integral_unwind_gain", integral_unwind_gain_, 5.0);
 
         // ====================================================================
         // 5. Control Rate
@@ -420,6 +445,7 @@ private:
     double max_lateral_accel_;
     double min_speed_kph_;
     double profile_max_decel_;
+    bool use_curvature_profile_ = true;
     double profile_max_accel_;
 
     // ========================================================================
@@ -430,6 +456,8 @@ private:
 
     // Curvature-based Adaptive Look-ahead Parameters
     double straight_kappa_threshold_;
+    double ld_gain_straight_ = 0.9, ld_straight_max_ = 35.0, ld_gain_curve_ = 0.5, ld_curve_max_ = 20.0;
+    double kappa_speed_boost_ = 2.0, kappa_boost_v_lo_ = 10.0, kappa_boost_v_hi_ = 20.0;
     double sharp_kappa_threshold_;
 
     // Hysteresis 폭
@@ -465,6 +493,8 @@ private:
     double kd_;
 
     double integral_limit_;
+    double integral_band_mps_;
+    double integral_unwind_gain_;
 
     double integral_error_;
     double prev_speed_error_;
@@ -1073,16 +1103,23 @@ private:
         // 1. Hysteresis Threshold
         // ========================================================================
 
+        // 속도에 따라 커진 직진/커브 임계 (kappa_speed_boost 참고)
+        const double boost_t = std::max(0.0, std::min(1.0,
+            (current_speed_ - kappa_boost_v_lo_) /
+                std::max(1e-6, kappa_boost_v_hi_ - kappa_boost_v_lo_)));
+        const double straight_thr =
+            straight_kappa_threshold_ * (1.0 + boost_t * (kappa_speed_boost_ - 1.0));
+
         // STRAIGHT -> CURVE
         const double straight_to_curve_threshold =
-            straight_kappa_threshold_ +
+            straight_thr +
             straight_kappa_hysteresis_;
 
         // CURVE -> STRAIGHT 판단용
         const double curve_to_straight_threshold =
             std::max(
                 0.0,
-                straight_kappa_threshold_ -
+                straight_thr -
                     straight_kappa_hysteresis_);
 
         // CURVE -> SHARP
@@ -1500,7 +1537,17 @@ private:
         // Integral
         // --------------------------------------------------------------------
 
-        integral_error_ += speed_error * control_period_;
+        // 목표에서 멀리 떨어진 가속/감속 구간(|e| > band)에서는 적분하지 않고,
+        // 목표 위로 넘어간(e<0) 상태에서 적분이 양수면 빠르게 풀어준다.
+        if (speed_error < 0.0 && integral_error_ > 0.0)
+        {
+            integral_error_ += speed_error * control_period_ * integral_unwind_gain_;
+            integral_error_ = std::max(integral_error_, 0.0);
+        }
+        else if (std::fabs(speed_error) <= integral_band_mps_)
+        {
+            integral_error_ += speed_error * control_period_;
+        }
 
         integral_error_ = clampValue(integral_error_, -integral_limit_, integral_limit_);
 
@@ -1626,11 +1673,25 @@ private:
         // 2-1. Curvature-based Target Look-ahead
         // ====================================================================
 
-        const double target_lookahead =
+        double target_lookahead =
             updateLookaheadFromCurvature(
                 tracking_path,
                 nearest_idx,
                 preview_max_kappa);
+
+        // 속도 비례: 구간별 기본 거리가 하한, 속도 x 계수가 더 크면 그만큼(상한까지) 더 멀리 본다.
+        if (lookahead_region_ == LOOKAHEAD_STRAIGHT)
+        {
+            target_lookahead = std::max(
+                target_lookahead,
+                std::min(ld_straight_max_, ld_gain_straight_ * current_speed_));
+        }
+        else if (lookahead_region_ == LOOKAHEAD_CURVE)
+        {
+            target_lookahead = std::max(
+                target_lookahead,
+                std::min(ld_curve_max_, ld_gain_curve_ * current_speed_));
+        }
 
         // ====================================================================
         // 2-2. Look-ahead Rate Limiter
@@ -1781,7 +1842,9 @@ private:
 
         if (target_velocity_fresh)
         {
-            target_speed = std::min(curvature_speed_mps, target_velocity_mps_);
+            target_speed = use_curvature_profile_
+                               ? std::min(curvature_speed_mps, target_velocity_mps_)
+                               : target_velocity_mps_;
         }
 
         // --------------------------------------------------------------------

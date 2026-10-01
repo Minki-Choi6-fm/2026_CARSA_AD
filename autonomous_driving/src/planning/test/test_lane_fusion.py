@@ -110,11 +110,23 @@ def main():
     # --- stitch_path ------------------------------------------------------------
     near_pts = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0)]
     far_pts = [(2.0, 0.0), (6.0, 0.0), (10.0, 0.0), (15.0, 0.0), (20.0, 0.0)]
-    stitched = stitch_path(near_pts, far_pts, min_gap=1.0)
+    stitched = stitch_path(near_pts, far_pts, min_gap=1.0, blend_m=0.0)
     ok &= check('near 뒤에 far의 뒷부분만 붙는다(되돌아가는 점 없음)',
                 stitched == near_pts + [(15.0, 0.0), (20.0, 0.0)])
     ok &= check('near가 비어있으면 far 그대로', stitch_path([], far_pts) == far_pts)
     ok &= check('far가 비어있으면 near 그대로', stitch_path(near_pts, []) == near_pts)
+
+    # 이음매 연속성: 차선 중앙이 전역경로보다 3.7m 옆이면 꼬리가 그 어긋남을 이어받아
+    # 서서히 줄어든다(점프 없음).
+    near2 = [(0.0, 3.7), (10.0, 3.7), (20.0, 3.7)]
+    far2 = [(float(x), 0.0) for x in range(0, 101, 2)]
+    st2 = stitch_path(near2, far2, min_gap=1.0, blend_m=30.0)
+    seam = st2[len(near2)]
+    ok &= check('이음매 첫 꼬리점이 near 끝에서 안 튄다(횡 < 0.5m)', abs(seam[1] - 3.7) < 0.5)
+    ok &= check('blend 길이 뒤에는 전역경로로 복귀', abs(st2[-1][1]) < 1e-9)
+    max_step = max(abs(st2[i + 1][1] - st2[i][1]) for i in range(len(st2) - 1))
+    ok &= check('경로 전체에서 횡 점프 없음(점간 횡변화 < 0.5m)', max_step < 0.5)
+    ok &= check('blend_m=0 이면 예전처럼 그냥 이음', stitch_path(near2, far2, blend_m=0.0)[len(near2)][1] == 0.0)
 
     # --- build_corrected_path --------------------------------------------------
     local_path = [(0.0, 0.0), (10.0, 0.0), (30.0, 0.0), (60.0, 0.0)]

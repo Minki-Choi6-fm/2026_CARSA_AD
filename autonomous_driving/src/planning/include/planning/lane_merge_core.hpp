@@ -46,10 +46,29 @@ struct MergeParams {
   // 이동하지 않는다. 뒤쪽을 더 길게 잡는 건 뒤에서 빠르게 다가오는 차가 제일 위험해서다.
   double unknown_behind = 30.0; // [m]
   double unknown_ahead  = 12.0; // [m]
-  double brake_accel   = 2.0;   // [m/s^2] 마감 감속에 쓰는 감속도
-  double deadline_margin = 5.0; // [m] 차로 끝 앞 여유
+  // 마감(차로 끝) 상한은 이제 "합류가 막혀 있는 동안의 비상 제동" 용이다 (2026-10-01).
+  // 합류가 가능하면 이 상한을 안 건다(lattice). 그래서 감속도를 크게 잡아 끝에 거의 다 가서야 걸린다.
+  double brake_accel   = 4.5;   // [m/s^2] 마감 감속에 쓰는 감속도
+  double deadline_margin = 3.0; // [m] 차로 끝 앞 여유
+  // 마감 margin 안에서 이 속도까지는 허용한다 [m/s]. 기본 0 = margin 에서 완전 정지.
+  // (옆 차로로 갈 수 있을 때는 lattice 가 이 상한 자체를 풀어서 가속하므로 여기서 기게 하지 않는다.)
+  double creep_speed   = 0.0;
+  double stop_dist     = 1.0;   // [m] 차로 끝까지 이만큼 남으면 기지 않고 선다
   double lookahead     = 20.0;  // [m] 목표 오프셋을 읽을 앞쪽 지점 (후보경로가 그 값을 유지)
   double bus_margin    = 1.5;   // [m] 버스전용차로 경계까지 남겨야 할 최소 여유
+
+  // --- 시간 기반 양보 판단 (yieldSpeed) ---
+  double v_cap          = 27.8; // [m/s] 후보 속도 상한 (고속도로 최고속도)
+  double v_step         = 2.0;  // [m/s] 후보 속도 간격
+  double a_go           = 2.0;  // [m/s^2] 가속 가정
+  double a_brake        = 3.0;  // [m/s^2] 감속 가정
+  double horizon        = 6.0;  // [s]
+  double dt             = 0.25; // [s]
+  double ego_half_len   = 2.4;  // [m]
+  double npc_half_len   = 2.2;  // [m]
+  double headway_s      = 0.4;  // [s] 종방향 여유 = gap_base + headway_s * 자차속도
+  double gap_base       = 2.0;  // [m]
+  double min_move_speed = 1.0;  // [m/s] 이보다 낮은 양보속도면 이동하지 않고 현재 차로 유지
 };
 
 // 한 차로(또는 버스전용차로 경계)의 (s, 오프셋) 곡선. 오프셋은 좌측 +.
@@ -148,10 +167,10 @@ const double NO_LIMIT = 1e6;
 inline double deadlineSpeedLimit(bool already_done, double remaining_dist,
                                  const MergeParams& p) {
   if (already_done) return NO_LIMIT;
-  if (remaining_dist <= 0.0) return 0.0;
+  if (remaining_dist <= p.stop_dist) return 0.0;
   const double d = remaining_dist - p.deadline_margin;
-  if (d <= 0.0) return 0.0;
-  return std::sqrt(2.0 * p.brake_accel * d);
+  const double brake = d > 0.0 ? std::sqrt(2.0 * p.brake_accel * d) : 0.0;
+  return std::max(brake, p.creep_speed);
 }
 
 // 옆 차로 물체 한 대의 경로 기준 상태 (s, 횡오프셋 d, 경로방향 속도 v_s[m/s], 반폭).
@@ -187,6 +206,85 @@ inline bool gapAccepted(double target_offset, double s_ego, double v_ego,
     }
   }
   return true;
+}
+
+// 양보 계획: "언제부터 옆으로 움직이고, 그동안 몇 m/s 로 가는가".
+//   wait  : 지금 현재 차로를 유지하며 기다릴 시간 [s]. 0 이면 지금 바로 옆으로 붙는다.
+//   v     : 그 계획에서 가는 속도 [m/s] (후보 속도 상한 이내).
+//   found : false 면 horizon 안에 안 겹치는 계획이 없다(예: 정지한 차가 옆 차로를 막고 있다).
+struct YieldPlan {
+  double v = 0.0;
+  double wait = 0.0;
+  bool found = true;
+};
+
+// 말씀 그대로의 동작이 이 탐색 하나에서 나온다.
+//  - 내가 더 빠르고 옆에 차가 있으면: 속도를 유지한 채 그 차 앞으로 바로 들어가는 계획(wait=0,
+//    높은 v)이 안 겹친다 -> 속도 그대로 앞으로 들어간다.
+//  - 상대가 더 빠르거나 바로 옆에 같은 속도로 있으면: 지금 붙는 계획은 겹친다. 속도를 줄이고 몇 초
+//    기다렸다가 그 차 뒤로 붙는 계획(wait>0, 낮은 v)만 안 겹친다 -> 줄여서 보내고 뒤로 들어간다.
+// wait 가 가장 작은 계획을 먼저 고르고(되도록 빨리 들어간다), 그 안에서 v 가 가장 큰 것을 고른다.
+//
+// 횡이동은 시간이 아니라 "기다린 뒤 간 거리"에 비례한다(서 있으면 옆으로 안 간다): 전이 길이
+// L = max(v_ego * merge_time, 15m) 동안 smoothstep 으로 d_from -> d_to.
+// 속도를 모르는 물체(라이다만 잡힌 차)는 자차와 같은 속도로 움직이는 것으로 본다.
+// 목표 차로에 물체가 없으면 (v_cap, wait 0).
+inline YieldPlan yieldPlan(double d_from, double d_to, double s_ego, double v_ego,
+                           const std::vector<NpcState>& npcs, const MergeParams& p) {
+  YieldPlan plan;
+  plan.v = p.v_cap;
+  const double L = std::max(v_ego * p.merge_time, 15.0);
+  const int steps = static_cast<int>(p.horizon / p.dt) + 1;
+  const double lat_sep = p.ego_half_w + p.lat_margin;
+
+  // 목표 차로에 있는 물체만 본다 (같은 차로 뒤에서 오는 차까지 보면 항상 막힌다).
+  std::vector<NpcState> target;
+  for (const auto& n : npcs)
+    if (std::fabs(n.d - d_to) <= lat_sep + n.half_w) target.push_back(n);
+  if (target.empty()) return plan;
+
+  auto traveled = [&](double v_c, double t) {
+    if (v_c >= v_ego) {
+      const double t_acc = (v_c - v_ego) / p.a_go;
+      if (t <= t_acc) return v_ego * t + 0.5 * p.a_go * t * t;
+      return v_ego * t_acc + 0.5 * p.a_go * t_acc * t_acc + v_c * (t - t_acc);
+    }
+    const double t_dec = (v_ego - v_c) / p.a_brake;
+    if (t <= t_dec) return v_ego * t - 0.5 * p.a_brake * t * t;
+    return v_ego * t_dec - 0.5 * p.a_brake * t_dec * t_dec + v_c * (t - t_dec);
+  };
+
+  auto feasible = [&](double v_c, double wait) {
+    const double trav_wait = traveled(v_c, wait);
+    for (int k = 0; k < steps; ++k) {
+      const double t = k * p.dt;
+      const double trav = traveled(v_c, t);
+      const double u = t < wait ? 0.0 : std::min(1.0, (trav - trav_wait) / L);
+      const double d_e = d_from + (d_to - d_from) * (u * u * (3.0 - 2.0 * u));
+      const double s_e = s_ego + trav;
+      const double gap_need = p.ego_half_len + p.npc_half_len + p.gap_base +
+                              p.headway_s * std::max(v_c, v_ego);
+      for (const auto& n : target) {
+        if (std::fabs(n.d - d_e) >= lat_sep + n.half_w) continue;   // 아직 옆 차로에 안 들어갔다
+        const double v_n = n.speed_known ? n.v_s : v_ego;
+        const double s_n = n.s + v_n * t;
+        if (std::fabs(s_n - s_e) < gap_need) return false;
+      }
+    }
+    return true;
+  };
+
+  for (double wait = 0.0; wait <= p.horizon * 0.5 + 1e-9; wait += 1.0)
+    for (double v = p.v_cap; v > 0.0; v -= p.v_step)
+      if (feasible(v, wait)) {
+        plan.v = v;
+        plan.wait = wait;
+        return plan;
+      }
+  plan.found = false;
+  plan.v = 0.0;
+  plan.wait = p.horizon;
+  return plan;
 }
 
 }  // namespace lane_merge

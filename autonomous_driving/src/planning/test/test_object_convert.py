@@ -15,7 +15,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from morai_msgs.msg import RecognizedObject, RecognizedObjectArray
-from lib.object_convert import (MAX_STATIC_LENGTH_M, MAX_STATIC_WIDTH_M,
+from lib.object_convert import (MAX_STATIC_LENGTH_M, MAX_STATIC_WIDTH_M, fused_heading,
                                 empty_object_status_list, is_plausible_static,
                                 to_object_status_list)
 
@@ -181,6 +181,25 @@ def main():
     # 20) 임계값 자체를 못 박아둔다 (팀 tracking_node.py 와 같은 값이어야 한다)
     ok &= check('임계 6.5 / 2.8',
                 MAX_STATIC_LENGTH_M == 6.5 and MAX_STATIC_WIDTH_M == 2.8)
+
+    # NPC 방향: 빠르면 속도 방향, 느리면 박스 방향, 박스가 180도 뒤집혀도 속도 쪽으로
+    d = math.degrees
+    ok &= check('고속 NPC: 박스 방향이 엉망(70도)이어도 속도 방향(0도)을 쓴다',
+                abs(d(fused_heading(math.radians(70), 10.0, 0.0))) < 1e-6)
+    ok &= check('고속 NPC: 박스가 180도 뒤집혀 있어도 속도 방향',
+                abs(d(fused_heading(math.pi, 10.0, 0.0))) < 1e-6)
+    ok &= check('정지/저속(0.5m/s): 박스 방향 그대로',
+                abs(d(fused_heading(math.radians(70), 0.5, 0.0)) - 70.0) < 1e-6)
+    h = d(fused_heading(math.radians(40), 1.5, 0.0))
+    ok &= check('1~2 m/s 사이는 섞는다 (0도와 40도 사이: %.1f)' % h, 0.0 < h < 40.0)
+    o = make_obj(1)
+    o.velocity.x, o.velocity.y, o.yaw = 10.0, 0.0, 1.2
+    ho = to_object_status_list(wrap([o]), None).npc_list[0].heading
+    ok &= check('변환 결과의 NPC heading 이 속도 방향(0도)', abs(ho) < 1e-6)
+    o2 = make_obj(2)
+    o2.velocity.x, o2.velocity.y, o2.yaw = 10.0, 0.0, 1.2
+    ho2 = to_object_status_list(wrap([o2]), None).obstacle_list[0].heading
+    ok &= check('정적 장애물 heading 은 박스 방향 그대로(%.1f도)' % ho2, abs(ho2 - d(1.2)) < 1e-6)
 
     print('')
     print('결과: ' + ('전부 통과' if ok else '실패 있음'))

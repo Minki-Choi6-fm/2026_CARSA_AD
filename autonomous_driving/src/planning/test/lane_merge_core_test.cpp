@@ -117,10 +117,18 @@ TEST(DeadlineSpeedLimit, FarFromDeadlineIsLoose) {
   EXPECT_GT(deadlineSpeedLimit(false, 200.0, p), 20.0);
 }
 
-TEST(DeadlineSpeedLimit, PastDeadlineStops) {
+TEST(DeadlineSpeedLimit, PastLaneEndStops) {
   MergeParams p;
+  EXPECT_NEAR(deadlineSpeedLimit(false, p.deadline_margin, p), 0.0, 1e-9);   // 기본은 margin 에서 정지
   EXPECT_NEAR(deadlineSpeedLimit(false, -1.0, p), 0.0, 1e-9);
-  EXPECT_NEAR(deadlineSpeedLimit(false, p.deadline_margin, p), 0.0, 1e-9);
+  EXPECT_NEAR(deadlineSpeedLimit(false, p.stop_dist, p), 0.0, 1e-9);
+}
+
+TEST(DeadlineSpeedLimit, CreepSpeedAllowsMovingInsideMargin) {
+  MergeParams p;
+  p.creep_speed = 2.5;
+  EXPECT_NEAR(deadlineSpeedLimit(false, p.deadline_margin, p), p.creep_speed, 1e-9);
+  EXPECT_NEAR(deadlineSpeedLimit(false, p.stop_dist + 0.1, p), p.creep_speed, 1e-9);
 }
 
 TEST(DeadlineSpeedLimit, MonotonicallyDecreasesAsDeadlineApproaches) {
@@ -190,4 +198,75 @@ TEST(GapAccepted, UnknownSpeedCarFarBehindAccepted) {
   MergeParams p;
   NpcState n; n.s = 0.0; n.d = 3.5; n.v_s = 0.0; n.speed_known = false;    // 50m 뒤
   EXPECT_TRUE(gapAccepted(3.5, 50.0, 15.0, {n}, p));
+}
+
+
+// --- yieldPlan ---
+
+TEST(YieldPlan, NoNpcsMeansMergeNowAtFullSpeed) {
+  MergeParams p;
+  std::vector<NpcState> npcs;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 20.0, npcs, p);
+  EXPECT_NEAR(r.v, p.v_cap, 1e-9);
+  EXPECT_NEAR(r.wait, 0.0, 1e-9);
+}
+
+TEST(YieldPlan, NpcInOtherLaneIgnored) {
+  MergeParams p;
+  std::vector<NpcState> npcs = {{100.0, 7.0, 20.0}};   // 두 차로 옆
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 20.0, npcs, p);
+  EXPECT_NEAR(r.wait, 0.0, 1e-9);
+  EXPECT_NEAR(r.v, p.v_cap, 1e-9);
+}
+
+TEST(YieldPlan, SlowCarBehindUsFasterWeMergeAheadNowAtSpeed) {
+  // 목표 차로 10m 뒤에 느린 차(15m/s). 우리는 22m/s 라 속도 줄일 필요 없이 바로 앞으로 들어간다.
+  MergeParams p;
+  std::vector<NpcState> npcs = {{90.0, 3.5, 15.0}};
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 22.0, npcs, p);
+  EXPECT_NEAR(r.wait, 0.0, 1e-9);
+  EXPECT_GT(r.v, 21.0);
+}
+
+TEST(YieldPlan, FastCarCatchingUpFromBehindMakesUsWaitAndSlowToGetBehind) {
+  // 15m 뒤에서 30m/s 로 다가오는 차: 지금 붙으면 겹친다. 줄여서 기다렸다가 그 차 뒤로 붙는다.
+  MergeParams p;
+  std::vector<NpcState> npcs = {{85.0, 3.5, 30.0}};
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 22.0, npcs, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_GT(r.wait, 0.0);
+  EXPECT_LT(r.v, 22.0);
+}
+
+TEST(YieldPlan, CarBesideAtSameSpeedMakesUsWaitAndSlowDown) {
+  MergeParams p;
+  std::vector<NpcState> npcs = {{100.0, 3.5, 20.0}};   // 바로 옆, 같은 속도
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 20.0, npcs, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_GT(r.wait, 0.0);
+  EXPECT_LT(r.v, 20.0);
+}
+
+TEST(YieldPlan, ChosenPlanIsStableWhenRechecked) {
+  // 나온 계획을 상한으로 다시 돌려도 같은 계획이 나와야 한다(일관성).
+  MergeParams p;
+  std::vector<NpcState> npcs = {{96.0, 3.5, 24.0}};
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 22.0, npcs, p);
+  p.v_cap = r.v;
+  YieldPlan r2 = yieldPlan(0.0, 3.5, 100.0, 22.0, npcs, p);
+  EXPECT_NEAR(r2.v, r.v, 1e-9);
+  EXPECT_NEAR(r2.wait, r.wait, 1e-9);
+}
+
+TEST(YieldPlan, UnknownSpeedCarBesideForcesWaiting) {
+  MergeParams p;
+  NpcState n; n.s = 100.0; n.d = 3.5; n.speed_known = false;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 20.0, {n}, p);
+  EXPECT_FALSE(r.wait == 0.0 && r.v >= 20.0);
+}
+
+TEST(DeadlineSpeedLimit, EmergencyEnvelopeOnlyBindsNearTheEnd) {
+  // 비상 제동용이라 차로 끝 50m 전에서는 22m/s(80km/h) 를 안 막는다.
+  MergeParams p;
+  EXPECT_GT(deadlineSpeedLimit(false, 60.0, p), 22.0);
 }

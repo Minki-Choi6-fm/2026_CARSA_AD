@@ -28,6 +28,26 @@ TYPE_STATIC_OBSTACLE = 2
 # ObjectStatusList.msg 주석: "Details of the 20 closest objects".
 MAX_OBJECTS = 20
 
+# 움직이는 차의 방향은 라이다 박스 방향이 아니라 속도 벡터 방향을 쓴다 (2026-10-01).
+# 박스 방향(L-shape 피팅)은 프레임마다 흔들리고 앞뒤(180도)도 헷갈려서, 고속도로 옆 차로 차의
+# 상자가 고무줄처럼 돌며 우리 경로를 간섭했다. 속도는 칼만필터를 거쳐 매끈하다.
+HEADING_FROM_VELOCITY_MIN = 1.0   # [m/s] 이보다 느리면 박스 방향 그대로
+HEADING_FROM_VELOCITY_FULL = 2.0  # [m/s] 이 이상이면 속도 방향만 쓴다 (사이는 섞는다)
+
+
+def fused_heading(yaw, vx, vy):
+    """박스 방향 yaw[rad] 와 속도 (vx,vy)[m/s] 로 만든 방향 [rad]."""
+    speed = math.hypot(vx, vy)
+    if speed <= HEADING_FROM_VELOCITY_MIN:
+        return yaw
+    vh = math.atan2(vy, vx)
+    w = min(1.0, (speed - HEADING_FROM_VELOCITY_MIN) /
+            (HEADING_FROM_VELOCITY_FULL - HEADING_FROM_VELOCITY_MIN))
+    if math.cos(yaw - vh) < 0.0:
+        yaw += math.pi        # 박스 방향은 앞뒤 구분이 불확실하다 - 속도 쪽으로 맞춘다
+    return math.atan2(w * math.sin(vh) + (1.0 - w) * math.sin(yaw),
+                      w * math.cos(vh) + (1.0 - w) * math.cos(yaw))
+
 # 정적장애물로 인정할 최대 크기 [m].
 #
 # 값 출처: 팀 tracking_node.py 의 MAX_PLAUSIBLE_LENGTH_M / MAX_PLAUSIBLE_WIDTH_M.
@@ -121,7 +141,10 @@ def to_object_status_list(tracked, stamp, static_objs=None):
         st.size.y = obj.size.y
         st.size.z = obj.size.z
 
-        st.heading = math.degrees(obj.yaw)
+        yaw = obj.yaw
+        if obj.type == TYPE_NPC:
+            yaw = fused_heading(yaw, obj.velocity.x, obj.velocity.y)
+        st.heading = math.degrees(yaw)
 
         st.velocity.x = obj.velocity.x * MPS_TO_KMH
         st.velocity.y = obj.velocity.y * MPS_TO_KMH
