@@ -82,7 +82,7 @@ class TrafficLightLimit(object):
         self.stop_s = rospy.get_param('~stop_lines', STOP_LINE_S)
         self.params = LimitParams(
             brake_accel=rospy.get_param('~brake_accel', 2.0),
-            stop_margin=rospy.get_param('~stop_margin', 3.0),
+            stop_margin=rospy.get_param('~stop_margin', 5.0),
             lookahead=rospy.get_param('~lookahead', 60.0))
         self.timeout = rospy.get_param('~decision_timeout', 1.0)
 
