@@ -163,11 +163,14 @@ def main():
     ok &= check('축이 뒤집혀도(2.11x16.5) 배제',
                 not is_plausible_static(make_sized(2, 2.11, 16.5)))
 
-    # 18) 실제 변환 경로에서 걸러지는가
+    # 18) 실제 변환 경로: 큰 덩어리도 더 이상 여기서 버리지 않는다 (2026-10-01, 민준 Decision
+    #     Layer 병합). 예전엔 6.5x2.8 을 넘으면 /Object_topic 에서 삭제했는데, 이제는 그대로
+    #     싣고 C++(object_core.hpp classifyObject)가 StaticStructure(벽/가드레일)로 분류해
+    #     회피 트리거에서만 뺀다. 충돌검사에는 다시 쓰이므로 삭제하면 안 된다.
     out = to_object_status_list(
         wrap([]), None,
         static_objs=[make_sized(2, 4.5, 1.9), make_sized(2, 16.5, 2.11)])
-    ok &= check('큰 덩어리는 /Object_topic 에 안 실린다', len(out.obstacle_list) == 1)
+    ok &= check('큰 덩어리도 /Object_topic 에 실린다(분류는 C++ 몫)', len(out.obstacle_list) == 2)
 
     # 19) 차/사람은 크기 검사를 안 받는다 (tracking_node 가 이미 걸렀다)
     big_car = make_obj(1)

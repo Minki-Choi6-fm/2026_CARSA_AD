@@ -302,6 +302,15 @@
     <remap from="/local_path" to="$(arg local_path_topic)"/>
   </node>
 
+  <!-- Pedestrian: Pedestrian -> STOP -> /speed_limit/pedestrian (민준 브랜치 Decision Layer) -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit"
+        name="pedestrian_limit" output="screen">
+    <param name="pedestrian_lookahead" value="40.0"/>
+    <param name="car_half_width"       value="0.95"/>
+    <param name="safety_margin"        value="0.5"/>
+    <param name="lattice_timeout"      value="0.2"/>
+  </node>
+
   <node if="$(arg acc)" pkg="autonomous_driving" type="behavior_fsm" name="behavior_fsm" output="screen">
     <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
     <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>

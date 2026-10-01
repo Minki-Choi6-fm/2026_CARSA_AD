@@ -68,29 +68,22 @@ def is_plausible_static(obj):
 
 
 def merge_sources(tracked_objs, static_objs):
-    """두 인지 출력을 합쳐 /Object_topic 에 실을 목록을 만든다.
+    tracked = sorted(
+        tracked_objs,
+        key=lambda o: o.distance
+    )[:MAX_OBJECTS]
 
-    왜 두 개인가 (2026-09-03)
-      tracking_node 가 2026-08-15 부터 카메라+라이다 둘 다 잡힌 것(차 type=1 /
-      사람 type=0)만 트래킹한다. 라이다에만 잡힌 정적장애물(type=2)은 트래킹
-      대상에서 빠져 /perception/tracked_objects 에 안 들어온다. 그래서
-      /perception/recognized_objects_global 을 따로 받아야 정적장애물이 보인다.
-      한쪽만 받으면 대회의 "정적장애물 회피" 미션을 아예 못 한다.
+    # Planning 이전 단계에서는 정적 객체를 삭제하지 않는다.
+    static_all = list(static_objs)
 
-    왜 트래킹된 것을 먼저 채우는가
-      정적장애물은 DBSCAN 과분할로 조각이 많이 나온다. 거리순으로만 20개를
-      자르면 조각들이 자리를 다 먹어서 정작 중요한 차/사람이 밀려난다
-      (팀 object_topic_node.py 가 2026-08-21 실측으로 확인한 문제).
-      그래서 차/사람을 먼저 다 넣고, 남는 자리만 가까운 정적물로 채운다.
-    """
-    tracked = sorted(tracked_objs, key=lambda o: o.distance)[:MAX_OBJECTS]
-    # 크기 검사는 정적물에만 한다. 차/사람은 tracking_node 가 같은 임계로 이미
-    # 걸렀다 - 두 번 걸르면 어느 단계에서 사라졌는지 못 찾는다.
-    plausible = [o for o in static_objs if is_plausible_static(o)]
     remaining = max(MAX_OBJECTS - len(tracked), 0)
-    nearest_static = sorted(plausible, key=lambda o: o.distance)[:remaining]
-    return tracked + nearest_static
 
+    nearest_static = sorted(
+        static_all,
+        key=lambda o: o.distance
+    )[:remaining]
+
+    return tracked + nearest_static
 
 def to_object_status_list(tracked, stamp, static_objs=None):
     """RecognizedObjectArray -> ObjectStatusList.

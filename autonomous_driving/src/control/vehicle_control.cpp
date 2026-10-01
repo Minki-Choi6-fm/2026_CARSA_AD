@@ -1804,11 +1804,39 @@ private:
         // 7. PID
         // ====================================================================
 
-        double accel = 0.0;
+        double accel =
+            0.0;
 
-        double brake = 0.0;
+        double brake =
+            0.0;
 
-        computePID(target_speed, accel, brake);
+        computePID(
+            target_speed,
+            accel,
+            brake);
+
+        // ====================================================================
+        // STOP HOLD
+        //
+        // Planning에서 신호등 STOP 등으로 target_speed = 0이 들어오고
+        // 차량이 거의 정지했으면 brake = 1.0으로 정지 상태 유지
+        //
+        // target_speed, current_speed_ 단위 = m/s
+        // ====================================================================
+
+        const double stop_target_threshold = 0.05; // 약 0.18 km/h
+        const double stop_speed_threshold = 0.15;  // 약 0.54 km/h
+
+        if (target_speed <= stop_target_threshold &&
+            current_speed_ <= stop_speed_threshold)
+        {
+            accel = 0.0;
+            brake = 1.0;
+
+            // 정지 중 PID 적분항이 쌓이지 않도록 초기화
+            integral_error_ = 0.0;
+            prev_speed_error_ = 0.0;
+        }
 
         // ====================================================================
         // 8. MORAI Control Command

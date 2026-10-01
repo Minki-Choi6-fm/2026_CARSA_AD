@@ -23,6 +23,8 @@
 #include "planning/acc_core.hpp"   // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
 #include "planning/road_core.hpp"  // 옆 차로 유무 - 도로 밖 후보를 거른다
 #include "planning/lane_merge_core.hpp"  // 알려진 차로감소 구간 선제 합류
+#include "object_adapter.hpp"   // /Object_topic -> PlanningObject (민준 Decision Layer)
+#include "decision_core.hpp"    // 객체 분류: Follow/Avoid/Stop/Boundary
 #include <ros/package.h>
 #include <string>
 #include <vector>
@@ -323,8 +325,6 @@ private:
   // 후보별 "도로 안인가". generateCandidates 가 채우고 selectLane 이 쓴다.
   std::vector<char> cand_allowed_;
 
-  struct Obs { double x, y, r, len, wid, yaw; };
-
   // 경로점 i 에서의 경로 진행방향 [rad]. 물체 방향과의 각도차를 내는 데 쓴다.
   static double pathYawAt(const nav_msgs::Path& path, std::size_t i)
   {
@@ -336,10 +336,10 @@ private:
   }
 
   // 물체가 이 경로점 방향 기준으로 차지하는 횡 반폭.
-  static double halfExtent(const Obs& o, double path_yaw)
+  static double halfExtent(const planning::PlanningObject& o, double path_yaw)
   {
-    if (o.len <= 0.0 && o.wid <= 0.0) return o.r;
-    return acc::lateralHalfExtent(o.len, o.wid, o.yaw - path_yaw);
+    if (o.length <= 0.0 && o.width <= 0.0) return o.radius;
+    return acc::lateralHalfExtent(o.length, o.width, o.yaw - path_yaw);
   }
 
   // 장애물 수집.
@@ -352,22 +352,57 @@ private:
   //   그래서 보행자는 회피를 촉발하지 않는다(blockedSpan 에서 제외).
   //   다만 다른 이유로 이미 회피 중이라면 보행자를 뚫고 가는 후보를 고르면
   //   안 되므로, 후보 충돌 검사에는 포함한다.
-  std::vector<Obs> gatherObstacles(bool with_pedestrian)
+  // /Object_topic 전체를 PlanningObject 형식으로 변환한다 (민준 브랜치 Decision Layer).
+  //   with_pedestrian=false : Vehicle + StaticObstacle + StaticStructure
+  //   with_pedestrian=true  : 위 + Pedestrian
+  std::vector<planning::PlanningObject> gatherObjects(bool with_pedestrian)
   {
-    std::vector<Obs> v;
-    auto add = [&](const std::vector<morai_msgs::ObjectStatus>& list) {
-      for (const auto& o : list) {
-        double r = 0.5 * std::max(o.size.x, o.size.y);   // size 반영 (리뷰 #4)
-        if (r < 0.3) r = 0.3;
-        // size 규약: x=length(주축), y=width(부축). heading 은 도 단위.
-        v.push_back({o.position.x, o.position.y, r,
-                     o.size.x, o.size.y, o.heading * M_PI / 180.0});
-      }
-    };
-    add(objs_.npc_list);
-    add(objs_.obstacle_list);
-    if (with_pedestrian) add(objs_.pedestrian_list);
-    return v;
+    return planning::fromObjectStatusList(objs_, with_pedestrian);
+  }
+
+  // nav_msgs::Path -> Decision Layer 용 PathPoint 배열
+  std::vector<planning::PathPoint> buildDecisionPath() const
+  {
+    std::vector<planning::PathPoint> path;
+    path.reserve(local_path_.poses.size());
+    for (const auto& pose : local_path_.poses) {
+      planning::PathPoint p;
+      p.x = pose.pose.position.x;
+      p.y = pose.pose.position.y;
+      path.push_back(p);
+    }
+    return path;
+  }
+
+  // Lattice 회피를 "촉발"할 객체: Decision Layer 가 AVOID 로 판단한 것만.
+  //   StaticStructure(터널벽, 가드레일 등)는 촉발에서 제외한다 - 구조물이 보였다는 이유만으로
+  //   차선을 바꾸면 안 된다. 다만 완전히 버리지는 않고 후보 경로 충돌검사(selectLane)에서는
+  //   다시 쓴다. 예전엔 object_convert.py 가 6.5m 넘는 정적물을 아예 삭제했다.
+  std::vector<planning::PlanningObject> gatherAvoidObstacles() const
+  {
+    const auto objects = planning::fromObjectStatusList(objs_, true);
+    const auto path = buildDecisionPath();
+
+    std::vector<planning::PlanningObject> result;
+    result.reserve(objects.size());
+    if (path.size() < 2) return result;
+
+    // 기존 lattice 와 같은 차량폭/여유를 쓴다.
+    planning::DecisionParams params;
+    params.car_half_width = CAR_HALF_WIDTH;
+    params.safety_margin  = SAFE_MARGIN;
+
+    const double ego_x = odom_.pose.pose.position.x;
+    const double ego_y = odom_.pose.pose.position.y;
+
+    for (const auto& obj : objects) {
+      const planning::PathRelation relation =
+          planning::computePathRelation(obj, ego_x, ego_y, path, params);
+      const planning::DecisionAction action =
+          planning::decideObject(obj, relation, params);
+      if (action == planning::DecisionAction::Avoid) result.push_back(obj);
+    }
+    return result;
   }
 
   // 트리거 장애물이 "그 정적장애물 미션" 인가? 좌표로 판정한다.
@@ -375,11 +410,14 @@ private:
   // 자차 위치가 아니라 장애물 위치로 보는 이유: 장애물이 곧 그 미션의 정체다.
   // 자차 기준으로 구간을 잡으면 그 구간에 들어온 다른 물체(NPC 등)에까지
   // 예외가 적용된다.
-  bool isMissionObstacle(const std::vector<Obs>& obs) const
+  bool isMissionObstacle(const std::vector<planning::PlanningObject>& obs) const
   {
-    for (const auto& o : obs)
+    for (const auto& o : obs) {
+      // 정적 장애물 미션이므로 StaticObstacle 만 본다.
+      if (o.object_class != planning::ObjectClass::StaticObstacle) continue;
       if (std::hypot(o.x - MISSION_OBS_X, o.y - MISSION_OBS_Y) < MISSION_MATCH_R)
         return true;
+    }
     return false;
   }
 
@@ -485,7 +523,7 @@ private:
   // 배치하려면 위치가 필요해서 값으로 바꿨고, 그 다음엔 끝(s_last)도 필요해졌다.
   // offset 을 유지할 구간이 "장애물을 지날 때까지" 여야 하기 때문이다. 판정식 자체는
   // 처음 그대로다.
-  Span blockedSpan(const std::vector<Obs>& obs, const std::vector<double>& cum)
+  Span blockedSpan(const std::vector<planning::PlanningObject>& obs, const std::vector<double>& cum)
   {
     Span sp;
     auto blocked = [&](std::size_t i) {
@@ -843,7 +881,7 @@ private:
 
   // 충돌검사 -> 각 후보 비용 계산 -> 최소비용 선택. blocked[]도 채움.
   int selectLane(const std::vector<nav_msgs::Path>& cands,
-                 const std::vector<Obs>& obs, std::vector<bool>& blocked)
+                 const std::vector<planning::PlanningObject>& obs, std::vector<bool>& blocked)
   {
     std::vector<double> weight = BASE_WEIGHT;
     blocked.assign(cands.size(), false);
@@ -1104,7 +1142,7 @@ private:
     if (!(has_path_ && has_ego_ && has_obj_ && has_odom_)) return;
 
     // 회피를 촉발할 대상: NPC + 정적장애물 (보행자 제외 - 보행자는 정지 대상)
-    std::vector<Obs> trigger_obs = gatherObstacles(false);
+    std::vector<planning::PlanningObject> trigger_obs = gatherAvoidObstacles();
 
     // 경로 누적거리와 "처음 막히는 구간". 기동을 장애물 기준으로 배치하는 데 쓴다.
     std::vector<double> cum = cumulativeS();
@@ -1202,7 +1240,12 @@ private:
           };
           for (const auto& n : objs_.npc_list) add_obj(n, true);
           for (const auto& n : objs_.obstacle_list)
-            if (std::max(n.size.x, n.size.y) >= 2.0) add_obj(n, false);   // 콘/가로등 같은 작은 건 제외
+          for (const auto& n : objs_.obstacle_list) {
+            // 차 크기만: 콘/가로등(작음)과 터널벽/가드레일(6.5m 초과, StaticStructure)은 제외.
+            const double len = std::max(n.size.x, n.size.y);
+            const double wid = std::min(n.size.x, n.size.y);
+            if (len >= 2.0 && len <= 6.5 && wid <= 2.8) add_obj(n, false);
+          }
           // ego_.velocity 는 MORAI UDP 원본 km/h (generateCandidates 와 같은 출처/단위).
           const double v_ego = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
 
@@ -1304,7 +1347,7 @@ private:
 
     // 후보 충돌 검사에는 보행자도 포함한다. 이미 회피 중이라면 보행자를 뚫고
     // 가는 후보를 고르면 안 된다.
-    std::vector<Obs> obs = gatherObstacles(true);
+    std::vector<planning::PlanningObject> obs = gatherObjects(true);
     std::vector<bool> blocked;
     int best = selectLane(cands, obs, blocked);
 
