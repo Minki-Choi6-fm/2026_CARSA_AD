@@ -1,38 +1,23 @@
 #pragma once
 //
-// lane_merge_core : 알려진 차로감소 구간(예: K-City 콘 구간, 4차로->1차로)에서
-// 목표 차로로 "한 칸씩 순차적으로" 선제 합류하기 위한 순수 로직.
-//
-// ROS 를 쓰지 않는 순수 함수다. acc_core.hpp / road_core.hpp 와 같은 이유로
-// gtest 로 시뮬/마스터 없이 검증한다.
+// lane_merge_core : 실측한 차로별 경로(map/lane_profile.csv)를 따라 4차로에서 1차로로
+// "한 칸씩" 합류하기 위한 순수 로직. ROS 비의존, gtest 로 검증한다.
 //
 // ---------------------------------------------------------------------------
-// 왜 "한 번에 목표 차로"가 아니라 "한 칸씩" 인가 (2026-09-24)
+// 설계 (2026-10-01, 이전의 zone/lane_steps/LANE_WIDTH 배수 방식을 대체)
 //
-//   lattice_planner 의 LANE_OFFSET 후보는 매 틱 "기록된 전역경로 기준 절대
-//   오프셋" 이다(상태 없음 - lane-reduction-cone-false-block.md 에서 확인한
-//   것과 같은 특성). 그렇다고 이 모듈이 처음부터 "3칸 왼쪽" 을 목표로 내면,
-//   차로 4개를 건너뛰는 조향이 한 틱에 그대로 명령돼 칼치기가 된다.
+//   처음엔 "기록경로에서 LANE_WIDTH x 칸수" 라는 상수로 목표를 잡았는데, 실제 도로는
+//   중간에 차로가 하나 사라져 기준선이 통째로 한 칸 밀려서(실측) 상수 계산이 틀렸다.
+//   그래서 사용자가 각 차로를 직접 몰며 찍은 경로(lane_survey.py)를 s(경로위치)별
+//   오프셋 표로 가공해(build_lane_profile.py) 그걸 그대로 쓴다:
+//     - 한 차로의 CSV 가 커버하는 s 범위 = 그 차로가 실제로 존재하는 범위
+//     - 그 범위의 끝 = 그 차로를 벗어나 있어야 하는 마감선
+//     - 목표 오프셋 = 그 차로 실측값을 그 s 에서 보간한 값
+//   "구간(zone)" 같은 별도 개념은 없다 - 표 자체가 구간 정보를 담고 있다.
 //
-//   그래서 이 모듈은 자차의 "실제 정착 위치"(odom 을 기록경로에 투영한 횡
-//   거리)를 보고, 그 다음 한 칸만 목표로 내준다. 이전 칸에 실제로 정착한
-//   게 확인돼야 다음 칸으로 넘어간다 - 사람이 "왼쪽 비었으면 한 칸, 자리잡고
-//   또 한 칸" 하는 것과 같은 절차.
-//
-// 왜 lane_steps 를 지도에서 계산하지 않고 CSV 에 직접 넣는가
-//   map/lane_table.csv 의 ego_lane 은 코스 전체에서 좌->우로 일관되게 매겨진
-//   번호가 아니다(MGeo 링크별 번호를 그대로 가져온 것 - 실측: 코스 전체에서
-//   1->5->4->2->3->1->2->1 로 왔다갔다 함). 그래서 "몇 칸 건너야 하는지"를
-//   지도에서 자동 계산하면 이 구간이 아닌 곳에서도 잘못된 값을 낼 수 있다.
-//   이 구간은 고정된 알려진 이벤트라, MISSION_OBS_X/Y 와 같은 성격으로
-//   사람이 실측해서 CSV 에 직접 넣는다.
-//
-// ⚠️ 알려진 한계
-//   road::offsetAllowed()/spanHasLeftLane() 은 "한 칸 옆에 차로가 있다"만
-//   확인하지 "그 다음 칸도 있다"는 보장은 아니다 - 지도 데이터가 인접
-//   여부만 갖고 있어서다. 한 칸씩 검증하며 가는 지금 설계에서도 이 부분은
-//   근본적으로 지도 데이터의 한계라 완전히 없어지지 않는다. 실주행 검증
-//   전에는 신뢰도 100%로 보지 말 것.
+// 한 번에 여러 차로를 건너지 않는다(칼치기 방지): 지금 있는 차로(committed)의 바로 옆
+// 한 칸만 목표로 하고, 거기 실제로 정착한 게 확인돼야 다음 칸으로 넘어간다. 한 번 넘어간
+// 칸은 되돌리지 않는다(래칫) - 노이즈에 목표가 흔들리지 않게 하려는 것이다.
 // ---------------------------------------------------------------------------
 
 #include <algorithm>
@@ -44,221 +29,161 @@
 #include <string>
 #include <vector>
 
-#include "planning/acc_core.hpp"  // acc::Vec2, acc::Projection, acc::projectToPath
-
 namespace lane_merge {
 
-// 알려진 차로감소 구간 하나.
-struct Zone {
-  double start_x = 0.0, start_y = 0.0;   // 구간 시작 좌표 (전역, map 프레임)
-  double end_x = 0.0, end_y = 0.0;       // 구간 끝 좌표
-  int    lane_steps = 0;                 // 목표까지 건너야 할 차로 수 (좌측 기준)
-  double match_r = 5.0;                  // [m] 좌표 매칭 허용 오차
+struct MergeParams {
+  // "그 차로에 정착했다" 로 볼 허용오차 [m]. 0.6 이었는데 실주행에서 조향 추종 오차(목표 3.5
+  // 인데 2.7 에서 계속 주행, 약 0.8m)가 이보다 커서 끝까지 "정착 못 함" 으로 판정돼 다음
+  // 차로로 못 넘어갔다(2026-10-01). 차폭 1.89m/차로 3.5m 라 차 중심이 차로 중심에서
+  // 1.0m 안이면 차체 대부분이 그 차로 안이다.
+  double settle_tol    = 1.0;
+  double default_space = 8.0;   // [m] 옆 차로 차와 유지해야 할 최소 종방향 거리
+  double merge_time    = 3.5;   // [s] 차로 변경에 걸리는 시간 - 이 시간 뒤까지 위치를 예측해 본다
+  double lat_margin    = 0.3;   // [m] 옆 차로 점유 판정 여유(두 차 반폭 합에 더한다)
+  double ego_half_w    = 0.95;  // [m] 자차 반폭 (Ioniq5 폭 1.892 / 2)
+  // 속도를 모르는 물체(카메라 분류가 안 된 옆/뒤 차 - 라이다만 잡혀 obstacle 로 들어오고
+  // 속도 0 으로 나온다)는 "움직일 수 있다" 고 가정해서, 목표 차로의 이 범위 안에 있으면
+  // 이동하지 않는다. 뒤쪽을 더 길게 잡는 건 뒤에서 빠르게 다가오는 차가 제일 위험해서다.
+  double unknown_behind = 30.0; // [m]
+  double unknown_ahead  = 12.0; // [m]
+  double brake_accel   = 2.0;   // [m/s^2] 마감 감속에 쓰는 감속도
+  double deadline_margin = 5.0; // [m] 차로 끝 앞 여유
+  double lookahead     = 20.0;  // [m] 목표 오프셋을 읽을 앞쪽 지점 (후보경로가 그 값을 유지)
+  double bus_margin    = 1.5;   // [m] 버스전용차로 경계까지 남겨야 할 최소 여유
 };
 
-// lane_merge_table.csv 를 읽는다. stopline_table.csv 와 같은 톤의 표.
-class ZoneTable {
+// 한 차로(또는 버스전용차로 경계)의 (s, 오프셋) 곡선. 오프셋은 좌측 +.
+struct LaneCurve {
+  std::vector<double> s;
+  std::vector<double> off;
+
+  bool valid() const { return !s.empty(); }
+  double startS() const { return s.front(); }
+  double endS() const { return s.back(); }
+
+  // 선형 보간. 범위 밖은 끝값으로 clamp 한다(외삽 안 함).
+  double at(double q) const {
+    if (q <= s.front()) return off.front();
+    if (q >= s.back()) return off.back();
+    const std::size_t hi = std::upper_bound(s.begin(), s.end(), q) - s.begin();
+    const std::size_t lo = hi - 1;
+    const double t = (q - s[lo]) / (s[hi] - s[lo]);
+    return off[lo] + t * (off[hi] - off[lo]);
+  }
+};
+
+// lane_profile.csv : 헤더 s,lane4,lane3,lane2,lane1,bus. 빈 칸은 그 차로가 그 s 에 없다는 뜻.
+class LaneProfile {
  public:
-  bool loaded() const { return !zones_.empty(); }
-  std::size_t size() const { return zones_.size(); }
-  const std::vector<Zone>& zones() const { return zones_; }
+  bool loaded() const { return curves_[0].valid() && curves_[3].valid(); }
 
-  bool load(const std::string& csv_path) {
-    zones_.clear();
-    std::ifstream f(csv_path);
+  // lane: 1~4 = n차로, 0 = 버스전용차로 경계.
+  const LaneCurve& curve(int lane) const { return curves_[index(lane)]; }
+  bool has(int lane) const { return lane >= 0 && lane <= 4 && curves_[index(lane)].valid(); }
+
+  bool load(const std::string& path) {
+    for (auto& c : curves_) { c.s.clear(); c.off.clear(); }
+    std::ifstream f(path);
     if (!f.is_open()) return false;
-
     std::string line;
-    if (!std::getline(f, line)) return false;  // 헤더
-
+    if (!std::getline(f, line)) return false;   // 헤더
     while (std::getline(f, line)) {
       if (line.empty()) continue;
+      std::vector<std::string> cell;
       std::stringstream ss(line);
-      std::string id, sx0, sy0, sx1, sy1, steps, r;
-      if (!std::getline(ss, id,    ',')) continue;
-      if (!std::getline(ss, sx0,   ',')) continue;
-      if (!std::getline(ss, sy0,   ',')) continue;
-      if (!std::getline(ss, sx1,   ',')) continue;
-      if (!std::getline(ss, sy1,   ',')) continue;
-      if (!std::getline(ss, steps, ',')) continue;
-      if (!std::getline(ss, r,     ',')) continue;
-
-      Zone z;
-      z.start_x    = std::atof(sx0.c_str());
-      z.start_y    = std::atof(sy0.c_str());
-      z.end_x      = std::atof(sx1.c_str());
-      z.end_y      = std::atof(sy1.c_str());
-      z.lane_steps = std::atoi(steps.c_str());
-      z.match_r    = std::atof(r.c_str());
-      zones_.push_back(z);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) cell.push_back(tok);
+      if (line.back() == ',') cell.push_back("");     // 끝이 빈 칸이면 getline 이 놓친다
+      if (cell.size() < 6) continue;
+      const double s = std::atof(cell[0].c_str());
+      for (int c = 0; c < 5; ++c) {
+        if (cell[c + 1].empty()) continue;
+        curves_[c].s.push_back(s);
+        curves_[c].off.push_back(std::atof(cell[c + 1].c_str()));
+      }
     }
-    return !zones_.empty();
+    return loaded();
   }
+
+  // 이 표가 다루는 전체 s 범위: 4차로가 시작하는 곳 ~ 1차로가 끝나는 곳.
+  double rangeStart() const { return curve(4).startS(); }
+  double rangeEnd() const { return curve(1).endS(); }
 
  private:
-  std::vector<Zone> zones_;
+  // lane 4,3,2,1 -> 0,1,2,3 / 버스(0) -> 4
+  static int index(int lane) { return lane == 0 ? 4 : 4 - lane; }
+  LaneCurve curves_[5];
 };
 
-// 경로(폴리라인)에서 (x,y)에 가장 가까운 점의 누적거리[m]. 경로가 비었으면 -1.
-// match_r 보다 멀면 -1 (road_core.hpp::nearestIndex 와 같은 이유 - "모른다"와
-// "아니다"를 구분한다).
-inline double nearestS(const std::vector<acc::Vec2>& path,
-                       const std::vector<double>& cum,
-                       double x, double y, double match_r) {
-  if (path.empty() || path.size() != cum.size()) return -1.0;
-  std::size_t best = 0;
-  double best_d2 = std::numeric_limits<double>::infinity();
-  for (std::size_t i = 0; i < path.size(); ++i) {
-    const double dx = path[i].x - x, dy = path[i].y - y;
-    const double d2 = dx * dx + dy * dy;
-    if (d2 < best_d2) { best_d2 = d2; best = i; }
-  }
-  if (best_d2 > match_r * match_r) return -1.0;
-  return cum[best];
-}
-
-// 지금 s_ego 가 걸쳐 있는 구간. 없으면 nullptr.
-inline const Zone* activeZone(const ZoneTable& t, double s_ego,
-                              const std::vector<acc::Vec2>& path,
-                              const std::vector<double>& cum,
-                              double* out_s0 = nullptr, double* out_s1 = nullptr) {
-  for (const auto& z : t.zones()) {
-    double s0 = nearestS(path, cum, z.start_x, z.start_y, z.match_r);
-    double s1 = nearestS(path, cum, z.end_x, z.end_y, z.match_r);
-    if (s0 < 0.0 || s1 < 0.0) continue;
-    if (s0 > s1) std::swap(s0, s1);
-    if (s_ego >= s0 && s_ego <= s1) {
-      if (out_s0) *out_s0 = s0;
-      if (out_s1) *out_s1 = s1;
-      return &z;
-    }
-  }
-  return nullptr;
-}
-
-struct MergeParams {
-  double lane_width  = 3.51;  // [m] lattice_planner::LANE_WIDTH 와 같은 값이어야 한다
-  double settle_tol  = 0.6;   // [m] "그 칸에 정착했다" 로 볼 허용오차
-  double time_gap     = 1.5;  // [s] 목표 차로 앞뒤 차와 둘 걸리는 최소 시간여유
-  double default_space = 8.0; // [m] time_gap 계산이 0에 가까울 때의 최소 거리여유
-
-  // --- 1칸째 마감(deadline) 감속 ---
-  // 이 구간이 끝나기 전(=물리적으로 차로 하나가 없어지기 전) 최소 1칸은
-  // 반드시 넘어가 있어야 한다. 옆에 차가 계속 있어서 못 넘어가면 그냥
-  // 기다리는 게 아니라 속도를 줄여서 빈틈을 만든다 - traffic_light_limit.py
-  // 의 sqrt(2*a*d) 감속 프로파일과 같은 발상 (2026-09-24, 사용자 요청).
-  double brake_accel     = 2.0;  // [m/s^2] 감속에 쓸 감속도
-  double deadline_margin = 5.0;  // [m] 구간 끝 앞 여유
-};
-
-// 지금까지 확인된 진행도(몇 칸째 정착했는지)로부터 "다음 한 칸"의 절대
-// 오프셋을 구한다. d_actual 은 acc::projectToPath 로 얻은 자차의 실제 횡거리
-// (부호는 lattice_planner 규약과 동일: 왼쪽 +).
-//
-// 반환 offset 은 lattice_planner::LANE_OFFSET 후보 중 하나와 일치해야
-// 실제로 선택될 수 있다 (0/±LANE_WIDTH/±2*LANE_WIDTH/±3*LANE_WIDTH 등,
-// lane_steps 만큼 필요).
-inline double nextStepOffset(int lane_steps, double d_actual, const MergeParams& p) {
-  if (lane_steps <= 0) return 0.0;
-
-  // 반올림(round)이 아니라 올림(ceil)을 쓴다 - 이 합류는 항상 "앞으로만"
-  // 진행하지 뒤로 갈 일이 없다. round 를 쓰면 두 칸 사이 중간(예: 1칸의
-  // 43%만 옮겨간 지점)에서 가까운 쪽인 "0칸"으로 반올림돼, 이미 1칸을
-  // 향해 가던 중인데 목표가 뒤로 후퇴하는 버그가 있었다(2026-09-24,
-  // gtest 로 재현: d=1.5, lane_width=3.51 에서 round 쓰면 off=0 이 나옴).
-  // ceil 은 "아직 못 미친 칸"을 항상 다음 목표로 유지한다.
-  int base_step = static_cast<int>(std::ceil(d_actual / p.lane_width - 1e-6));
-  base_step = std::max(0, std::min(lane_steps, base_step));
-
-  // base_step 에 실제로 정착했다고 볼 만큼 가까운가 (허용오차 안).
-  const bool at_target =
-      std::fabs(d_actual - base_step * p.lane_width) <= p.settle_tol;
-
-  int next_step = at_target ? std::min(lane_steps, base_step + 1)
-                            : std::max(base_step, 1);  // 아직 못 미쳤으면 그 칸 계속 겨냥
-  return next_step * p.lane_width;
-}
-
-// 상태를 갖는 래칫형 진행도 추적기. nextStepOffset() 은 매 틱 d_actual 만
-// 보고 목표를 다시 계산하는 순수함수라, 경계 근처에서 d_actual 이 노이즈로
-// 살짝 왔다갔다 하면 **목표 자체가 매 틱 바뀌었다** (2026-09-24 실주행 확인:
-// 목표가 흔들리니 /lattice_path 가 매 틱 다른 오프셋을 겨냥 -> pure_pursuit
-// 이 그걸 쫓다 조향이 거칠어지고, 그 과정에서 차가 실제로 한 틱에 차로를
-// 두 칸씩 넘어가기도 했다 - 그러면 이 트래커는 그걸 "오버슈트"로 보지 않고
-// 그냥 2칸째에 정착한 걸로 받아들여서, 버스전용차로 침범 위험까지 이어졌다).
-//
-// 고치는 방법: "한 번 그 칸에 정착했다고 확정하면(committed_step_) 그 뒤로는
-// 절대 되돌리지 않는다." 목표는 committed_step_+1 로 고정되고, 거기 실제로
-// 도달했다고 확인될 때만 committed_step_ 이 1 올라간다 - 경계 근처에서
-// d_actual 이 흔들려도 "아직 도달 전" 판정만 반복될 뿐 목표 자체는 안 바뀐다.
-class StepTracker {
+// 지금 어느 차로에 "정착"했는지 기억하는 래칫. 4차로에서 시작한다.
+class LaneTracker {
  public:
-  void reset() { committed_step_ = 0; }
-  int committedStep() const { return committed_step_; }
+  void reset() { lane_ = 4; }
+  int lane() const { return lane_; }
+  bool done() const { return lane_ <= 1; }
 
-  double next(int lane_steps, double d_actual, const MergeParams& p) {
-    if (lane_steps <= 0) return 0.0;
-    committed_step_ = std::max(0, std::min(committed_step_, lane_steps));
-
-    const int target_step = std::min(lane_steps, committed_step_ + 1);
-    const double target = target_step * p.lane_width;
-    if (std::fabs(d_actual - target) <= p.settle_tol)
-      committed_step_ = target_step;   // 래칫 - 한 번 오르면 안 내려간다
-
-    return std::min(lane_steps, committed_step_ + 1) * p.lane_width;
+  // s: 경로위치, d_actual: 자차의 실제 횡오프셋(좌측+). 바로 옆 차로 곡선의 현재 값과
+  // settle_tol 안이면 그 차로로 확정한다. 한 번 확정하면 되돌리지 않는다.
+  // 반환: 지금 향해 가야 할 차로 번호(이미 1차로면 1).
+  int update(const LaneProfile& prof, double s, double d_actual, const MergeParams& p) {
+    if (lane_ > 1) {
+      const int next = lane_ - 1;
+      if (prof.has(next) && std::fabs(d_actual - prof.curve(next).at(s)) <= p.settle_tol)
+        lane_ = next;
+    }
+    return lane_ > 1 ? lane_ - 1 : 1;
   }
 
  private:
-  int committed_step_ = 0;
+  int lane_ = 4;
 };
 
-// behavior::kNoLimit(behavior_core.hpp)과 같은 값이어야 한다. 이 헤더는
-// ROS/다른 planning 헤더에 안 얽히게 값만 복사해서 쓴다.
+// behavior::kNoLimit(behavior_core.hpp)과 같은 값. 이 헤더는 다른 planning 헤더에 안
+// 얽히게 값만 복사해서 쓴다.
 const double NO_LIMIT = 1e6;
 
-// 구간이 끝나기(remaining_dist=0) 전까지 최소 1칸은 넘어가 있어야 한다.
-// 아직 1칸도 못 넘었으면, 남은 거리가 줄어들수록 허용속도를 낮춘다(멀면
-// 무시되고 가까울수록 저절로 낮아지는 sqrt(2*a*d) 프로파일 - "이제 감속
-// 시작" 판단이 따로 필요 없다. traffic_light_limit.py::allowed_speed 와
-// 같은 방식).
-inline double deadlineSpeedLimit(int committed_step, double remaining_dist,
+// 지금 차로가 끝나기(remaining_dist=0) 전에 옆 차로로 넘어가 있어야 한다. 아직 못
+// 넘었으면 남은 거리가 줄어들수록 허용속도를 낮춘다(멀면 무시되고 가까울수록 저절로
+// 낮아지는 sqrt(2*a*d) - traffic_light_limit.py::allowed_speed 와 같은 방식).
+inline double deadlineSpeedLimit(bool already_done, double remaining_dist,
                                  const MergeParams& p) {
-  if (committed_step >= 1) return NO_LIMIT;      // 이미 1칸 넘었다 - 제한 없음
-  if (remaining_dist <= 0.0) return 0.0;         // 마감을 이미 지났다 - 정지
+  if (already_done) return NO_LIMIT;
+  if (remaining_dist <= 0.0) return 0.0;
   const double d = remaining_dist - p.deadline_margin;
   if (d <= 0.0) return 0.0;
   return std::sqrt(2.0 * p.brake_accel * d);
 }
 
-// 목표 오프셋(next_step*lane_width)으로 넘어가도 되는가 - 그 차로에 있는
-// NPC 와의 종방향 시간여유를 본다. 정적 스냅샷이 아니라 상대속도 기반이라,
-// "지금은 비어 보여도 뒤에서 빠르게 다가오는" 경우를 잡아낸다.
-//
-// npc 하나당 (s, d, v_s) 를 이미 계산해서 넘겨받는다 (acc::projectToPath +
-// 속도의 경로방향 성분 - 호출부(lattice_planner)가 acc_core.hpp 로 구해서
-// 준다. 여기서는 순수하게 시간여유만 판단).
-struct NpcState { double s = 0.0; double d = 0.0; double v_s = 0.0; };
+// 옆 차로 물체 한 대의 경로 기준 상태 (s, 횡오프셋 d, 경로방향 속도 v_s[m/s], 반폭).
+// speed_known=false 면 v_s 는 믿을 수 없다(카메라 분류가 안 된 라이다 물체 - 속도 0 으로 옴).
+struct NpcState {
+  double s = 0.0; double d = 0.0; double v_s = 0.0;
+  double half_w = 0.9;
+  bool speed_known = true;
+};
 
+// 목표 오프셋으로 넘어가도 되는가.
+//  - 횡방향: 자차 반폭 + 물체 반폭 + 여유 안에 물체가 있으면 "그 차로에 있다"(차선에 걸쳐
+//    있는 차도 잡는다. 예전엔 차로 폭/2 안만 봐서 걸친 차를 놓쳤다).
+//  - 속도를 아는 물체: 차로 변경에 걸리는 merge_time 동안 매 순간의 종방향 거리가
+//    default_space 밑으로 내려가거나 앞뒤가 뒤바뀌면(=지나쳐 가면) 거절. "지금은 비어
+//    보여도 변경하는 3초 사이에 붙는" 경우를 잡는다.
+//  - 속도를 모르는 물체: 움직일 수 있다고 보고 뒤 unknown_behind ~ 앞 unknown_ahead 안이면 거절.
 inline bool gapAccepted(double target_offset, double s_ego, double v_ego,
-                        const std::vector<NpcState>& npcs, const MergeParams& p,
-                        double lane_half_width) {
+                        const std::vector<NpcState>& npcs, const MergeParams& p) {
   for (const auto& n : npcs) {
-    if (std::fabs(n.d - target_offset) > lane_half_width) continue;  // 그 차로 아님
+    if (std::fabs(n.d - target_offset) > p.ego_half_w + n.half_w + p.lat_margin) continue;
 
-    const double gap = n.s - s_ego;              // +면 앞, -면 뒤
-    const double rel_v = v_ego - n.v_s;           // ego 가 n 에 다가가는 속도(+)
-
-    // 지금부터 gap 이 안전마진(요구 여유) 밑으로 줄어드는 시점이 있는가.
-    const double required = p.default_space + p.time_gap * std::fabs(rel_v);
-    if (std::fabs(gap) < required) return false;
-
-    // 다가오는 중(부호가 gap 을 줄이는 방향)이면, 그 여유가 곧 required 를
-    // 깨는지도 본다 - "지금은 넉넉해 보여도 빠르게 좁혀지는" 경우.
-    const bool closing = (gap > 0.0 && rel_v > 0.0) || (gap < 0.0 && rel_v < 0.0);
-    if (closing) {
-      const double time_to_required =
-          (std::fabs(gap) - required) / std::max(1e-6, std::fabs(rel_v));
-      if (time_to_required < p.time_gap) return false;
+    const double gap0 = n.s - s_ego;           // +면 앞, -면 뒤
+    if (!n.speed_known) {
+      if (gap0 > -p.unknown_behind && gap0 < p.unknown_ahead) return false;
+      continue;
+    }
+    const double rel = n.v_s - v_ego;          // 물체가 자차 대비 앞으로 나가는 속도
+    for (double t = 0.0; t <= p.merge_time + 1e-9; t += 0.25) {
+      const double g = gap0 + rel * t;
+      if (std::fabs(g) < p.default_space) return false;
+      if ((gap0 > 0.0) != (g > 0.0)) return false;   // 앞뒤가 뒤바뀜(추월/추월당함)
     }
   }
   return true;

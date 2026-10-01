@@ -287,10 +287,10 @@
        가리켜 무동작) - lattice_planner.cpp 소스는 안 건드림. -->
   <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen">
     <remap from="/local_path" to="$(arg local_path_topic)"/>
-    <param if="$(arg lane_merge)" name="lane_merge_table"
-           value="$(find autonomous_driving)/config/lane_merge_table.csv"/>
-    <param unless="$(arg lane_merge)" name="lane_merge_table"
-           value="$(find autonomous_driving)/config/__lane_merge_disabled__.csv"/>
+    <param if="$(arg lane_merge)" name="lane_profile"
+           value="$(find autonomous_driving)/map/lane_profile.csv"/>
+    <param unless="$(arg lane_merge)" name="lane_profile"
+           value="$(find autonomous_driving)/map/__lane_merge_disabled__.csv"/>
   </node>
 
   <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가

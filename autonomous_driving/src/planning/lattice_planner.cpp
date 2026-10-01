@@ -68,51 +68,31 @@ public:
       ROS_ERROR("[lattice] build it with: rosrun autonomous_driving build_lane_table.py");
     }
 
-    // 알려진 차로감소 구간(콘 줄 등) 표. 못 읽어도 lane_merge 기능만 꺼질 뿐
-    // 나머지 planning 은 그대로 동작해야 하므로 ERROR 가 아니라 WARN 이다.
-    std::string merge_csv;
-    pnh.param<std::string>("lane_merge_table",
-                           merge_csv,
-                           ros::package::getPath("autonomous_driving") + "/config/lane_merge_table.csv");
-    if (merge_table_.load(merge_csv)) {
-      ROS_INFO("[lattice] lane_merge_table %zu zone(s) (%s)", merge_table_.size(), merge_csv.c_str());
-
-      // ⚠️ 2026-09-24 실주행에서 발견: /local_path 는 ~140점(약 70m) 짜리 짧은
-      // 창인데, 콘 구간은 464m 나 된다. 구간 시작/끝을 매 틱 local_path 안에서
-      // 찾으려 하면 끝점이 거의 항상 창 밖이라 "구간 아님" 으로 조용히 판정돼
-      // 기능이 사실상 안 켜졌다(실측 확인됨).
-      //
-      // 그래서 "지금 구간 안인가" 판정은 이미 전체 코스를 갖고 있는
-      // lane_table_(map/lane_table.csv, 4392점)을 기준으로 한 번만(여기서)
-      // 미리 계산해 둔다 - 차가 움직여도 구간 좌표 자체는 안 바뀌므로 매 틱
-      //다시 찾을 필요가 없다. local_path 는 "얼마나 옆으로 얼마나 붙을까"
-      // (d_ego, generateCandidates 용 span)에만 계속 쓴다 - 그건 창이 짧아도
-      // 문제없다(차 바로 근처 값만 필요).
+    // 실측한 차로별 경로표(map/lane_profile.csv, build_lane_profile.py 가 만든다).
+    // 못 읽어도 lane_merge 기능만 꺼질 뿐 나머지 planning 은 그대로 동작해야 하므로
+    // ERROR 가 아니라 WARN 이다.
+    std::string profile_csv;
+    pnh.param<std::string>("lane_profile",
+                           profile_csv,
+                           ros::package::getPath("autonomous_driving") + "/map/lane_profile.csv");
+    if (merge_profile_.load(profile_csv) && lane_table_.loaded()) {
+      // "지금 차로표 범위 안인가" 판정용 전체경로 누적거리. build_lane_profile.py 가
+      // s 를 lane_table.csv 점 위 누적거리로 계산하므로 여기서도 같은 기준으로 만든다.
+      // (/local_path 는 ~140점/약 70m 짜리 짧은 창이라 거기서 구간을 찾으면 안 된다 -
+      //  2026-09-24 실주행에서 끝점을 못 찾아 기능이 안 켜진 적이 있다.)
       full_cum_.assign(lane_table_.size(), 0.0);
       for (std::size_t i = 1; i < lane_table_.size(); ++i) {
         full_cum_[i] = full_cum_[i - 1] + std::hypot(
             lane_table_.at(i).x - lane_table_.at(i - 1).x,
             lane_table_.at(i).y - lane_table_.at(i - 1).y);
       }
-      for (const auto& z : merge_table_.zones()) {
-        const std::size_t i0 = lane_table_.nearestIndex(z.start_x, z.start_y, z.match_r);
-        const std::size_t i1 = lane_table_.nearestIndex(z.end_x, z.end_y, z.match_r);
-        if (i0 == road::kNoIndex || i1 == road::kNoIndex || full_cum_.empty()) {
-          ROS_WARN("[lattice] lane_merge zone not found in lane_table (start=%.1f,%.1f end=%.1f,%.1f) - skipped",
-                   z.start_x, z.start_y, z.end_x, z.end_y);
-          merge_zone_s0_.push_back(-1.0);
-          merge_zone_s1_.push_back(-1.0);
-          continue;
-        }
-        double s0 = full_cum_[i0], s1 = full_cum_[i1];
-        if (s0 > s1) std::swap(s0, s1);
-        merge_zone_s0_.push_back(s0);
-        merge_zone_s1_.push_back(s1);
-        ROS_INFO("[lattice] lane_merge zone resolved: s=%.1f~%.1f (%.1fm), lane_steps=%d",
-                 s0, s1, s1 - s0, z.lane_steps);
-      }
+      ROS_INFO("[lattice] lane_merge profile loaded: s=%.0f~%.0f (4차로 끝 s=%.0f, 1차로 끝 s=%.0f) (%s)",
+               merge_profile_.rangeStart(), merge_profile_.rangeEnd(),
+               merge_profile_.curve(4).endS(), merge_profile_.curve(1).endS(),
+               profile_csv.c_str());
     } else {
-      ROS_WARN("[lattice] cannot read lane_merge_table: %s - proactive merge is OFF", merge_csv.c_str());
+      merge_profile_ = lane_merge::LaneProfile();
+      ROS_WARN("[lattice] cannot use lane_profile: %s - proactive merge is OFF", profile_csv.c_str());
     }
 
     sub_path_ = nh.subscribe("/local_path", 1, &LatticePlanner::pathCb, this);
@@ -172,8 +152,14 @@ private:
   // 하는 "알려진 고정 구간"에서만 쓴다 - 일반 반응형 회피는 이 값을 절대
   // 안 고르도록 BASE_WEIGHT 를 극단적으로 크게 둔다(아래). lane_merge 쪽만
   // run() 에서 blocked[] 를 확인한 뒤 명시적으로 override 해서 고른다.
-  const std::vector<double> LANE_OFFSET  = {0.0, -1.0, -2.0, -3.0, -LANE_WIDTH, LANE_WIDTH,
-                                            2.0 * LANE_WIDTH, 3.0 * LANE_WIDTH};
+  //
+  // 마지막 원소는 lane_merge 전용 "동적 슬롯"이다 (2026-10-01). 실측 차로표(lane_profile)의
+  // 오프셋은 3.51 의 정수배가 아니라서(차로가 합쳐지는 구간에서 계속 변함) 고정값 후보로는
+  // 못 표현한다. run() 이 매 틱 이 슬롯 값을 목표 오프셋으로 덮어쓰고, 안 쓸 땐 아래
+  // 기본값(3*LANE_WIDTH)으로 둔다. BASE_WEIGHT 가 1000 이라 selectLane 이 스스로는 절대
+  // 안 고르고, lane_merge 가 blocked[] 를 확인한 뒤 명시적으로 override 할 때만 쓰인다.
+  std::vector<double> LANE_OFFSET  = {0.0, -1.0, -2.0, -3.0, -LANE_WIDTH, LANE_WIDTH,
+                                      3.0 * LANE_WIDTH, 3.0 * LANE_WIDTH};
 
   // 비용.
   //
@@ -329,12 +315,11 @@ private:
   // 2026-09-03 실패: 오탐으로 우측 -3.51 을 골랐는데 12m 앞에서 우측 차로가
   // 끝나 인도로 올라갔다. 전역경로의 75% 가 우측 차로 없는 구간이다.
   road::LaneTable lane_table_;
-  lane_merge::ZoneTable merge_table_;
+  lane_merge::LaneProfile merge_profile_;   // 실측 차로별 (s, 오프셋) 표
   lane_merge::MergeParams merge_params_;
-  lane_merge::StepTracker merge_step_;  // 래칫형 진행도 - 목표가 매 틱 흔들리지 않게
-  std::vector<double> full_cum_;       // lane_table_ 전체 점들의 누적거리 (한 번만 계산)
-  std::vector<double> merge_zone_s0_;  // merge_table_.zones() 와 같은 순서, 전체경로 s 기준
-  std::vector<double> merge_zone_s1_;  // 못 찾은 구간은 -1
+  bool merge_immediate_ = false;            // 이번 틱 merge 슬롯을 차 바로 앞에서 시작할지
+  lane_merge::LaneTracker merge_tracker_;   // 몇 차로에 정착했는지 - 래칫이라 목표가 안 흔들림
+  std::vector<double> full_cum_;            // lane_table_ 전체 점들의 누적거리 (한 번만 계산)
   // 후보별 "도로 안인가". generateCandidates 가 채우고 selectLane 이 쓴다.
   std::vector<char> cand_allowed_;
 
@@ -414,6 +399,27 @@ private:
     return (best < 0) ? -1.0 : cum[best];
   }
 
+  // (x,y) 를 **전역경로(lane_table_)** 위로 투영해 (전체경로 s[m], 부호 있는 횡오프셋 d[m],
+  // 좌측 +)를 구한다. lane_merge 의 d_ego 는 반드시 이걸로 재야 한다: lane_centering 을 켜면
+  // lattice 가 보는 local_path_ 가 차선인지로 보정된 경로로 바뀌는데, 그 기준으로 d 를 재면
+  // 차가 실제로는 버스전용차로 쪽으로 밀려 있어도 보정 경로가 차를 따라와 d 가 0.6m 처럼
+  // 멀쩡하게 나온다(2026-10-01 실주행). 실측 차로표(lane_profile)도 전역경로 기준이다.
+  bool globalSD(double x, double y, double* out_s, double* out_d) const
+  {
+    const std::size_t i = lane_table_.nearestIndex(x, y, 20.0);
+    if (i == road::kNoIndex || i >= full_cum_.size()) return false;
+    const std::size_t a = (i > 0) ? i - 1 : i;
+    const std::size_t b = (i + 1 < lane_table_.size()) ? i + 1 : i;
+    const double tx = lane_table_.at(b).x - lane_table_.at(a).x;
+    const double ty = lane_table_.at(b).y - lane_table_.at(a).y;
+    const double tl = std::hypot(tx, ty);
+    if (tl < 1e-9) return false;
+    const double dx = x - lane_table_.at(i).x, dy = y - lane_table_.at(i).y;
+    *out_s = full_cum_[i];
+    *out_d = (tx / tl) * dy - (ty / tl) * dx;
+    return true;
+  }
+
   // (x,y) 를 local_path_ 위로 투영해 (경로상 s[m], 부호 있는 횡거리 d[m])를
   // 구한다. d 는 LANE_OFFSET 과 같은 부호 규약(좌측 +)이다. lane_merge 가
   // "자차가 실제로 몇 칸째 정착했는지" 를 판단하는 데 쓴다. local_path_ 가
@@ -440,7 +446,11 @@ private:
     const double pyaw = pathYawAt(local_path_, best);
     const double vx = x - local_path_.poses[best].pose.position.x;
     const double vy = y - local_path_.poses[best].pose.position.y;
-    *out_s = cum[best];
+    // local_path_ 는 차에서 시작하므로 차 뒤에 있는 물체는 최근접점이 항상 첫 점(best==0)이라
+    // s 가 0 으로 눌린다 - 뒤 30m 의 차와 나란한 차를 구분 못 한다. 끝점이면 앞쪽도 같다.
+    // 그래서 양 끝에서는 접선 방향 성분을 더해 경로 밖(뒤/앞)으로 연장한 s 를 쓴다.
+    const double along = std::cos(pyaw) * vx + std::sin(pyaw) * vy;
+    *out_s = cum[best] + ((best == 0 || best + 1 == n) ? along : 0.0);
     *out_d = std::cos(pyaw) * vy - std::sin(pyaw) * vx;   // 좌측 +
     if (out_yaw) *out_yaw = pyaw;
     return true;
@@ -554,7 +564,11 @@ private:
     cand_allowed_.clear();
     cand_accel_limit_ = a_lat;
 
-    for (double off : LANE_OFFSET) {
+    for (std::size_t ci = 0; ci < LANE_OFFSET.size(); ++ci) {
+      const double off = LANE_OFFSET[ci];
+      // lane_merge 동적 슬롯(마지막)은 장애물 회피가 아니라 "지금 바로" 옆 차로 곡선으로
+      // 붙는 용도라, 시작을 뒤로 미루지 않고 차 바로 앞에서 시작한다(아래 참고).
+      const bool is_merge_slot = merge_immediate_ && (ci + 2 >= LANE_OFFSET.size());
       nav_msgs::Path cand;
       cand.header.frame_id = "map";
       const double a_off = std::fabs(off);
@@ -608,6 +622,15 @@ private:
         // 후보 0 은 기동이 아니라 탐지 지평이다. 차 기준이 맞다.
         x_end    = reach0;
         hold_end = reach0;   // 아래에서 TAIL_EXTEND 로 조금 연장한다
+      } else if (is_merge_slot) {
+        // ⚠️ 2026-10-01 실주행 발견: 아래 일반 회피 로직은 "장애물(s_mid) 앞에서 끝나도록
+        // 역산해 시작점을 최대한 뒤로 민다" 라서, merge 도 그걸 타면 곡선이 차에서 20~30m
+        // 앞에서야 갈라져 부채꼴이 멀리 생겼다. merge 에는 장애물이 없으니 차 바로 앞에서
+        // 시작(x_start=0)해 전이 길이 L 만큼만 쓰고, 그 뒤는 짧게(MERGE_HOLD) 유지한다.
+        const double reach_all = cum.empty() ? 0.0 : cum.back();
+        const double MERGE_HOLD = 15.0;
+        x_end    = std::min(std::max(L, 2.0), std::max(reach_all - 1.0, 2.0));
+        hold_end = std::min(reach_all, x_end + MERGE_HOLD);
       } else {
         const double s_mid = sp.mid();                       // 장애물의 경로상 위치
         x_end = std::min(s_mid, std::max(s_mid - COMPLETE_MARGIN, L));
@@ -617,7 +640,7 @@ private:
         // "안 부딪힌다" 고 잘못 판정한다(경로가 거기까지 안 가니까).
         hold_end = std::max(x_end, sp.s_last + COMPLETE_MARGIN);
       }
-      double x_start = (a_off < 1e-9) ? 0.0 : std::max(0.0, x_end - L);
+      double x_start = (a_off < 1e-9 || is_merge_slot) ? 0.0 : std::max(0.0, x_end - L);
 
       // 미션 게이트: 정지선을 넘기 전에는 옆으로 나가지 않는다.
       //
@@ -1097,99 +1120,122 @@ private:
     // 증상의 원인). 콘 반응형 회피와 merge 는 같은 문제(콘 구간)에 대한
     // 응답이라 반응형이 우선할 이유가 없다 - sp 와 무관하게 항상 계산한다.
     bool merge_active = false;
-    double merge_offset = 0.0;
+    double merge_hold_offset = 0.0, merge_move_offset = 0.0;
+    bool merge_want_move = false;
     double merge_deadline_limit = behavior::kNoLimit;
     Span merge_sp;
-    if (merge_table_.loaded() && lane_table_.loaded() && has_odom_) {
-      double d_ego = 0.0;
-      double s_ego_local = 0.0;   // local_path_ 기준 - d_ego 계산용, span 에도 씀
+    if (merge_profile_.loaded() && lane_table_.loaded() && has_odom_) {
+      double d_loc = 0.0;
+      double s_ego_local = 0.0;   // local_path_ 기준 - NPC 틈(gap) 계산, 후보 span 용
       const bool have_local =
           lateralAndS(odom_.pose.pose.position.x, odom_.pose.pose.position.y,
-                     cum, &s_ego_local, &d_ego);
+                     cum, &s_ego_local, &d_loc);
 
-      // "지금 구간 안인가" 는 local_path(짧은 창) 가 아니라 lane_table_(전체
-      // 코스) 기준 s 로 판정한다 - 위 생성자 주석 참고. 구간이 local_path 창
-      // (~70m)보다 길면 local 기준으로는 끝점을 절대 못 찾는다.
-      const std::size_t ego_idx = lane_table_.nearestIndex(
-          odom_.pose.pose.position.x, odom_.pose.pose.position.y);
+      // 전역경로 기준 (s, d) - 차로표/d_ego 판정은 전부 이 기준(globalSD 주석 참고). 반경 20m
+      // 는 버스전용차로 경계(기록경로에서 최대 ~14.6m)까지 넉넉히 덮는다. 3m 기본값이면 2·1차로
+      // 에서 매칭이 실패해 추적기가 리셋되고 4차로 마감 속도 0 으로 정지했다(2026-10-01).
+      double d_ego = 0.0;
+      bool in_range = false;
+      double s_g = 0.0;           // 전체경로 기준 s (차로표와 같은 기준)
+      const bool have_glob = globalSD(odom_.pose.pose.position.x,
+                                      odom_.pose.pose.position.y, &s_g, &d_ego);
+      if (have_local && have_glob)
+        in_range = (s_g >= merge_profile_.rangeStart() && s_g <= merge_profile_.rangeEnd());
 
-      const lane_merge::Zone* z = nullptr;
-      double zone_remaining = -1.0;   // 이 구간(z) 끝까지 남은 거리 [m] - 마감 감속용
-      if (have_local && ego_idx != road::kNoIndex) {
-        const double s_ego_global = full_cum_[ego_idx];
-        const auto& zones = merge_table_.zones();
-        for (std::size_t zi = 0; zi < zones.size(); ++zi) {
-          if (merge_zone_s0_[zi] < 0.0) continue;  // 생성자에서 못 찾은 구간
-          if (s_ego_global >= merge_zone_s0_[zi] && s_ego_global <= merge_zone_s1_[zi]) {
-            z = &zones[zi];
-            zone_remaining = merge_zone_s1_[zi] - s_ego_global;
-            break;
-          }
-        }
-      }
-      if (!z) {
-        merge_step_.reset();   // 구간 밖이면 진행도 초기화 - 다음 진입 때 0칸부터
+      if (!in_range) {
+        merge_tracker_.reset();   // 범위 밖이면 4차로부터 다시(다음 진입/다음 바퀴)
       } else {
-        const double target = merge_step_.next(z->lane_steps, d_ego, merge_params_);
+        const lane_merge::LaneProfile& prof = merge_profile_;
+        const int next_lane = merge_tracker_.update(prof, s_g, d_ego, merge_params_);
+        const int cur_lane = merge_tracker_.lane();
+        const double look_s = s_g + merge_params_.lookahead;
 
-        // 마감 감속: 이 구간이 끝나기 전 최소 1칸(4->3)은 넘어가 있어야 한다.
-        // 못 넘었으면 남은 거리에 비례해서 속도를 줄인다 - 사용자 요청
-        // (2026-09-24): "옆에 차 있으면 속도 줄여서라도 넘어가야지".
-        if (zone_remaining >= 0.0) {
-          merge_deadline_limit = lane_merge::deadlineSpeedLimit(
-              merge_step_.committedStep(), zone_remaining, merge_params_);
+        // 마감: 지금 있는 차로가 끝나기 전에 옆 차로로 넘어가 있어야 한다. 못 넘었으면
+        // 남은 거리에 비례해 속도를 줄여 빈틈을 만든다("옆에 차 있어도 속도 줄여서라도").
+        merge_deadline_limit = lane_merge::deadlineSpeedLimit(
+            merge_tracker_.done(), prof.curve(cur_lane).endS() - s_g, merge_params_);
+
+        // 지금 차로 곡선을 따라가는 게 기본(대기 중에도 기준경로(offset 0)로 되돌아가면
+        // 안 된다 - 차로가 합쳐지며 곡선이 기준경로에서 벗어나 있다). 옆 차로에 안전한
+        // 틈이 있을 때만 그 차로 곡선으로 옮긴다.
+        // 후보를 2개 낸다: "현재 차로 유지"(hold)와 "옆 차로로 이동"(move). 이동이 막히면
+        // (blocked) 유지 쪽을 써야 한다 - 아니면 selectLane 기본 선택(기준경로 offset 0으로
+        // 복귀)으로 떨어져 차가 지금 차로를 벗어나 뒤로 밀려난다(2026-10-01 실주행: 2->1
+        // 이동이 막힐 때마다 d_ego 가 3.4 -> 1.7 로 줄었다).
+        // 오프셋은 전역경로 기준이지만 후보경로(generateCandidates)는 local_path_ 기준이다.
+        // lane_centering 으로 local_path_ 가 보정돼 있으면 둘이 다르므로, 앞쪽 look 지점에서
+        // local_path_ 가 전역경로에서 얼마나 떨어져 있는지(d_path)를 빼서 환산한다. 보정이
+        // 없으면 d_path≈0 이라 그대로다.
+        double d_path = 0.0;
+        {
+          std::size_t i_look = 0;
+          const double s_look_local = s_ego_local + merge_params_.lookahead;
+          while (i_look + 1 < cum.size() && cum[i_look] < s_look_local) ++i_look;
+          double s_dummy = 0.0;
+          if (i_look < local_path_.poses.size())
+            globalSD(local_path_.poses[i_look].pose.position.x,
+                     local_path_.poses[i_look].pose.position.y, &s_dummy, &d_path);
         }
 
-        if (target > 1e-6) {
-          // 목표 차로에 NPC 가 있으면(속도까지 감안해서) 그쪽으로 안 민다 -
-          // 사람처럼 "빈 틈 날 때까지 대기" 하게 한다.
+        double hold_off = prof.curve(cur_lane).at(look_s);   // 전역경로 기준
+        double move_off = hold_off;
+        bool want_move = false;
+        if (!merge_tracker_.done()) {
+          const double next_off = prof.curve(next_lane).at(look_s);   // 전역경로 기준
+
+          // 옆 차로 물체 목록. NPC(속도 아는 것) + obstacle_list 의 차 크기 물체(속도 모름).
+          // 카메라는 앞만 보므로 옆/뒤 차는 대부분 라이다로만 잡혀 obstacle 로 들어오고 속도가
+          // 0 으로 나온다(tracking 이 정적물은 안 추적한다). 그걸 안 보면 옆차를 못 본다.
           std::vector<lane_merge::NpcState> npcs;
-          npcs.reserve(objs_.npc_list.size());
-          for (const auto& n : objs_.npc_list) {
+          auto add_obj = [&](const morai_msgs::ObjectStatus& n, bool speed_known) {
             double s_n = 0.0, d_n = 0.0, yaw_n = 0.0;
-            if (!lateralAndS(n.position.x, n.position.y, cum, &s_n, &d_n, &yaw_n)) continue;
-            const double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
-            const double v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
-            npcs.push_back({s_n, d_n, v_s});
-          }
-          // ego_.velocity 는 MORAI UDP 원본 km/h (generateCandidates 와 같은
-          // 출처/단위 - odom_.twist 는 이 팀 OdomBlender 가 못 채우는 필드라
-          // 믿지 않는다, autonomous_driving.launch 주석 참고).
+            if (!lateralAndS(n.position.x, n.position.y, cum, &s_n, &d_n, &yaw_n)) return;
+            lane_merge::NpcState st;
+            st.s = s_n; st.d = d_n;
+            st.half_w = std::max(0.5, 0.5 * std::min(n.size.x, n.size.y));
+            st.speed_known = speed_known;
+            if (speed_known) {
+              const double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
+              st.v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
+            }
+            npcs.push_back(st);
+          };
+          for (const auto& n : objs_.npc_list) add_obj(n, true);
+          for (const auto& n : objs_.obstacle_list)
+            if (std::max(n.size.x, n.size.y) >= 2.0) add_obj(n, false);   // 콘/가로등 같은 작은 건 제외
+          // ego_.velocity 는 MORAI UDP 원본 km/h (generateCandidates 와 같은 출처/단위).
           const double v_ego = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
 
-          if (lane_merge::gapAccepted(target, s_ego_local, v_ego, npcs, merge_params_,
-                                      LANE_WIDTH / 2.0)) {
-            // generateCandidates 에 넘길 span 은 local_path_ 기준이어야 한다
-            // (cum 도 그 기준). 구간 끝이 지금 보이는 local_path 안에 있으면
-            // (구간을 거의 다 지났을 때) 그 지점에서 정확히 끝내고, 안 보이면
-            // (아직 구간 초입/중간) 일단 지금 보이는 데까지는 계속 목표
-            // 오프셋을 물고 간다 - 다음 틱에 local_path 가 갱신되면 다시 계산.
-            double s_end_local = -1.0;
-            for (std::size_t i = 0; i < local_path_.poses.size(); ++i) {
-              const double dx = local_path_.poses[i].pose.position.x - z->end_x;
-              const double dy = local_path_.poses[i].pose.position.y - z->end_y;
-              if (std::hypot(dx, dy) < z->match_r) { s_end_local = cum[i]; break; }
-            }
-            // generateCandidates 의 x_end 계산은 sp.mid() = (s_first+s_last)/2
-            // 에서 기동을 끝내려 한다. s_first=0 이면 mid()=reach/2 라 전이가
-            // 너무 압축되고(2026-09-24 1차 실주행: 조향이 거칠고 "골뱅이"),
-            // s_first=s_last=reach(=mid()=reach) 로 해봤더니 이번엔 반대로
-            // 너무 길어져서 근거리(pure_pursuit 전방주시 ~20m 안) 조향이
-            // 거의 안 나오고 차선변경 자체가 안 됐다(2026-09-24 2차 실주행).
-            // 그 중간(mid()=reach*0.65)으로 조정 - 실측하면서 더 맞출 것.
-            const double MID_FRACTION = 0.55;  // mid() = reach * 이 값
-            const double reach = (s_end_local >= 0.0) ? s_end_local
-                                                       : (cum.empty() ? 0.0 : cum.back());
-            merge_sp.valid   = true;
-            merge_sp.s_first = reach * (2.0 * MID_FRACTION - 1.0);
-            merge_sp.s_last  = reach;
-            merge_offset     = target;
-            merge_active     = true;
-            ROS_INFO_THROTTLE(1.0,
-                "[lattice] lane_merge active: d_ego=%.2f target=%.2f reach=%.1f",
-                d_ego, target, reach);
+          if (lane_merge::gapAccepted(next_off - d_path, s_ego_local, v_ego, npcs, merge_params_)) {
+            move_off = next_off;
+            want_move = true;
           }
         }
+
+        // 버스전용차로 경계는 절대 못 넘는다 - 실측 경계선(bus)에서 여유를 뺀 값이 상한.
+        // 지도(lane_table)의 left_ok 는 이 구간에서 믿을 수 없다(구간 끝까지 계속 1).
+        if (prof.has(0)) {
+          const double cap = prof.curve(0).at(look_s) - merge_params_.bus_margin;
+          hold_off = std::min(hold_off, cap);
+          move_off = std::min(move_off, cap);
+        }
+        const double target_off = want_move ? move_off : hold_off;   // 전역경로 기준(로그용)
+        merge_hold_offset = hold_off - d_path;    // local_path_ 기준으로 환산
+        merge_move_offset = move_off - d_path;
+        merge_want_move   = want_move;
+
+        // generateCandidates 에 넘길 span 은 local_path_ 기준(cum). mid() 가 reach*0.55 를
+        // 가리키게 해서 전이곡선이 너무 짧거나(거침) 너무 길지(안 꺾임) 않게 한다.
+        const double MID_FRACTION = 0.55;
+        const double reach = cum.empty() ? 0.0 : cum.back();
+        merge_sp.valid   = true;
+        merge_sp.s_first = reach * (2.0 * MID_FRACTION - 1.0);
+        merge_sp.s_last  = reach;
+        merge_active     = true;
+        ROS_INFO_THROTTLE(1.0,
+            "[lattice] lane_merge lane=%d->%d s=%.0f d_ego(global)=%.2f target=%.2f d_path=%.2f deadline_v=%.1f",
+            cur_lane, next_lane, s_g, d_ego, target_off, d_path,
+            merge_deadline_limit < 1e5 ? merge_deadline_limit : -1.0);
       }
     }
 
@@ -1243,6 +1289,11 @@ private:
     // sp(콘 하나 기준의 좁은 구간)를 쓰면 전이곡선이 눌려 짜인다(2026-09-24
     // 확인, 골뱅이 경로 원인 후보 중 하나).
     const Span& gen_sp = merge_active ? merge_sp : sp;
+    // lane_merge 동적 슬롯(LANE_OFFSET 마지막 원소)을 이번 틱 목표 오프셋으로 채운다.
+    // merge 가 안 켜졌을 땐 기본값(3*LANE_WIDTH)으로 되돌려 둔다.
+    LANE_OFFSET[LANE_OFFSET.size() - 2] = merge_active ? merge_hold_offset : 3.0 * LANE_WIDTH;
+    LANE_OFFSET[LANE_OFFSET.size() - 1] = merge_active ? merge_move_offset : 3.0 * LANE_WIDTH;
+    merge_immediate_ = merge_active;
     std::vector<nav_msgs::Path> cands = generateCandidates(cum, gen_sp, mission);
     if (cands.empty()) {
       pub_path_.publish(local_path_);
@@ -1257,28 +1308,31 @@ private:
     std::vector<bool> blocked;
     int best = selectLane(cands, obs, blocked);
 
-    // lane_merge 로 정해진 목표 오프셋이 있으면, 그 후보가 "충돌 없이 실제로
-    // 존재"할 때만 강제로 고른다. BASE_WEIGHT 에서 이 두 오프셋(+2/+3*LANE_WIDTH)
-    // 을 극단적으로 비싸게 둬서 selectLane 스스로는 절대 안 고르므로, 여기서
-    // 명시적으로 override 하는 게 유일한 선택 경로다 - 콘 회피의 충돌판정
-    // 자체(blocked[])는 그대로 존중한다(안전망 유지).
+    // lane_merge: 이동 슬롯(마지막) -> 유지 슬롯(그 앞) 순서로, "충돌 없이 실제로 존재"하는
+    // 첫 후보를 고른다. BASE_WEIGHT 가 1000 이라 selectLane 스스로는 절대 안 고르므로 여기서
+    // 명시적으로 override 하는 게 유일한 선택 경로다. 충돌판정(blocked[])은 그대로 존중한다
+    // (안전망 유지 - 실제 NPC/장애물에 걸리면 안 쓴다). 둘 다 막히면 selectLane 결과를
+    // 그대로 두고(ACC 가 감속) 아래 진단 로그를 남긴다.
     if (merge_active) {
-      for (std::size_t i = 0; i < LANE_OFFSET.size(); ++i) {
-        if (std::fabs(LANE_OFFSET[i] - merge_offset) < 1e-6) {
-          const bool is_blocked = (i < blocked.size() && blocked[i]);
-          const bool is_allowed = cand_allowed_.empty() ||
-              (i < cand_allowed_.size() && cand_allowed_[i]);
-          if (!is_blocked && is_allowed) {
-            best = static_cast<int>(i);
-          } else {
-            // 3번 증상("옆차로 비었는데 2->1 안 넘어감") 진단용. blocked 면
-            // 충돌판정(장애물), !allowed 면 도로경계 게이트(지도 데이터) 때문.
-            ROS_WARN_THROTTLE(1.0,
-                "[lattice] lane_merge target %.2fm NOT taken - blocked=%d allowed=%d",
-                merge_offset, is_blocked, is_allowed);
-          }
-          break;
-        }
+      const std::size_t n_off = LANE_OFFSET.size();
+      auto usable = [&](std::size_t slot) {
+        const bool is_blocked = (slot < blocked.size() && blocked[slot]);
+        const bool is_allowed = cand_allowed_.empty() ||
+            (slot < cand_allowed_.size() && cand_allowed_[slot]);
+        return !is_blocked && is_allowed;
+      };
+      if (merge_want_move && usable(n_off - 1)) {
+        best = static_cast<int>(n_off - 1);
+      } else if (usable(n_off - 2)) {
+        best = static_cast<int>(n_off - 2);
+        if (merge_want_move)
+          ROS_WARN_THROTTLE(1.0,
+              "[lattice] lane_merge move %.2fm blocked - holding current lane %.2fm",
+              merge_move_offset, merge_hold_offset);
+      } else {
+        ROS_WARN_THROTTLE(1.0,
+            "[lattice] lane_merge hold %.2fm AND move %.2fm both blocked",
+            merge_hold_offset, merge_move_offset);
       }
     }
 
