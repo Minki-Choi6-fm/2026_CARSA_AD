@@ -32,6 +32,9 @@
 #include <cmath>
 #include <algorithm>
 #include <limits>
+#include <fstream>
+#include <iomanip>
+#include <cstdlib>
 
 // 차로 폭 [m]. 2026-07-31 시뮬 실측값이다.
 //   직선구간에서 차선 두 줄의 좌표 (72.85,-55.36) / (69.34,-55.44) 를 찍어
@@ -61,6 +64,13 @@ public:
     //    모를 때 안 나가면 ACC 가 속도를 줄인다. 두 실패의 무게가 다르다.
     std::string lane_csv;
     pnh.param<double>("merge_lat_accel", merge_lat_accel_, merge_lat_accel_);
+    // 반응형 회피가 켜질 때 그 순간 상황을 CSV 로 남긴다(오작동 원인 추적용). 꺼도 주행에는 영향 없다.
+    pnh.param<bool>("avoid_log", avoid_log_on_, true);
+    {
+      const char* home = std::getenv("HOME");
+      std::string def = std::string(home ? home : ".") + "/catkin_ws/logs/avoid_events.csv";
+      pnh.param<std::string>("avoid_log_path", avoid_log_path_, def);
+    }
     pnh.param<std::string>("lane_table",
                            lane_csv,
                            ros::package::getPath("autonomous_driving") + "/map/lane_table.csv");
@@ -283,6 +293,13 @@ private:
   ros::Subscriber sub_path_, sub_ego_, sub_obj_;
   ros::Publisher pub_path_, pub_cand_, pub_avoid_;
   ros::Timer timer_;
+  // 회피 이벤트 로그 (logAvoid 참고)
+  bool avoid_log_on_ = true;
+  std::string avoid_log_path_;
+  std::ofstream avoid_log_;
+  bool avoid_prev_ = false;
+  int avoid_ticks_ = 0;       // 이번 회피가 켜진 뒤 지난 틱 수
+  int avoid_gap_ticks_ = 0;   // 마지막으로 꺼진 뒤 지난 틱 수 (짧으면 깜빡임)
   nav_msgs::Path local_path_;
   morai_msgs::EgoVehicleStatus ego_;
   morai_msgs::ObjectStatusList objs_;
@@ -557,13 +574,15 @@ private:
   // 배치하려면 위치가 필요해서 값으로 바꿨고, 그 다음엔 끝(s_last)도 필요해졌다.
   // offset 을 유지할 구간이 "장애물을 지날 때까지" 여야 하기 때문이다. 판정식 자체는
   // 처음 그대로다.
-  Span blockedSpan(const std::vector<planning::PlanningObject>& obs, const std::vector<double>& cum)
+  Span blockedSpan(const std::vector<planning::PlanningObject>& obs, const std::vector<double>& cum,
+                   double clearance = -1.0)   // <0 이면 차 반폭+여유
   {
+    if (clearance < 0.0) clearance = CAR_HALF_WIDTH + SAFE_MARGIN;
     Span sp;
     auto blocked = [&](std::size_t i) {
       const auto& p = local_path_.poses[i];
       for (const auto& o : obs) {
-        if (boxClearance(p.pose.position.x, p.pose.position.y, o) < CAR_HALF_WIDTH + SAFE_MARGIN)
+        if (boxClearance(p.pose.position.x, p.pose.position.y, o) < clearance)
           return true;
       }
       return false;
@@ -1205,6 +1224,89 @@ private:
     return out.poses.size() > 1;
   }
 
+  // 반응형 회피(sp) 트리거 진단 로그: logs/avoid_events.csv
+  //
+  // 켜진 틱마다 한 줄(event=ON 첫 틱, HOLD 이후, OFF 꺼진 틱). 오작동("경로대로 가면 안 부딪히는데
+  // 갑자기 켜져서 흔들림")이 어떤 물체 때문인지 보려는 용도다. 막은 물체 중 경로에 가장 가까운 것
+  // 하나를 적는다. gap_ticks 는 직전 회피가 꺼진 뒤 몇 틱 만에 다시 켜졌는지 - 작으면 깜빡임이다.
+  // curv 는 자차 앞 약 8~16m 경로의 곡률 [1/m]: 곡선에서만 생기는지 보려는 값.
+  void logAvoid(const std::vector<planning::PlanningObject>& trig, const std::vector<double>& cum,
+                const Span& sp)
+  {
+    if (!avoid_log_on_) return;
+    const bool on = sp.valid && !trig.empty();
+    if (!on && !avoid_prev_) { ++avoid_gap_ticks_; return; }
+
+    if (!avoid_log_.is_open()) {
+      const bool fresh = !std::ifstream(avoid_log_path_).good();
+      avoid_log_.open(avoid_log_path_, std::ios::app);
+      if (!avoid_log_.is_open()) { avoid_log_on_ = false; return; }
+      if (fresh)
+        avoid_log_ << "t,event,ticks,gap_ticks,ego_x,ego_y,speed_kph,curv,s_first,s_last,"
+                      "obj_id,obj_name,obj_class,obj_x,obj_y,obj_len,obj_wid,obj_yaw,"
+                      "min_clear,clear_at_s,d_to_path,n_trigger\n";
+    }
+
+    const char* ev = on ? (avoid_prev_ ? "HOLD" : "ON") : "OFF";
+    if (on && !avoid_prev_) avoid_ticks_ = 0;
+    ++avoid_ticks_;
+
+    // 자차 앞 곡률: 경로 처음/8m/16m 세 점의 외접원
+    double curv = 0.0;
+    {
+      std::size_t a = 0, b = 0, c = 0;
+      for (std::size_t i = 0; i < cum.size(); ++i) {
+        if (b == 0 && cum[i] >= 8.0) b = i;
+        if (c == 0 && cum[i] >= 16.0) { c = i; break; }
+      }
+      if (b > 0 && c > 0) {
+        const auto& A = local_path_.poses[a].pose.position;
+        const auto& B = local_path_.poses[b].pose.position;
+        const auto& C = local_path_.poses[c].pose.position;
+        const double ab = std::hypot(B.x - A.x, B.y - A.y), bc = std::hypot(C.x - B.x, C.y - B.y),
+                     ca = std::hypot(A.x - C.x, A.y - C.y);
+        const double area2 = std::fabs((B.x - A.x) * (C.y - A.y) - (C.x - A.x) * (B.y - A.y));
+        if (ab * bc * ca > 1e-9) curv = 2.0 * area2 / (ab * bc * ca);
+      }
+    }
+
+    // 막은 물체 중 경로에 가장 가까운 것
+    const planning::PlanningObject* worst = nullptr;
+    double min_clear = 1e9, clear_s = 0.0;
+    for (const auto& o : trig) {
+      for (std::size_t i = 0; i < local_path_.poses.size(); ++i) {
+        const double c = boxClearance(local_path_.poses[i].pose.position.x,
+                                      local_path_.poses[i].pose.position.y, o);
+        if (c < min_clear) { min_clear = c; clear_s = cum[i]; worst = &o; }
+      }
+    }
+    double d_path = 0.0;
+    if (worst) {
+      const auto pr = planning::computePathRelation(*worst, odom_.pose.pose.position.x,
+                                                    odom_.pose.pose.position.y,
+                                                    buildDecisionPath());
+      d_path = pr.d;
+    }
+
+    avoid_log_ << std::fixed << std::setprecision(3) << ros::Time::now().toSec() << ',' << ev << ','
+               << avoid_ticks_ << ',' << (on && avoid_ticks_ == 1 ? avoid_gap_ticks_ : -1) << ','
+               << odom_.pose.pose.position.x << ',' << odom_.pose.pose.position.y << ','
+               << std::hypot(ego_.velocity.x, ego_.velocity.y) << ',' << curv << ','
+               << (sp.valid ? sp.s_first : -1.0) << ',' << (sp.valid ? sp.s_last : -1.0) << ',';
+    if (worst)
+      avoid_log_ << worst->id << ',' << worst->name << ',' << static_cast<int>(worst->object_class) << ','
+                 << worst->x << ',' << worst->y << ',' << worst->length << ',' << worst->width << ','
+                 << worst->yaw << ',' << min_clear << ',' << clear_s << ',' << d_path;
+    else
+      avoid_log_ << ",,,,,,,,,,";
+    avoid_log_ << ',' << trig.size() << '\n';
+    avoid_log_.flush();
+
+    if (!on) avoid_gap_ticks_ = 0;
+    else avoid_gap_ticks_ = 0;
+    avoid_prev_ = on;
+  }
+
   void run(const ros::TimerEvent&)
   {
     if (!(has_path_ && has_ego_ && has_obj_ && has_odom_)) return;
@@ -1215,6 +1317,7 @@ private:
     // 경로 누적거리와 "처음 막히는 구간". 기동을 장애물 기준으로 배치하는 데 쓴다.
     std::vector<double> cum = cumulativeS();
     Span sp = blockedSpan(trigger_obs, cum);
+    logAvoid(trigger_obs, cum, sp);
 
     // ---- lane_merge: 알려진 차로감소 구간 선제 합류 (2026-09-24) ----
     //

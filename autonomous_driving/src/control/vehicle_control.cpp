@@ -165,7 +165,10 @@ public:
 
         pnh_.param<double>("lookahead/curve_distance", curve_lookahead_, 8.75);
 
-        pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 3.5);
+        // 급커브 룩어헤드 3.5 -> 5.5 (2026-10-02). 3.5m 에서는 이득(2L/Ld)이 커서 경로가 조금만 흔들려도
+        // alpha 가 한 틱에 0.4rad 씩 튀며 조향이 +-40도 한계로 갔다(vehicle_control.csv, 23~31km/h 곡선).
+        // 더 멀리 보면 같은 alpha 에서 조향이 작아진다. 급커브에서 안쪽을 깎으면 다시 줄이면 된다.
+        pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 5.5);
 
         // 속도 비례 룩어헤드 (2026-10-01). 직진 16m 고정이면 100km/h 에서 0.58초 앞밖에 안 봐서
         // 차선 변경 같은 횡이동 구간에서 조향이 뒤늦게 따라붙었다. 구간별 기본 거리를 하한으로 두고

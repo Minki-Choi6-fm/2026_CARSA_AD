@@ -39,6 +39,7 @@ from std_msgs.msg import Bool, Int32
 from visualization_msgs.msg import Marker, MarkerArray
 from morai_msgs.msg import LaneLineArray, LaneLine
 
+from lib.lane_display_smooth import LineSmoother
 from lib.lane_fusion import select_mode, build_corrected_path, base_link_to_map, eval_poly
 from lib.lane_select import (LaneProfileTable, SelectParams, WidthEstimator, current_lane,
                              lane_offset_for_path, pick_boundaries)
@@ -59,6 +60,12 @@ LOCAL_PATH_SIZE = 140      # PathManager 생성자용 (path_tracker.py와 동일
 
 def _yaw_from_quat(q):
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class _DispLine(object):
+    """표시용 선 (평활화한 계수/범위). _line_marker 가 .coeff/.x_min/.x_max 만 쓴다."""
+    def __init__(self, coeff, x_min, x_max):
+        self.coeff, self.x_min, self.x_max = coeff, x_min, x_max
 
 
 class LanePathFusion(object):
@@ -104,6 +111,8 @@ class LanePathFusion(object):
         self._load_lane_table()
         self.prev_lane = None
         self.all_lines = []
+        self.disp_all = LineSmoother()
+        self.disp_chosen = LineSmoother(alpha=0.35)
         self.target_lane = 0
         self.target_stamp = None
 
@@ -325,13 +334,18 @@ class LanePathFusion(object):
 
     def _publish_markers(self, ref_points, left, right, status):
         arr = MarkerArray()
-        for i, ln in enumerate(self.all_lines):
-            arr.markers.append(self._line_marker(i, 'all', ln, (0.6, 0.4, 1.0, 0.7), 0.08))
-        for mid, ln in ((0, left), (1, right)):
-            if ln is None:
-                continue
+        # 표시 전용 평활화: 차가 피치/롤을 타면 선이 늘었다 줄었다 흔들려 보이므로
+        # 계수/범위를 시간 평균해서 그린다(제어에 쓰는 값은 건드리지 않는다).
+        now = rospy.get_time()
+        sm_all = self.disp_all.update(self.all_lines, now)
+        for i, (c, x0, x1) in enumerate(sm_all):
+            arr.markers.append(self._line_marker(i, 'all', _DispLine(c, x0, x1),
+                                                 (0.6, 0.4, 1.0, 0.7), 0.08))
+        chosen = [(mid, ln) for mid, ln in ((0, left), (1, right)) if ln is not None]
+        sm_ch = self.disp_chosen.update([ln for _, ln in chosen], now)
+        for (mid, ln), (c, x0, x1) in zip(chosen, sm_ch):
             col = (1.0, 0.0, 1.0, 1.0) if getattr(ln, 'synthesized', False) else (0.0, 1.0, 1.0, 1.0)
-            arr.markers.append(self._line_marker(mid, 'chosen', ln, col, 0.18))
+            arr.markers.append(self._line_marker(mid, 'chosen', _DispLine(c, x0, x1), col, 0.18))
         self.marker_pub.publish(arr)
 
     def _to_path_msg(self, points):

@@ -97,6 +97,9 @@
   <arg name="traffic_light"     default="false"/>  <!-- 신호등 체인. 검증 후 true 로 -->
   <arg name="intersection"      default="false"/>  <!-- 교차로 접근 서행. 검증 후 true 로 -->
   <arg name="limit_log"         default="true"/>   <!-- 어느 속도 제약이 이겼는지 logs/speed_limits.csv 에 기록(진단) -->
+  <arg name="frenet_mission"    default="true"/>  <!-- 정적장애물 미션을 Frenet 의 정해진 기동으로 처리(true) / 기존 lattice 에 맡김(false). planner:=frenet 일 때만 의미 -->
+  <arg name="planner"           default="frenet"/>  <!-- frenet(기본, 2026-10-02) | lattice: frenet 이면 일반 도로는 Frenet 비용 기반 플래너가, 고속도로/미션 구간은 기존 lattice 가 /lattice_path 를 낸다(path_mux). lattice 는 예전 동작 그대로 -->
+  <arg name="frenet_shadow"     default="false"/>  <!-- 새 Frenet 비용 기반 플래너를 그림자로 같이 띄운다(/frenet_path, 제어는 안 씀). logs/frenet_shadow.csv 에 lattice 와 비교 기록 -->
   <arg name="interrupt"         default="false"/>  <!-- 내 경로에 끼어들 차 예측(구간 구분 없음). 검증 후 true 로 -->
   <arg name="roundabout"        default="false"/>  <!-- 회전교차로 진입 양보(상대 차 도착시간 비교). 검증 후 true 로 -->
   <arg name="merge_lat_accel"   default="6.5"/>  <!-- 차로 합류 곡선 횡가속 예산 [m/s^2]. 클수록 옆 차로에 빨리 들어간다(예전 일반 회피 예산 2.94) -->
@@ -295,6 +298,9 @@
   <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen">
     <!-- lane_centering:=true 면 융합 결과(/local_path_corrected)를 본다. false 면 자기 자신으로 remap(무동작). -->
     <remap from="/local_path" to="$(arg local_path_topic)"/>
+    <!-- planner:=frenet 이면 lattice 는 /lattice_path_old 로 내고, path_mux 가 구간별로 골라 /lattice_path 로 낸다 -->
+    <remap if="$(eval arg('planner') == 'frenet')" from="/lattice_path" to="/lattice_path_old"/>
+    <remap if="$(eval arg('planner') == 'frenet')" from="/speed_limit/avoid" to="/speed_limit/avoid_old"/>
     <!-- lane_merge:=false(기본) 면 존재하지 않는 경로를 줘서 lane_profile
          로드가 조용히 실패하게 한다(WARN만 찍고 기능 꺼짐) - lattice_planner.cpp
          생성자가 이미 그렇게 설계돼 있음(lane_table_ 과 달리 ERROR 아님). -->
@@ -303,6 +309,17 @@
            value="$(find autonomous_driving)/map/lane_profile.csv"/>
     <param unless="$(arg lane_merge)" name="lane_profile"
            value="$(find autonomous_driving)/map/__lane_merge_disabled__.csv"/>
+  </node>
+
+  <!-- Frenet 비용 기반 플래너 (그림자 모드): lattice_planner 와 같은 입력을 보고 /frenet_path 만 낸다.
+       제어에는 연결하지 않는다. rviz 에서 /frenet_candidates(MarkerArray), /frenet_path(Path)로 비교. -->
+  <node if="$(eval arg('frenet_shadow') or arg('planner') == 'frenet')" pkg="autonomous_driving" type="frenet_planner" name="frenet_planner" output="screen">
+    <remap from="/local_path" to="$(arg local_path_topic)"/>
+    <param name="mission" value="$(arg frenet_mission)"/>
+  </node>
+  <node if="$(eval arg('planner') == 'frenet')" pkg="autonomous_driving" type="path_mux.py" name="path_mux" output="screen">
+    <!-- frenet_mission:=true 면 미션 반경도 Frenet 이 운전한다(반경 0). false 면 55m 는 lattice -->
+    <param name="lattice_zone_r" value="$(eval 0.0 if arg('frenet_mission') else 55.0)"/>
   </node>
 
   <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가
