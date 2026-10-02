@@ -68,10 +68,10 @@ class FrenetPlanner {
     pnh.param("mission_offset", m_offset_, 3.0);
     pnh.param("mission_pass_m", m_pass_m_, 6.0);
     // 장애물을 지난 뒤: 유지 거리, 복귀 길이(속도가 올라가도 완만하도록 길게), 복귀 중 속도 상한
-    pnh.param("mission_hold_after", m_hold_after_, 4.0);
+    pnh.param("mission_hold_after", m_hold_after_, 3.0);
     // 복귀 길이: 최소값. 실제 길이는 그 시점 속도에서 횡가속이 mission_return_accel 을 넘지 않는 최소 길이로 자동 계산한다.
-    pnh.param("mission_return_len", m_return_len_, 10.0);
-    pnh.param("mission_return_accel", m_return_accel_, 4.9);
+    pnh.param("mission_return_len", m_return_len_, 8.0);
+    pnh.param("mission_return_accel", m_return_accel_, 7.0);
     // 복귀 중 속도 상한: 0 이면 없음(기본). 양수면 그 km/h 로 누른다.
     double rs = 0.0;
     pnh.param("mission_return_speed_kph", rs, 0.0);
@@ -549,7 +549,7 @@ class FrenetPlanner {
   double m_obs_x_ = -60.610, m_obs_y_ = -142.178, m_match_r_ = 5.0;
   double m_stop_x_ = -59.833, m_stop_y_ = -155.393;
   double m_clear_ = 1.6, m_margin_ = 0.7;
-  double m_hold_after_ = 4.0, m_return_len_ = 10.0, m_return_accel_ = 4.9, m_return_speed_ = 1e6;
+  double m_hold_after_ = 3.0, m_return_len_ = 8.0, m_return_accel_ = 7.0, m_return_speed_ = 1e6;
   double m_ret_len_eff_ = 0.0;
   double m_target_ = -2.8;
   bool m_target_valid_ = false;

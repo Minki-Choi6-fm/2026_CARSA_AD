@@ -71,6 +71,15 @@ public:
     pnh.param("accel_rate_limit", params_.accel_rate_limit, params_.accel_rate_limit);
     pnh.param("rate_limit_windup", params_.rate_limit_windup, params_.rate_limit_windup);
     cruise_ = cruise_kmh / 3.6;
+    bool require_traffic_light = false;
+    pnh.param("require_traffic_light", require_traffic_light, false);
+    if (require_traffic_light) {
+      // Enabled but absent/dead traffic planner must not silently release STOP.
+      limits_[LIM_TRAFFIC_LIGHT].stamp = 0.0;
+      limits_[LIM_TRAFFIC_LIGHT].value = 0.0;
+      limits_[LIM_TRAFFIC_LIGHT].on_stale = behavior::StaleAction::Conservative;
+      limits_[LIM_TRAFFIC_LIGHT].stale_value = 0.0;
+    }
 
     // 보행자만 다른 정책을 쓴다. 안전이 걸린 제약이라 끊겼다고 무시할 수 없지만,
     // 그렇다고 0 으로 세우면 영영 못 간다. 그 사이를 택해 크루즈의 절반으로 간다.
