@@ -10,6 +10,7 @@
 #include <ros/transport_hints.h>
 
 #include <morai_msgs/CtrlCmd.h>
+#include <morai_msgs/EgoVehicleStatus.h>
 
 #include <tf/tf.h>
 
@@ -332,6 +333,13 @@ public:
 
         sub_odom_ = nh_.subscribe("/odom", 1, &VehicleControllerNode::odomCallback, this);
 
+        // 속도는 /ego_status(MORAI 가 준 시뮬 기준 실제 속도) 를 쓴다. /odom 의 twist 는 위치추정이 시뮬 배속(r)을
+        // 곱해 벽시계 기준으로 줄여서 내는 값이라, 시뮬이 느려지면(r<1) 제어가 그 값을 목표에 맞추고 실제 속도는
+        // 목표 / r 이 된다(r=0.84: 고속도로 100 -> 119 km/h, 터널 59 -> 70 km/h). 계획(acc/lattice)은 이미
+        // /ego_status 를 본다. 위치/자세는 계속 /odom 을 쓴다.
+        pnh_.param<bool>("speed_from_ego_status", use_ego_speed_, true);
+        sub_ego_status_ = nh_.subscribe("/ego_status", 1, &VehicleControllerNode::egoStatusCallback, this);
+
         sub_imu_ = nh_.subscribe("/imu", 1, &VehicleControllerNode::imuCallback, this);
 
         sub_lattice_path_ =
@@ -402,6 +410,9 @@ private:
     ros::NodeHandle pnh_;
 
     ros::Subscriber sub_odom_;
+    ros::Subscriber sub_ego_status_;
+    bool use_ego_speed_ = true;
+    ros::Time ego_speed_time_;
     ros::Subscriber sub_imu_;
 
     ros::Subscriber sub_lattice_path_;
@@ -926,9 +937,29 @@ private:
         // odometry의 차량 longitudinal velocity 사용
         // --------------------------------------------------------------------
 
-        current_speed_ = std::abs(msg->twist.twist.linear.x);
+        // /ego_status 가 최근(0.3초 안)에 왔으면 그 속도를 쓰고(egoStatusCallback 이 설정), 아니면 /odom 속도로 대체한다.
+        if (!(use_ego_speed_ && !ego_speed_time_.isZero() &&
+              (ros::Time::now() - ego_speed_time_).toSec() <= 0.3))
+        {
+            current_speed_ = std::abs(msg->twist.twist.linear.x);
+        }
 
         is_odom_received_ = true;
+    }
+
+    // ========================================================================
+    // /ego_status Callback - 시뮬 기준 실제 차속(km/h, 차체 종방향)
+    // ========================================================================
+
+    void egoStatusCallback(const morai_msgs::EgoVehicleStatus::ConstPtr &msg)
+    {
+        if (!use_ego_speed_)
+        {
+            return;
+        }
+
+        current_speed_ = std::abs(msg->velocity.x) / 3.6;
+        ego_speed_time_ = ros::Time::now();
     }
 
     // ========================================================================

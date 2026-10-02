@@ -77,7 +77,7 @@
   <!-- 시뮬 배속(r) 추정+보정 스택을 띄울지. localization_node.cpp 쪽 보정
        로직 자체는 항상 켜져 있으므로, 이 인자는 sim_rate_estimator 노드만
        껐다 켰다 한다 (꺼지면 /sim_rate 가 안 와서 자동으로 r=1.0 무보정). -->
-  <arg name="sim_rate" default="true"/>
+  <arg name="sim_rate" default="false"/>  <!-- 2026-10-02: 배속 보정 끔(승연 브랜치와 같은 결정). 켜면 /odom 속도가 r 배로 줄어 제어/로그 속도가 시뮬 속도와 어긋난다. 터널 음영 구간은 r<1 이면 위치가 1/r 배 과전진할 수 있다 -->
 
   <!-- === planning/perception/제어/RViz 인자들 ===
        기본값을 실주행 조합(controller=external, perception=true)으로 맞춰서,

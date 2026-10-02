@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import rospy
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64, String
+from morai_msgs.msg import EgoVehicleStatus
 
 from lib.pkg_paths import package_root
 
@@ -57,15 +58,22 @@ class SpeedLimitLogger(object):
         self.active = ''
         self.shadow = False
         self.odom = None
+        self.ego_kph = None     # /ego_status 속도(시뮬 기준 실제 차속) [km/h]
+        self.ego_time = 0.0
         for n in NAMES:
             rospy.Subscriber('/speed_limit/' + n, Float64, self._lim_cb, callback_args=n, queue_size=1)
         rospy.Subscriber('/target_velocity', Float64, lambda m: setattr(self, 'target', m.data), queue_size=1)
         rospy.Subscriber('/speed_limit/active', String, lambda m: setattr(self, 'active', m.data), queue_size=1)
         rospy.Subscriber('/odom', Odometry, lambda m: setattr(self, 'odom', m), queue_size=1)
+        rospy.Subscriber('/ego_status', EgoVehicleStatus, self._ego_cb, queue_size=1)
         rospy.Subscriber('/localization/gps_shadow', Bool, lambda m: setattr(self, 'shadow', m.data), queue_size=1)
         rospy.Timer(rospy.Duration(0.1), self.tick)
         rospy.on_shutdown(self.f.close)
         rospy.loginfo('[speed_limit_logger] -> %s', out)
+
+    def _ego_cb(self, msg):
+        self.ego_kph = math.hypot(msg.velocity.x, msg.velocity.y)
+        self.ego_time = rospy.Time.now().to_sec()
 
     def _lim_cb(self, msg, name):
         self.vals[name] = (msg.data, rospy.Time.now().to_sec())
@@ -84,7 +92,7 @@ class SpeedLimitLogger(object):
                 return ''
             return '%.1f' % (v[0] * 3.6)
 
-        self.w.writerow(['%.2f' % (now - self.t0), '%.0f' % s, '%.1f' % (math.hypot(tw.x, tw.y) * 3.6),
+        self.w.writerow(['%.2f' % (now - self.t0), '%.0f' % s, '%.1f' % (self.ego_kph if (self.ego_kph is not None and now - self.ego_time <= 0.5) else math.hypot(tw.x, tw.y) * 3.6),
                          '' if self.target is None else '%.1f' % (self.target * 3.6), self.active,
                          int(self.shadow)]
                         + [kph(self.vals[n]) for n in NAMES])
