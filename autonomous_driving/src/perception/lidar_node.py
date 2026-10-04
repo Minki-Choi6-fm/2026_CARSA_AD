@@ -42,7 +42,7 @@ GROUND_MARGIN_M = 0.15  # 노이즈/미세 굴곡 여유
 GROUND_Z_THRESH = -LIDAR_HEIGHT_M + GROUND_MARGIN_M
 
 # ---- DBSCAN 클러스터링 ----
-DBSCAN_EPS_M = 0.5
+DBSCAN_EPS_M = 0.8
 DBSCAN_MIN_SAMPLES = 5
 
 # ---- 클러스터 후처리 필터 ----

@@ -2,9 +2,11 @@
 //
 // 구독:  /speed_limit/acc            (Float64)  크루즈·곡률·앞차   <- acc_planner
 //        /speed_limit/traffic_light  (Float64)  신호등             <- 담당자
-//        /speed_limit/pedestrian     (Float64)  보행자             <- perception 대기
+//        // /speed_limit/pedestrian     (Float64)  보행자 정지 제한    <- pedestrian_limit
 //        /speed_limit/intersection   (Float64)  교차로 접근 감속   <- 신호등 담당자
-//        /speed_limit/avoid          (Float64)  회피 불가          <- lattice (미구현)
+//        /speed_limit/roundabout     (Float64)  회전교차로 진입 양보 <- roundabout_limit
+//        /speed_limit/interrupt      (Float64)  내 경로 끼어들기 예측 <- interrupt_limit
+// /speed_limit/avoid          (Float64)  회피 기동 속도 제한 <- lattice_planner
 //        /ego_status                 (EgoVehicleStatus)  상승률 제한에 현재 속도가 필요
 // 발행:  /target_velocity            (Float64)  종방향 단일 권한 [m/s]
 //        /speed_limit/active         (String)   지금 이긴 제약 이름 (진단용)
@@ -19,6 +21,7 @@
 // 막는 장치인데 min() **뒤에** 있어야 의미가 있다. acc_planner 안에 있으면 곡률
 // 제한이 풀릴 때만 눌러주고, 신호가 녹색으로 바뀌는 순간은 못 막는다.
 #include <ros/ros.h>
+#include <algorithm>
 #include <std_msgs/Float64.h>
 #include <std_msgs/String.h>
 #include <morai_msgs/EgoVehicleStatus.h>
@@ -33,22 +36,24 @@ namespace {
 
 // 제약 슬롯. 순서가 곧 인덱스이고 winner 가 이 순서를 가리킨다.
 //
-// avoid 와 highway 는 아직 생산자가 없다. 자리를 잡아두면 나중에 추가할 때
-// 인덱스가 밀리지 않는다.
+// (예전엔 avoid/highway 가 자리만 잡혀 있었다. avoid 는 lattice 가 채우고, 마지막 슬롯은
+//  2026-10-01 에 "zone"(구간별 속도 제한: 고속도로 밖 일반 제한)으로 쓰기 시작했다.)
 enum LimitIdx {
   LIM_ACC = 0,
   LIM_TRAFFIC_LIGHT,
   LIM_PEDESTRIAN,
   LIM_INTERSECTION,   // 신호등 담당자가 발행 (2026-08-10 인계)
-  LIM_AVOID,          // lattice 미구현
-  LIM_HIGHWAY,        // 미구현 (v1 에서는 끈다 - 설계 5.1.2)
+  LIM_AVOID,          // lattice_planner 회피 기동 속도 제한
+  LIM_ZONE,           // speed_zone_limit 이 발행: 고속도로 밖 일반 제한, 안은 무제한
+  LIM_ROUNDABOUT,     // roundabout_limit 이 발행: 회전교차로 진입 양보(정지선 앞 정지)
+  LIM_INTERRUPT,      // interrupt_limit 이 발행: 내 경로에 끼어들 차를 예측한 허용속도(구간 구분 없음)
   LIM_COUNT
 };
 
 // 순서가 enum 과 정확히 일치해야 한다. winner 인덱스로 이 배열을 찾기 때문에
 // 어긋나면 진단 로그가 조용히 엉뚱한 이름을 낸다.
 const char* kNames[LIM_COUNT] = {
-  "acc", "traffic_light", "pedestrian", "intersection", "avoid", "highway"
+  "acc", "traffic_light", "pedestrian", "intersection", "avoid", "zone", "roundabout", "interrupt"
 };
 
 constexpr double kTimerHz = 30.0;
@@ -66,12 +71,30 @@ public:
     pnh.param("accel_rate_limit", params_.accel_rate_limit, params_.accel_rate_limit);
     pnh.param("rate_limit_windup", params_.rate_limit_windup, params_.rate_limit_windup);
     cruise_ = cruise_kmh / 3.6;
+    bool require_traffic_light = false;
+    pnh.param("require_traffic_light", require_traffic_light, false);
+    if (require_traffic_light) {
+      // Enabled but absent/dead traffic planner must not silently release STOP.
+      limits_[LIM_TRAFFIC_LIGHT].stamp = 0.0;
+      limits_[LIM_TRAFFIC_LIGHT].value = 0.0;
+      limits_[LIM_TRAFFIC_LIGHT].on_stale = behavior::StaleAction::Conservative;
+      limits_[LIM_TRAFFIC_LIGHT].stale_value = 0.0;
+    }
 
     // 보행자만 다른 정책을 쓴다. 안전이 걸린 제약이라 끊겼다고 무시할 수 없지만,
     // 그렇다고 0 으로 세우면 영영 못 간다. 그 사이를 택해 크루즈의 절반으로 간다.
     // (설계 6.1. 완전 무시와 완전 정지 사이의 보수 주행)
+    // 크루즈가 고속도로 최고속도(100km/h)로 올라가도 이 비상 값은 예전 기준(55km/h 의 절반)을
+    // 넘지 않게 한다 - 보행자 제한이 끊겼을 때 50km/h 로 가면 안 된다.
     limits_[LIM_PEDESTRIAN].on_stale    = behavior::StaleAction::Conservative;
-    limits_[LIM_PEDESTRIAN].stale_value = cruise_ * 0.5;
+    limits_[LIM_PEDESTRIAN].stale_value = std::min(cruise_, 55.0 / 3.6) * 0.5;
+
+    // 구간 속도 제한이 끊기면 "무제한" 이 아니라 일반 제한으로 간다. 기본 속도 상한이 고속도로
+    // 최고속도라서, 이 제한이 사라지면 일반 구간에서도 100km/h 로 달리게 된다.
+    double zone_stale_kph = 60.0;
+    pnh.param("zone_stale_kph", zone_stale_kph, zone_stale_kph);
+    limits_[LIM_ZONE].on_stale    = behavior::StaleAction::Conservative;
+    limits_[LIM_ZONE].stale_value = zone_stale_kph / 3.6;
 
     sub_acc_ = nh.subscribe<std_msgs::Float64>(
         "/speed_limit/acc", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_ACC));
@@ -83,6 +106,12 @@ public:
         "/speed_limit/intersection", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_INTERSECTION));
     sub_avd_ = nh.subscribe<std_msgs::Float64>(
         "/speed_limit/avoid", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_AVOID));
+    sub_zone_ = nh.subscribe<std_msgs::Float64>(
+        "/speed_limit/zone", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_ZONE));
+    sub_rbt_ = nh.subscribe<std_msgs::Float64>(
+        "/speed_limit/roundabout", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_ROUNDABOUT));
+    sub_irq_ = nh.subscribe<std_msgs::Float64>(
+        "/speed_limit/interrupt", 1, boost::bind(&BehaviorFsm::limitCb, this, _1, LIM_INTERRUPT));
 
     sub_ego_ = nh.subscribe("/ego_status", 1, &BehaviorFsm::egoCb, this);
 
@@ -160,7 +189,7 @@ private:
   double prev_target_ = 0.0;       // [m/s]
   ros::Time prev_time_;
 
-  ros::Subscriber sub_acc_, sub_tl_, sub_ped_, sub_int_, sub_avd_, sub_ego_;
+  ros::Subscriber sub_acc_, sub_tl_, sub_ped_, sub_int_, sub_avd_, sub_zone_, sub_rbt_, sub_irq_, sub_ego_;
   ros::Publisher  pub_vel_, pub_active_;
   ros::Timer      timer_;
 };

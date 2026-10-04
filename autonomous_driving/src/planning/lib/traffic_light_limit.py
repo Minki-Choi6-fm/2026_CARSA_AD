@@ -26,7 +26,9 @@ NO_LIMIT = 1e6
 
 # 통행이 허용되는 판정. 이 목록에 없는 문자열은 전부 정지로 친다
 # (모르는 값을 만났을 때 가는 쪽으로 붙으면 안 된다).
-GO_DECISIONS = ('GO_STRAIGHT', 'TURN_LEFT')
+# 'NONE' 은 "알 수 없는 판정"이 아니라 "색이 하나도 안 잡힘"이라는 명시적 신호라서
+# 예외로 여기 포함한다 - 신호등이 없는 것처럼 무시(제한 없음)한다.
+GO_DECISIONS = ('GO_STRAIGHT', 'TURN_LEFT', 'NONE')
 
 
 class LimitParams(object):

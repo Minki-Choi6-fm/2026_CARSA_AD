@@ -472,3 +472,22 @@ TEST(RampTarget, WindupIsAnchoredToEgoSpeed) {
   // prev=14.0 이지만 ego=4.0 이므로 4.0+2.0=6.0 으로 당겨지고, 6.0+0.05 = 6.05
   EXPECT_NEAR(rampTarget(14.0, 15.3, 4.0, 0.05, p), 6.05, 1e-9);
 }
+
+TEST(RampTarget, DoesNotAnchorBelowCurrentSpeedAfterTransientDip) {
+  // 한 틱 낮게 튄 값(prev=10)이 남아 있어도, 제약이 풀리면 현재 속도(20) 근처에서 올라간다.
+  // 예전에는 10 에서 초당 rate 씩만 올라와 그동안 차가 계속 감속했다.
+  AccParams p;
+  EXPECT_NEAR(rampTarget(10.0, 25.0, 20.0, 0.05, p), 20.0 + p.accel_rate_limit * 0.05, 1e-9);
+}
+
+TEST(RampTarget, StillLimitsRiseAboveCurrentSpeed) {
+  AccParams p;
+  EXPECT_NEAR(rampTarget(20.0, 25.0, 20.0, 0.05, p), 20.0 + p.accel_rate_limit * 0.05, 1e-9);
+}
+
+TEST(RampTarget, DesiredBelowCurrentSpeedPassesThrough) {
+  // 제약이 아직 현재 속도보다 낮으면 그 값 그대로 (감속은 제한하지 않는다).
+  AccParams p;
+  EXPECT_NEAR(rampTarget(10.0, 15.0, 20.0, 0.05, p), 15.0, 1e-9);
+}
+

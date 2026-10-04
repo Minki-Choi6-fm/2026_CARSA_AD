@@ -289,6 +289,13 @@ inline double rampTarget(double prev, double desired, double ego_vel,
   // 회복되는 순간 그 격차만큼 급가속한다. 제한이 걸린 것처럼 보이지만 무력화된 상태다.
   double anchored = std::min(prev, ego_vel + p.rate_limit_windup);
 
+  // 반대쪽도 막는다 (2026-10-01). 제약이 한 번 낮게 튀었다 풀리면 prev 가 낮은 값에 남아 있어서,
+  // 목표가 실제 속도보다 한참 아래에서 초당 rate 씩만 기어 올라온다. 그동안 차는 "목표보다 빠르다"
+  // 며 계속 감속한다 - 제약이 이미 풀렸는데도 한 틱 튄 값 때문에 브레이크가 이어졌다(팬텀 브레이킹의
+  // 증폭기). 상승률 제한은 "가속 명령이 급하게 오르는 것" 을 막는 장치이므로, 현재 속도 아래에서는
+  // 기준을 현재 속도로 올려도 가속 명령이 생기지 않는다. 그래서 현재 속도 밑으로는 앵커를 내리지 않는다.
+  anchored = std::max(anchored, std::min(ego_vel, desired));
+
   if (desired <= anchored) return desired;     // 감속은 제한하지 않는다
   return std::min(desired, anchored + p.accel_rate_limit * dt);
 }

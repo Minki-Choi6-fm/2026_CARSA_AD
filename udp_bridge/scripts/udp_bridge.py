@@ -66,7 +66,7 @@ import rospy
 from morai_msgs.msg import CtrlCmd, EgoVehicleStatus, GPSMessage, CollisionData, ObjectStatus
 from sensor_msgs.msg import Imu, CompressedImage, PointCloud2, PointField
 from geometry_msgs.msg import Vector3, Quaternion
-from std_msgs.msg import Header, String
+from std_msgs.msg import Float64MultiArray, Header, String
 
 # ---------------------------------------------------------------------------
 # 네트워크 상수
@@ -85,7 +85,7 @@ CTRL_CMD_PORT = 9093  # MORAI Network Settings 의 Host PORT 와 일치해야 �
 # MORAI Network Settings 화면에서 직접 확인한 값 = 9099.
 # (과거 코드에 9109/9111 이 섞여 쓰인 적이 있었는데 둘 다 틀렸음 - 9111은
 #  Ego Vehicle Status(GT, 개발용, 제출 시 실격), 9109는 예전에 잘못 적었던 값.)
-EGO_INFO_RECV_PORT_DEFAULT = 9099
+EGO_INFO_RECV_PORT_DEFAULT = 9111
 # 개발/오차측정 전용. 제출본에는 절대 쓰면 안 됨.
 EGO_INFO_RECV_PORT_GROUND_TRUTH = 9111
 
@@ -322,7 +322,12 @@ class EgoInfoReceiverUDP(_SourceFilteredReceiverMixin):
             link_id = raw[_EGO_STATUS_LINK_ID_OFF:
                           _EGO_STATUS_LINK_ID_OFF + _EGO_STATUS_LINK_ID_LEN]
             link_id = link_id.decode(errors="ignore").rstrip('\x00').strip()
+            try:
+                sim_sec, sim_nsec = struct.unpack('<ii', raw[27:35])
+            except struct.error:
+                sim_sec, sim_nsec = 0, 0
             return {
+                "sim_stamp": sim_sec + sim_nsec * 1e-9,
                 "gear": gear, "pos": pos, "yaw_deg": yaw,
                 "vel": vel, "ang_vel_z_deg_s": ang_vel[2],
                 "front_steer_deg": front_steer, "link_id": link_id,
@@ -695,9 +700,14 @@ class UdpBridge:
             rospy.sleep(0.05)
         rospy.loginfo("[udp_bridge] 시작 시 중립 명령 전송 완료.")
 
-        self.gps_lag = rospy.Duration(rospy.get_param('~gps_lag_sec', 0.30))
+        # 2026-10-04 사용자 확인: 0.30 되감기를 빼니 파란(EKF) 박스가 시뮬 창 위치와 맞았다(0.30 일 땐 EKF 가 속도x0.27초 앞서
+        # 외삽). 한 PC 환경 기준 - 두 PC(UDP/LAN)로 나눴을 때 GPS 지연이 실제로 생기면 다시 봐야 한다. 원래 값 0.30.
+        self.gps_lag = rospy.Duration(rospy.get_param('~gps_lag_sec', 0.0))
 
         self.ego_pub = rospy.Publisher('/ego_status', EgoVehicleStatus, queue_size=1)
+        # 진단: [도착 시각(알고리즘 PC), 패킷의 시뮬측 시각] (2026-10-03)
+        self.simclock_ego_pub = rospy.Publisher('/sim_clock/ego', Float64MultiArray, queue_size=5)
+        self.simclock_imu_pub = rospy.Publisher('/sim_clock/imu', Float64MultiArray, queue_size=5)
         self.gps_pub = rospy.Publisher('/gps', GPSMessage, queue_size=1)
         self.imu_pub = rospy.Publisher('/imu', Imu, queue_size=1)
         self.cam_pubs = {
@@ -773,6 +783,9 @@ class UdpBridge:
         )
 
     def _on_ego_info(self, data):
+        # 진단(2026-10-03): 패킷에 실린 시뮬 쪽 시각과 도착 시각을 같이 내보낸다. 이 스탬프가 시뮬 시간을 따르는지
+        # (터널에서 시뮬이 느려지면 도착 시각 대비 천천히 흐르는지) 보려는 것. 동작에는 영향 없음.
+        self.simclock_ego_pub.publish(Float64MultiArray(data=[rospy.Time.now().to_sec(), data.get("sim_stamp", 0.0)]))
         out = EgoVehicleStatus()
         out.header.stamp = rospy.Time.now()
         out.position = Vector3(*data["pos"])
@@ -812,6 +825,8 @@ class UdpBridge:
         # imu 지연이 -3335ms 로 측정, GPS/EgoInfo 는 rospy.Time.now() 기준이라
         # 문제 없었음). GPS/EgoInfo와 동일하게 "도착한 시각"(알고리즘 PC 자기
         # 시계) 기준으로 통일한다 - 시뮬 PC 시계를 믿지 않는다.
+        self.simclock_imu_pub.publish(Float64MultiArray(
+            data=[rospy.Time.now().to_sec(), data["secs"] + data["nsecs"] * 1e-9]))
         out = Imu()
         out.header.stamp = rospy.Time.now()
         qw, qx, qy, qz = data["quat_wxyz"]

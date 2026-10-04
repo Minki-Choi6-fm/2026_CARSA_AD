@@ -41,12 +41,11 @@
              이 이미 autonomous_driving 패키지 안에 있다(아래 sim_rate_estimator
              노드).
 
-       [2026-09-02] sim_rate_estimator 노드.
-         localization_node.cpp의 EgoSpeedPreprocessor 안에 시뮬 배속(r) 보정
-         로직을 흡수시켰는데, 그 로직은 /sim_rate 토픽을 구독해서 동작한다.
-         이 노드가 안 떠 있으면 /sim_rate가 안 와서 cpp 안의 보정 코드는
-         조용히 r=1.0(무보정)으로만 통과한다 - 에러도 경고도 없이 그냥 안
-         먹히니 주의.
+       [2026-10-03] sim_rate(시뮬 배속 r 보정)를 완전히 삭제했다 - 팀 방침(승연 브랜치 2026-09-22).
+         sim_rate_estimator 노드와 소스, localization_node.cpp 의 배속 보정 블록, speed/sim_rate_* 파라미터,
+         `sim_rate` launch 인자가 모두 없어졌다. planning 은 /ego_status(시뮬 기준), control 은 /odom
+         twist(r 곱해진 벽시계 기준)를 봐서 시간 기준이 어긋났기 때문이다(r=0.7 에서 55 명령이 78.6km/h).
+         ※ 대가: 시뮬이 느리면(r<1) GPS 음영(터널) 추측항법의 종방향이 1/r 배 과전진한다.
 
        사용법:
          roslaunch autonomous_driving autonomous_driving.launch
@@ -62,31 +61,55 @@
          waypoint_csv 기본값이 실제 경로 파일(path_smooth_closed.csv)을
          가리키므로 생략해도 되지만, 다른 경로 쓸 거면 인자로 덮어쓸 것.
 
-         배속 보정만 끄고 원인 격리하고 싶으면:
-         roslaunch autonomous_driving autonomous_driving.launch sim_rate:=false
   ============================================================ -->
 
   <arg name="waypoint_csv" default="$(find autonomous_driving)/path/path_smooth_closed.csv"/>
-  <!-- 시뮬 배속(r) 추정+보정 스택을 띄울지. localization_node.cpp 쪽 보정
-       로직 자체는 항상 켜져 있으므로, 이 인자는 sim_rate_estimator 노드만
-       껐다 켰다 한다 (꺼지면 /sim_rate 가 안 와서 자동으로 r=1.0 무보정). -->
-  <arg name="sim_rate" default="true"/>
-
   <!-- === planning/perception/제어/RViz 인자들 ===
        기본값을 실주행 조합(controller=external, perception=true)으로 맞춰서,
        인자 없이 이 launch만 실행해도 대회 구성이 뜨게 한다. -->
   <arg name="controller"        default="external"/>  <!-- internal(path_tracker 자체 제어) | external(vehicle_control) -->
-  <arg name="max_speed_kph"       default="55.0"/>
-  <arg name="reference_speed_kph" default="55.0"/>
+  <!-- 속도 설계 (2026-10-01): 기본 속도 상한(크루즈/하드캡)은 고속도로 최고속도로 올려 두고,
+       고속도로 밖에는 speed_zone_limit 이 일반 제한(default_limit_kph, 기본 59)을 건다.
+       고속도로(MGeo A2256W000411 시작 ~ A2256W000153 끝)는 제한 없음. 최고속도는 여기서 조절. -->
+  <arg name="top_speed_kph"       default="100.0"/>
+  <arg name="default_limit_kph"   default="59.0"/>  <!-- 고속도로 밖 일반 제한(규정 60). 오버슈트(60.1~60.2)로 패널티 나면 55 로 -->
+  <arg name="max_speed_kph"       default="$(arg top_speed_kph)"/>
+  <arg name="reference_speed_kph" default="$(arg top_speed_kph)"/>
   <arg name="control_log"         default="$(env HOME)/catkin_ws/logs/vehicle_control.csv"/>
   <arg name="perception"    default="true"/>   <!-- false면 mock_obstacle_pub(가짜 장애물) -->
   <arg name="camera"        default="true"/>   <!-- perception:=true 일 때만 의미 있음 -->
   <arg name="calib_check"   default="false"/>  <!-- 카메라-라이다 캘리브레이션 확인용 디버그 -->
   <arg name="acc"               default="true"/>   <!-- false면 path_tracker 자체 속도(20km/h 고정)로 주행 -->
-  <arg name="cruise_speed_kmh"  default="55.0"/>
+  <arg name="cruise_speed_kmh"  default="$(arg top_speed_kph)"/>
   <arg name="lookahead"         default="60.0"/>
-  <arg name="accel_rate_limit"  default="1.0"/>
-  <arg name="traffic_light"     default="false"/>  <!-- 신호등 체인. 검증 후 true 로 -->
+  <arg name="accel_rate_limit"  default="3.0"/>  <!-- 목표속도 상승률 [m/s^2]. 예전 1.0 은 0->100km/h 에 28초 -->
+  <arg name="use_curvature_profile" default="false"/>  <!-- vehicle_control 의 원래경로 정지 곡률 프로파일. 랩타임 우선이라 끔(FSM 끊기면 폴백) -->
+  <arg name="lat_accel_limit"   default="4.0"/>  <!-- acc_planner 곡률 제한 횡가속 [m/s^2] (예전 2.94). 고속도로 안은 곡률 제한 없음 -->
+  <arg name="profile_max_accel" default="3.0"/>  <!-- vehicle_control 경로 속도프로파일 전방 가속 한계 [m/s^2] (예전 1.5) -->
+  <arg name="traffic_light"     default="true"/>  <!-- 신호등 체인. 기본 true (2026-10-03) -->
+  <arg name="intersection"      default="false"/>  <!-- 교차로 접근 서행. 검증 후 true 로 -->
+  <arg name="limit_log"         default="true"/>   <!-- 어느 속도 제약이 이겼는지 logs/speed_limits.csv 에 기록(진단) -->
+  <arg name="frenet_mission"    default="true"/>  <!-- 정적장애물 미션을 Frenet 의 정해진 기동으로 처리(true) / 기존 lattice 에 맡김(false). planner:=frenet 일 때만 의미 -->
+  <arg name="planner"           default="frenet"/>  <!-- frenet(기본, 2026-10-02) | lattice: frenet 이면 일반 도로는 Frenet 비용 기반 플래너가, 고속도로/미션 구간은 기존 lattice 가 /lattice_path 를 낸다(path_mux). lattice 는 예전 동작 그대로 -->
+  <arg name="frenet_shadow"     default="false"/>  <!-- 새 Frenet 비용 기반 플래너를 그림자로 같이 띄운다(/frenet_path, 제어는 안 씀). logs/frenet_shadow.csv 에 lattice 와 비교 기록 -->
+  <arg name="interrupt"         default="false"/>  <!-- 내 경로에 끼어들 차 예측(구간 구분 없음). 검증 후 true 로 -->
+  <arg name="roundabout"        default="false"/>  <!-- 회전교차로 진입 양보(상대 차 도착시간 비교). 검증 후 true 로 -->
+  <arg name="merge_lat_accel"   default="6.5"/>  <!-- 차로 합류 곡선 횡가속 예산 [m/s^2]. 클수록 옆 차로에 빨리 들어간다(예전 일반 회피 예산 2.94) -->
+  <arg name="lane_merge"        default="true"/>  <!-- K-City 콘 구간 선제 차로합류. 기본 true (2026-10-03) -->
+
+  <!-- 2026-09-15 추가: CLRerNet 차선중앙 추종. 검증 후 true로.
+       꺼져 있으면(기본값) lattice_planner/acc_planner가 그대로 /local_path를 보고,
+       lane_path_fusion/clrernet_lane_node 둘 다 안 뜬다 - 회귀 위험 0. -->
+  <arg name="lane_centering"    default="true"/>
+  <arg name="clrernet_root"     default="$(env HOME)/clrernet"/>
+  <arg name="clrernet_device"   default="cuda:0"/>
+  <!-- lane_centering이 켜지면 lattice_planner/acc_planner가 보는 local_path를
+       융합노드 출력으로 바꿔치기한다(둘의 소스코드는 안 건드림, remap만). -->
+  <arg name="local_path_topic"
+       default="$(eval '/local_path_corrected' if arg('lane_centering') else '/local_path')"/>
+
+  <arg name="traffic_light_imgsz" default="1280"/>
+  <arg name="rviz" default="true"/>
 
   <!-- === 위치추정 파이프라인 (localization_test.launch와 동일 구성) === -->
 
@@ -164,17 +187,10 @@
     <param name="imu/max_accel_std"         value="2.0"/>
 
     <param name="speed/speed_std"           value="0.2"/>
-    <!-- ★ 2026-09-02 추가 - localization_node.cpp에 흡수된 배속 보정 파라미터.
-         구 wheel_speed_scaler.py의 기본값과 동일하게 맞춰둠. -->
-    <param name="speed/sim_rate_rel_std"        value="0.072"/>
-    <param name="speed/sim_rate_stale_warn_sec" value="5.0"/>
-    <param name="speed/sim_rate_clamp_lo"       value="0.2"/>
-    <param name="speed/sim_rate_clamp_hi"       value="1.5"/>
-
     <!-- OdomBlender(최종 /odom 발행) 파라미터 - 2026-09-09 추가 -->
     <param name="odom/blend_duration"              value="1.5"/>
     <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>
-    <param name="odom/cross_track_clamp"           value="2.5"/>   <!-- 음영구간 횡방향 적분값 클램프[m] - 차선폭 정도 -->
+    <!-- 음영구간 횡방향 클램프(cross_track_clamp)는 2026-10-03 삭제 - 횡방향은 라이다 벽 관측으로 잡는다 -->
     <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
 
     <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
@@ -182,13 +198,6 @@
          비활성 상태 유지 -->
     <param name="waypoint_csv" value="/tmp/__no_such_path_yet__.csv"/>
   </node>
-
-  <!-- ★ 시뮬 배속(r) 추정. GPS + 속도계 + IMU 로 GT 없이 추정해서 /sim_rate 로
-       발행한다. sim_rate 패키지의 sim_rate_estimator.py 를 그대로 C++ 로 이식한
-       노드(src/localization/sim_rate_estimator.cpp) - 로직/파라미터/수식을
-       원본과 동일하게 유지한 포팅본이라 python 버전은 더 이상 필요 없다. -->
-  <node if="$(arg sim_rate)" pkg="autonomous_driving" type="sim_rate_estimator"
-        name="sim_rate_estimator" output="screen"/>
 
   <!-- === planning + perception + 제어 + RViz ===
        2026-09-06: 예전엔 이 밑을 launch/sim.launch 하나로 include 했는데,
@@ -239,6 +248,9 @@
     <param name="log_csv_path"   value="$(arg control_log)"/>
     <param name="max_speed_kph"  value="$(arg max_speed_kph)"/>
     <param name="reference_speed_kph" value="$(arg reference_speed_kph)"/>
+    <param name="profile_max_accel" value="$(arg profile_max_accel)"/>
+    <param name="use_curvature_profile" value="$(arg use_curvature_profile)"/>
+    <param name="require_target_velocity" value="$(arg traffic_light)"/>
   </node>
 
   <!-- 장애물 공급원 전환 (2026-08-27 추가. docs/24-perception_integration_design.md)
@@ -262,21 +274,75 @@
 
   <!-- 장애물 시각화 (실제 perception 와도 계속 사용) -->
   <node pkg="autonomous_driving" type="object_viz" name="object_viz" output="screen"/>
+  <!-- 로컬(base_link) 장애물 마커: /Object_topic_local 을 차 프레임에 그린다. RViz 에서 MarkerArray /object_markers_local 추가.
+       차를 따라다니므로 차와의 상대 위치가 위치추정과 무관하게 보인다. -->
+  <node pkg="autonomous_driving" type="object_viz" name="object_viz_local" output="screen">
+    <remap from="/Object_topic" to="/Object_topic_local"/>
+    <remap from="/object_markers" to="/object_markers_local"/>
+  </node>
+  <!-- /odom 위치로 그리는 차 마커/궤적(플래너와 장애물이 쓰는 위치). RViz 에서 Marker /ego_marker_odom, Path /odom_path 추가. -->
+  <node pkg="autonomous_driving" type="odom_viz.py" name="odom_viz" output="screen"/>
 
   <!-- lattice 회피 경로 생성 -->
-  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen"/>
+  <node pkg="autonomous_driving" type="lattice_planner" name="lattice_planner" output="screen">
+    <!-- lane_centering:=true 면 융합 결과(/local_path_corrected)를 본다. false 면 자기 자신으로 remap(무동작). -->
+    <remap from="/local_path" to="$(arg local_path_topic)"/>
+    <!-- planner:=frenet 이면 lattice 는 /lattice_path_old 로 내고, path_mux 가 구간별로 골라 /lattice_path 로 낸다 -->
+    <remap if="$(eval arg('planner') == 'frenet')" from="/lattice_path" to="/lattice_path_old"/>
+    <remap if="$(eval arg('planner') == 'frenet')" from="/speed_limit/avoid" to="/speed_limit/avoid_old"/>
+    <!-- lane_merge:=false(기본) 면 존재하지 않는 경로를 줘서 lane_profile
+         로드가 조용히 실패하게 한다(WARN만 찍고 기능 꺼짐) - lattice_planner.cpp
+         생성자가 이미 그렇게 설계돼 있음(lane_table_ 과 달리 ERROR 아님). -->
+    <param name="merge_lat_accel" value="$(arg merge_lat_accel)"/>
+    <param if="$(arg lane_merge)" name="lane_profile"
+           value="$(find autonomous_driving)/map/lane_profile.csv"/>
+    <param unless="$(arg lane_merge)" name="lane_profile"
+           value="$(find autonomous_driving)/map/__lane_merge_disabled__.csv"/>
+  </node>
+
+  <!-- Frenet 비용 기반 플래너 (그림자 모드): lattice_planner 와 같은 입력을 보고 /frenet_path 만 낸다.
+       제어에는 연결하지 않는다. rviz 에서 /frenet_candidates(MarkerArray), /frenet_path(Path)로 비교. -->
+  <node if="$(eval arg('frenet_shadow') or arg('planner') == 'frenet')" pkg="autonomous_driving" type="frenet_planner" name="frenet_planner" output="screen">
+    <remap from="/local_path" to="$(arg local_path_topic)"/>
+    <param name="mission" value="$(arg frenet_mission)"/>
+  </node>
+  <node if="$(eval arg('planner') == 'frenet')" pkg="autonomous_driving" type="path_mux.py" name="path_mux" output="screen">
+    <!-- frenet_mission:=true 면 미션 반경도 Frenet 이 운전한다(반경 0). false 면 55m 는 lattice -->
+    <param name="lattice_zone_r" value="$(eval 0.0 if arg('frenet_mission') else 55.0)"/>
+  </node>
 
   <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가
        자체 TARGET_SPEED_KMH(20) 로 정속 주행한다. 켜면 크루즈 + 곡률 감속 +
        앞차 추종 + 상승률 제한이 합성된 /target_velocity 가 나온다. -->
   <node if="$(arg acc)" pkg="autonomous_driving" type="acc_planner" name="acc_planner" output="screen">
+    <!-- acc_planner 는 기준경로(/local_path)를 그대로 본다: 곡률 제한이 차선 융합/합류 경로의 흔들림을 타지 않게 (2026-10-01) -->
     <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
     <param name="lookahead"        value="$(arg lookahead)"/>
+    <param name="lat_accel_limit" value="$(arg lat_accel_limit)"/>
+    <param name="max_speed_kmh"    value="$(arg top_speed_kph)"/>
+  </node>
+
+  <!-- Pedestrian: Pedestrian -> STOP -> /speed_limit/pedestrian (민준 브랜치에서 가져옴) -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit"
+        name="pedestrian_limit" output="screen">
+    <param name="pedestrian_lookahead" value="40.0"/>
+    <param name="car_half_width"       value="0.95"/>
+    <param name="safety_margin"        value="0.5"/>
+    <param name="lattice_timeout"      value="0.2"/>
+  </node>
+
+  <!-- 구간별 속도 제한: 고속도로 안 무제한, 밖은 default_limit_kph. 끊기면 behavior_fsm 이
+       일반 제한으로 보수 주행한다(zone_stale_kph). -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="speed_zone_limit.py"
+        name="speed_zone_limit" output="screen">
+    <param name="default_limit_kph" value="$(arg default_limit_kph)"/>
   </node>
 
   <node if="$(arg acc)" pkg="autonomous_driving" type="behavior_fsm" name="behavior_fsm" output="screen">
     <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
     <param name="accel_rate_limit" value="$(arg accel_rate_limit)"/>
+    <param name="zone_stale_kph"   value="$(arg default_limit_kph)"/>
+    <param name="require_traffic_light" value="$(arg traffic_light)"/>
   </node>
 
   <!-- 신호등 (2026-09-07 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
@@ -287,7 +353,9 @@
          camera1 -> traffic_light_yolo   -> /traffic_light_active   (켜진 색)
          odom    -> light_index_locator  -> rosparam /light_index   (몇 번 신호등)
                     traffic_light_decision -> /traffic_light_decision (행동 이름)
-         odom    -> traffic_light_limit  -> /speed_limit/traffic_light (m/s)
+         traffic_light_yolo -> /traffic_light_observation (원본 stamp/새 색상)
+         observation + odom + traffic_stoplines.csv
+                 -> traffic_light_limit -> /speed_limit/traffic_light (m/s)
                                             -> behavior_fsm 이 min() 에 넣는다
 
        ⚠️ traffic_light_yolo 는 래퍼로 띄운다. ultralytics/torch 가 시스템 파이썬
@@ -299,15 +367,101 @@
   -->
   <group if="$(arg traffic_light)">
     <node pkg="autonomous_driving" type="run_traffic_light_yolo.sh"
-          name="traffic_light_yolo" output="screen"/>
+          name="traffic_light_yolo" output="screen">
+      <param name="imgsz" value="$(arg traffic_light_imgsz)"/>
+    </node>
     <node pkg="autonomous_driving" type="light_index_locator.py"
           name="light_index_locator" output="screen"/>
     <node pkg="autonomous_driving" type="traffic_light_decision.py"
           name="traffic_light_decision" output="screen"/>
     <node pkg="autonomous_driving" type="traffic_light_limit.py"
-          name="traffic_light_limit" output="screen"/>
+          name="traffic_light_limit" output="screen">
+      <param name="waypoint_csv" value="$(arg waypoint_csv)"/>
+    </node>
   </group>
 
+  <!-- 교차로 접근 서행 (2026-09-09 추가. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
+
+       roslaunch autonomous_driving autonomous_driving.launch intersection:=true
+
+       신호등 체인(traffic_light)과 달리 카메라/YOLO 가 필요 없다 - odom 만으로
+       config/stopline_table.csv 의 교차로 5개(우회전 전용인 550.6m 포함) 접근을
+       감지해서 서행 상한을 건다. 신호 색과 무관하게 항상 동작하므로 traffic_light
+       와 독립된 인자로 뒀다 (신호등 체인 없이도 켤 수 있다).
+
+         odom -> intersection_limit -> /speed_limit/intersection (m/s)
+                                       -> behavior_fsm 이 min() 에 넣는다
+  -->
+  <group if="$(arg intersection)">
+    <node pkg="autonomous_driving" type="intersection_limit.py"
+          name="intersection_limit" output="screen"/>
+  </group>
+
+  <!-- 차선중앙 추종 (2026-09-15 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
+
+       roslaunch autonomous_driving autonomous_driving.launch lane_centering:=true
+
+       체인:
+         camera1 -> clrernet_lane_node -> /lane_lines          (base_link 좌표)
+         /local_path + /lane_lines + /odom + /localization/gps_shadow
+                    -> lane_path_fusion -> /local_path_corrected
+                       (위 local_path_topic remap으로 lattice_planner/acc_planner가 이걸 봄)
+
+       평소엔 차선 중앙 우선, 교차로(구간 하드코딩, 아직 값 안 채움 - lib/lane_fusion.py
+       LANE_CENTERING_DISABLE_ZONES 참고)는 전역경로만, GPS 음영구간은 반대로
+       전역경로를 끄고 차선인지만(위치추정이 그 구간에서 추측항법이라 - localization_node.cpp
+       OdomBlender와 같은 이유).
+
+       ⚠️ clrernet_lane_node도 래퍼로 띄운다. mmdet 등이 시스템 파이썬(3.8)에 없어서
+          전용 conda venv(~/clrernet)로 돌려야 한다(camera_detection_node와 같은 이유,
+          docs/26-clrernet_lane_test.md 참고). -->
+  <group if="$(arg lane_centering)">
+    <node pkg="autonomous_driving" type="run_clrernet_lane.sh" name="clrernet_lane_node" output="screen">
+      <param name="clrernet_root" value="$(arg clrernet_root)"/>
+      <param name="device"        value="$(arg clrernet_device)"/>
+    </node>
+    <node pkg="autonomous_driving" type="lane_path_fusion.py" name="lane_path_fusion" output="screen">
+      <!-- 2026-09-15: 보정이 너무 멀리서부터 걸린다는 실측 피드백으로 추가 -
+           lib/lane_fusion.py::lane_center_points 참고. 관측된 차선 시작점보다
+           최대 이만큼[m] 차 쪽으로 당겨서(기존 피팅을 짧게 외삽) 시작함. -->
+      <param name="near_extrapolate_m" value="5.0"/>
+    </node>
+  </group>
+
+  <!-- 회전교차로 진입 양보 (2026-10-01 추가. 기본 꺼둠 - 시뮬 검증 전)
+
+       roslaunch autonomous_driving autonomous_driving.launch roundabout:=true
+
+       링을 도는 차(트래킹 속도)가 합류점에 언제 도착하는지와 우리가 언제 지나가는지를 비교해서,
+       겹치면 정지선 앞에서 기다린다. 판단 규칙: lib/roundabout_yield.py, 좌표/링크: config/roundabout_table.csv
+
+         odom + /perception/tracked_objects -> roundabout_limit -> /speed_limit/roundabout (m/s)
+                                                                 -> behavior_fsm 이 min() 에 넣는다
+       ⚠️ perception:=true (트래킹 노드가 떠 있어야) 의미가 있다. -->
+  <group if="$(arg roundabout)">
+    <node pkg="autonomous_driving" type="roundabout_limit.py"
+          name="roundabout_limit" output="screen"/>
+  </group>
+
+  <!-- 경로 끼어들기 예측 (2026-10-01 추가. 기본 꺼둠 - 시뮬 검증 전)
+
+       roslaunch autonomous_driving autonomous_driving.launch interrupt:=true
+
+       상대 차(트래킹)의 예측 궤적이 내 경로(lattice_path)와 같은 시간에 겹치면, 겹치지 않는
+       가장 빠른 속도로 상한을 건다. 회전교차로/고속도로/교차로 구분 없이 같은 규칙이다.
+       차선 인지는 안 쓴다. RViz: /interrupt/markers (하늘색=예측 궤적, 분홍=겹치는 차와 지점)
+
+         odom + lattice_path + /perception/tracked_objects -> interrupt_limit -> /speed_limit/interrupt
+       ⚠️ perception:=true (트래킹 노드가 떠 있어야) 의미가 있다. 보행자는 안 본다. -->
+  <group if="$(arg interrupt)">
+    <node pkg="autonomous_driving" type="interrupt_limit.py"
+          name="interrupt_limit" output="screen"/>
+  </group>
+
+  <!-- 속도 제약 진단 기록 (2026-10-01): 팬텀 브레이킹 때 어느 제약이 이겼는지 주행 뒤에 본다. -->
+  <node if="$(arg limit_log)" pkg="autonomous_driving" type="speed_limit_logger.py"
+        name="speed_limit_logger" output="screen"/>
+
   <!-- RViz -->
-  <node pkg="rviz" type="rviz" name="rviz" args="-d $(find udp_bridge)/rviz/ego.rviz"/>
+  <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rviz" args="-d $(find udp_bridge)/rviz/ego.rviz"/>
 </launch>

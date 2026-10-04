@@ -39,12 +39,15 @@ import sys
 # nodes/tools/test/path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import math
+
 import rospy
+from nav_msgs.msg import Odometry
 from morai_msgs.msg import RecognizedObjectArray
 from morai_msgs.msg import ObjectStatusList
 
 from lib.object_convert import (TYPE_STATIC_OBSTACLE, empty_object_status_list,
-                                to_object_status_list)
+                                to_local, to_object_status_list)
 
 
 class ObjectTopicAdapter:
@@ -59,6 +62,16 @@ class ObjectTopicAdapter:
         self.stale_warned = False
 
         self.pub = rospy.Publisher('/Object_topic', ObjectStatusList, queue_size=1)
+        # 로컬(base_link) 쌍둥이: /Object_topic 과 같은 내용을 차 기준으로 바꿔 함께 낸다(2026-10-02).
+        # 터널(GPS 음영)에서 전역 위치가 어긋나도 "내 앞 x, 내 왼쪽 y" 는 맞게 쓰려는 것이다. 기존 소비자는
+        # /Object_topic 을 그대로 쓰고, 로컬 좌표로 전환하는 노드만 이 토픽을 쓴다.
+        # 변환은 플래너가 쓰는 /odom 위치로 한다(같은 추정을 써야 서로 일관된다).
+        self.publish_local = rospy.get_param('~publish_local', True)
+        self.local_timeout = rospy.get_param('~local_odom_timeout', 0.5)
+        self.pub_local = rospy.Publisher('/Object_topic_local', ObjectStatusList, queue_size=1)
+        self.ego = None          # (x, y, yaw)
+        self.ego_time = None
+        rospy.Subscriber('/odom', Odometry, self.odom_cb, queue_size=1)
         rospy.Subscriber('/perception/tracked_objects', RecognizedObjectArray,
                          self.cb, queue_size=1)
         # 정적장애물(type=2)은 트래킹 대상이 아니라 여기로만 온다 - lib/object_convert.py
@@ -71,6 +84,25 @@ class ObjectTopicAdapter:
 
         rospy.loginfo('[object_topic_adapter] start - %.1fHz, timeout %.2fs',
                       rate_hz, self.timeout)
+
+    def odom_cb(self, msg):
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self.ego = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+        self.ego_time = rospy.Time.now()
+
+    def _publish(self, status_list, now):
+        self.pub.publish(status_list)
+        if not self.publish_local:
+            return
+        if self.ego is None or not self._fresh_t(self.ego_time, now, self.local_timeout):
+            rospy.logwarn_throttle(5.0, '[object_topic_adapter] /odom 없음 - /Object_topic_local 발행 보류')
+            return
+        self.pub_local.publish(to_local(status_list, *self.ego))
+
+    @staticmethod
+    def _fresh_t(stamp, now, timeout):
+        return stamp is not None and (now - stamp).to_sec() <= timeout
 
     def cb(self, msg):
         if self.stale_warned:
@@ -97,7 +129,7 @@ class ObjectTopicAdapter:
         if not tracked_fresh and not static_fresh:
             if self.last_time is None and self.static_time is None:
                 # 아직 한 번도 못 받았다. 시작 직후의 정상 상태다 - 경고하지 않는다.
-                self.pub.publish(empty_object_status_list(now))
+                self._publish(empty_object_status_list(now), now)
                 return
             if not self.stale_warned:
                 self.stale_warned = True
@@ -107,13 +139,13 @@ class ObjectTopicAdapter:
                 # ROS 로그 포맷에 한글을 쓰면 컨테이너 로케일 때문에 깨진다
                 rospy.logwarn('[object_topic_adapter] perception stale %.2fs '
                               '- publishing empty list', age)
-            self.pub.publish(empty_object_status_list(now))
+            self._publish(empty_object_status_list(now), now)
             return
 
-        self.pub.publish(to_object_status_list(
+        self._publish(to_object_status_list(
             self.last_msg if tracked_fresh else None,
             now,
-            self.static_objs if static_fresh else None))
+            self.static_objs if static_fresh else None), now)
 
 
 if __name__ == '__main__':
