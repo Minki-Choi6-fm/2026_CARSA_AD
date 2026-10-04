@@ -31,7 +31,7 @@ def permitted(index, colors):
     if not colors or not colors <= {'RED', 'YELLOW', 'GREEN', 'GREEN_ARROW_LEFT'}:
         return False
     if index == 4:
-        return 'GREEN_ARROW_LEFT' in colors and 'YELLOW' not in colors
+        return 'GREEN_ARROW_LEFT' in colors
     if colors & {'RED', 'YELLOW'}:
         return False
     if index in (1, 2):
@@ -116,15 +116,26 @@ class TrafficStop:
             self.target = index
             self.reset_observation()
         self.distance = (self.stops[self.target][0] - self.s + self.loop / 2) % self.loop - self.loop / 2
+        index = self.stops[self.target][2]
+        # 4번은 신호등 소실 전에 통과 확정. 다른 인덱스는 기존 기준 유지.
+        commit_distance = 1.0 if index == 4 else 0.0
+        crossed = self.distance <= commit_distance if index == 4 else self.distance < 0.0
+        if crossed and self.state == 'GO':
+            self.committed = True
         fresh = (self.observation_stamp is not None
                  and 0 <= now - self.observation_stamp <= self.timeout)
-        go = (fresh and self.go_since is not None and self.go_samples >= 2
-              and self.observation_stamp - self.go_since >= self.go_confirm)
+        # 새 프레임 하나에서 통행 허용 신호가 확인되면 즉시 GO.
+        # go_confirm은 기존 호출부와의 호환성을 위해서만 남겨 둔다.
+        go = fresh and self.go_since is not None
         if not fresh:
             self.go_since, self.go_samples = None, 0
+        # 1m 이내에서 처음 GO가 확인된 경우도 같은 tick에서 확정한다.
+        if index == 4 and go:
+            self.committed = True
+            self.holding = False
         if self.committed:
             self.state = 'PASSING'
-            if self.distance < -self.pass_margin:
+            if self.distance <= -self.pass_margin:
                 self.target = None
                 self.committed = self.holding = False
                 self.reset_observation()

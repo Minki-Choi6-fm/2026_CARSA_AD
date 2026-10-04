@@ -10,7 +10,7 @@
 //     /gps        -> GpsPreprocessor       -> /gps/fix               (NavSatFix)
 //                                           -> /localization/gps_shadow (음영구간 신호)
 //     /imu        -> ImuPreprocessor       -> /imu/ekf               (covariance 채운 Imu)
-//     /ego_status -> EgoSpeedPreprocessor  -> /odom/wheel_speed      (종방향 속도, 배속보정)
+//     /ego_status -> EgoSpeedPreprocessor  -> /odom/wheel_speed      (종방향 속도)
 //         |
 //         +-> navsat_transform_node -> /odometry/gps  ─────────┐
 //         +-> ekf_localization_node -> /odom/ekf_internal ─────┤ (자세/속도만 씀,
@@ -39,19 +39,12 @@
 //      -> 실측에서 음영구역 오차가 오히려 26m까지 튀어서 폐기.
 //         나중에 MGeo 기반으로 제대로 다시 설계할 것.
 //
-//   !!! 이 파일에 흡수된 것 (2026-09-01) !!!
-//   4) wheel_speed_scaler.py (sim_rate 패키지)의 시뮬 배속 보정 로직
-//      -> 원래는 /odom/wheel_speed 와 EKF 사이에 별도 노드로 끼워 넣어
-//         "팀 코드는 안 건드린다"는 원칙을 지켰음. 사용자 요청으로 이번에
-//         EgoSpeedPreprocessor 안으로 직접 합침. 대신 앞으로 이 파일을
-//         업데이트할 때는 이 배속 보정 블록(★ 표시)을 놓치지 않고 같이
-//         옮겨야 함 - 별도 파일일 때는 안 건드려도 됐던 부분임.
-//      -> 이 병합으로 wheel_speed_scaler.py 노드와 /odom/wheel_speed_scaled
-//         토픽은 더 이상 필요 없음. ekf.yaml의 odom1은 이제 이 노드가 내는
-//         /odom/wheel_speed 를 그대로 봐야 함(런치파일/설정 갱신 필요).
-//      -> sim_rate_estimator.py(배속 r 자체를 GPS로 추정하는 노드)는 하는 일이
-//         완전히 다르므로(GPS 궤적 비교) 합치지 않고 그대로 별도 노드로 둠.
-//         이 노드는 그 노드가 발행하는 /sim_rate 만 구독한다.
+//   !!! 시뮬 배속(sim_rate) 보정은 2026-10-03 에 완전히 삭제됨 !!!
+//   팀 방침(승연 브랜치 2026-09-22)대로 sim_rate_estimator 노드와 이 파일의 배속 보정 블록(ImuPreprocessor의
+//   ax, EgoSpeedPreprocessor의 vx/vy), speed/sim_rate_* 파라미터, /sim_rate 구독을 모두 뺐다. 이유: planning
+//   은 /ego_status(시뮬 기준), control 은 /odom twist(r 곱해진 벽시계 기준)를 봐서 시간 기준이 어긋났다.
+//   대가: 시뮬 단위 속도를 벽시계 dt 로 적분하므로 시뮬이 느리면(r<1) 터널 음영구간 추측항법의 종방향이
+//   1/r 배 과전진한다. GPS 가 살아있으면 GPS 가 잡아준다.
 // ============================================================================
 
 #include <ros/ros.h>
@@ -62,7 +55,9 @@
 #include <sensor_msgs/NavSatFix.h>
 #include <sensor_msgs/Imu.h>
 #include <std_msgs/Bool.h>
+#include <std_msgs/Float64MultiArray.h>
 #include <std_msgs/Float64.h>
+#include <tf/transform_broadcaster.h>
 
 #include <algorithm>
 #include <boost/array.hpp>
@@ -330,19 +325,11 @@ public:
         fixed_gyro_var_ = gyro_std * gyro_std;
         fixed_accel_var_ = accel_std * accel_std;
 
-        // ★ 2026-09-08 추가 !!! 종가속도(x) EKF 재활성화용 배속(sim_rate) 보정 파라미터.
-        // EgoSpeedPreprocessor의 vx 보정과 똑같은 패턴/기본값 재사용.
-        pnh.param("sim_rate_rel_std", sim_rate_rel_std_, sim_rate_rel_std_);
-        pnh.param("sim_rate_stale_warn_sec", sim_rate_stale_warn_sec_, sim_rate_stale_warn_sec_);
-        pnh.param("sim_rate_clamp_lo", sim_rate_clamp_lo_, sim_rate_clamp_lo_);
-        pnh.param("sim_rate_clamp_hi", sim_rate_clamp_hi_, sim_rate_clamp_hi_);
-
         pub_ = nh.advertise<sensor_msgs::Imu>("/imu/ekf", 1);
         sub_ = nh.subscribe("/imu", 1, &ImuPreprocessor::callback, this);
         speed_sub_ = nh.subscribe("/ego_status", 1, &ImuPreprocessor::speedCallback, this);
-        rate_sub_ = nh.subscribe("/sim_rate", 1, &ImuPreprocessor::rateCallback, this);
         ROS_INFO("[localization/imu] 시작 - adaptive_noise=%s(window=%d), ori=%.3frad(고정) "
-                 "gyro/accel 초기값=%.3f/%.2f, 종가속도(x) EKF 반영(배속보정 포함, /sim_rate 대기중)",
+                 "gyro/accel 초기값=%.3f/%.2f, 종가속도(x) EKF 반영",
                  adaptive_noise_ ? "true" : "false", window_size, ori_std, gyro_std, accel_std);
     }
 
@@ -402,30 +389,10 @@ private:
         double gyro_var = adaptive_noise_ ? std::pow(gyro_est_->stdDev(), 2) : fixed_gyro_var_;
         double accel_var = adaptive_noise_ ? std::pow(accel_est_->stdDev(), 2) : fixed_accel_var_;
 
-        // ★ 2026-09-08 추가 !!! 종가속도(x) 배속보정 후 EKF로 내보냄. 급가속/제동시
-        // EKF가 "다음 측정치가 올 때까지 등속이라고 예측"하던 문제(속도계 보정을 기다려야만
-        // 반응했음)를 예측 단계에서부터 바로 알게 해서 줄이려는 목적 - 상세 배경은
-        // ekf.yaml imu0_config 주석 참고. vx와 같은 패턴(직접 측정된 순간값이라 r을 한 번만
-        // 곱함 - vy처럼 우리가 벽시계 dt로 직접 적분해서 만든 값이 아니므로 r² 아님).
-        // /sim_rate 아직 없으면 r=1.0(무보정)으로 통과.
-        double ax_raw = out.linear_acceleration.x;
-        double ax_pub = ax_raw;
-        double accel_var_x = accel_var;
-        if (has_sim_rate_) {
-            ros::Time now = ros::Time::now();
-            double age = (now - sim_rate_time_).toSec();
-            if (age > sim_rate_stale_warn_sec_ &&
-                (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 10.0)) {
-                ROS_WARN("[localization/imu] /sim_rate 가 %.1f초째 없다. r=%.3f 을 유지한다",
-                         age, sim_rate_);
-                last_warn_time_ = now;
-            }
-            double r = sim_rate_;
-            double var_r = std::pow(r * sim_rate_rel_std_, 2);
-            ax_pub = r * ax_raw;
-            accel_var_x = r * r * accel_var + ax_raw * ax_raw * var_r;
-        }
-        out.linear_acceleration.x = ax_pub;
+        // 종가속도(x)는 EKF 예측 단계에 그대로 넘긴다(급가속/제동시 "다음 측정치가 올 때까지 등속"이라 예측하던
+        // 문제를 줄이려는 것 - 배경은 ekf.yaml imu0_config 주석). 시뮬 배속(r) 보정은 2026-10-03 에 팀 방침
+        // (승연 브랜치 2026-09-22)대로 완전히 뺐다.
+        const double accel_var_x = accel_var;
 
         std::fill(out.orientation_covariance.begin(), out.orientation_covariance.end(), 0.0);
         out.orientation_covariance[0] = ori_var_;
@@ -447,16 +414,6 @@ private:
         pub_.publish(out);
     }
 
-    // ★ sim_rate_estimator.py 가 GPS로 추정해 발행하는 배속 r̂ 구독.
-    //   클램프 범위 밖 값(이상치)은 무시하고 직전 값을 그대로 유지한다.
-    void rateCallback(const std_msgs::Float64::ConstPtr& msg) {
-        if (msg->data >= sim_rate_clamp_lo_ && msg->data <= sim_rate_clamp_hi_) {
-            sim_rate_ = msg->data;
-            has_sim_rate_ = true;
-            sim_rate_time_ = ros::Time::now();
-        }
-    }
-
     bool dt_ok(const ros::Time& stamp) {
         if (!has_prev_) return false;
         double dt = (stamp - prev_time_).toSec();
@@ -472,42 +429,18 @@ private:
     ros::Time prev_time_;
     double prev_yaw_ = 0.0, prev_vx_ = 0.0, vx_ = 0.0;
 
-    // ★ 배속 보정 상태 (EgoSpeedPreprocessor와 동일 패턴)
-    double sim_rate_rel_std_ = 0.072;
-    double sim_rate_stale_warn_sec_ = 5.0;
-    double sim_rate_clamp_lo_ = 0.2;
-    double sim_rate_clamp_hi_ = 1.5;
-    double sim_rate_ = 1.0;
-    bool has_sim_rate_ = false;
-    ros::Time sim_rate_time_;
-    ros::Time last_warn_time_;
-
     ros::Publisher pub_;
-    ros::Subscriber sub_, speed_sub_, rate_sub_;
+    ros::Subscriber sub_, speed_sub_;
 };
 
 // ============================================================================
-// 3) 차량 속도계 전처리 - GPS 음영구역 대응 + 시뮬 배속 보정(★ 2026-09-01 흡수)
+// 3) 차량 속도계 전처리 - GPS 음영구역 대응
 //    음영구역에서 IMU 가속도만 두 번 적분하면, 아주 작은 편향도 시간의 제곱으로
 //    누적돼 위치 오차가 급격히 커진다. /ego_status.velocity(차체좌표 종방향
 //    실측 속도)를 EKF의 추가 입력으로 주면 적분이 아닌 매 순간의 실측값이라
 //    오차가 쌓이지 않는다 (실차의 휠 오도메트리 융합과 같은 원리).
 //
 //    pose는 쓰지 않고 twist.linear.x(종방향 속도)만 융합한다.
-//
-//    ★ 시뮬 배속 보정 (구 wheel_speed_scaler.py, 2026-09-01 흡수)
-//    MORAI는 물리를 "시뮬 시간"으로 돌리는데 이 노드엔 /clock이 없어 모든 dt가
-//    벽시계 기준이다. vx는 실측값이라 단위 환산(×r)만 하면 되지만, vy는 아래
-//    imuCallback에서 (ay - vx·ω)를 벽시계 dt로 적분해서 "만든" 값이라 적분
-//    자체에 이미 1/r배 오차가 누적돼 있다 - 그래서 vy는 r을 두 번(×r²) 곱해야
-//    한다(한 번은 적분오차 되돌리기, 한 번은 단위환산). 공분산도 델타법으로
-//    같이 조정한다:
-//        var(r·vx)  = r²·var(vx)  + vx²·var(r)
-//        var(r²·vy) = r⁴·var(vy)  + (2r·vy)²·var(r)
-//    /sim_rate(배속 r 자체를 GPS로 추정하는 sim_rate_estimator.py 노드가 발행)가
-//    아직 안 왔으면 r=1.0으로 보정 없이 그대로 내보낸다(0을 쓰면 속도가 0이
-//    돼 EKF가 "차가 멈췄다"고 오판하므로 절대 0을 기본값으로 두면 안 됨).
-//    /sim_rate가 끊기면 직전 r을 유지한다(1.0으로 되돌리면 주행 중 값이 튄다).
 // ============================================================================
 // !!! CONFIRM 2026-08-08 실측으로 확인 !!! /ego_status.velocity.y(차체 횡속도)가
 // 대회 제한 채널(9109)에서는 막혀있는 걸 확인함(9111 개발채널에서만 값이 나옴).
@@ -539,19 +472,11 @@ public:
         speed_var_ = speed_std * speed_std;
         vy_var_ = vy_std * vy_std;
 
-        // ★ 배속 보정 파라미터 (구 wheel_speed_scaler.py 파라미터 그대로 이식)
-        pnh.param("sim_rate_rel_std", sim_rate_rel_std_, sim_rate_rel_std_);  // r̂ 자체의 상대오차(실측 RMS)
-        pnh.param("sim_rate_stale_warn_sec", sim_rate_stale_warn_sec_, sim_rate_stale_warn_sec_);
-        pnh.param("sim_rate_clamp_lo", sim_rate_clamp_lo_, sim_rate_clamp_lo_);
-        pnh.param("sim_rate_clamp_hi", sim_rate_clamp_hi_, sim_rate_clamp_hi_);
-
         pub_ = nh.advertise<nav_msgs::Odometry>("/odom/wheel_speed", 1);
         speed_sub_ = nh.subscribe("/ego_status", 1, &EgoSpeedPreprocessor::speedCallback, this);
         imu_sub_ = nh.subscribe("/imu", 1, &EgoSpeedPreprocessor::imuCallback, this);
-        rate_sub_ = nh.subscribe("/sim_rate", 1, &EgoSpeedPreprocessor::rateCallback, this);
         ROS_INFO("[localization/speed] 시작 - vx 실측(%.2fm/s 노이즈) + "
-                 "vy는 IMU로 추정(%.2fm/s 노이즈, leak: 회전중=%.3f/s 직진중=%.3f/s) + "
-                 "시뮬배속 보정(/sim_rate 대기중, 올 때까지 r=1.0)",
+                 "vy는 IMU로 추정(%.2fm/s 노이즈, leak: 회전중=%.3f/s 직진중=%.3f/s)",
                  speed_std, vy_std, vy_leak_active_, vy_leak_idle_);
     }
 
@@ -559,16 +484,6 @@ private:
     void speedCallback(const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
         vx_ = msg->velocity.x / 3.6;  // km/h -> m/s (차체 종방향, 대회채널에서도 안 막힘)
         has_vx_ = true;
-    }
-
-    // ★ sim_rate_estimator.py 가 GPS로 추정해 발행하는 배속 r̂ 구독.
-    //   클램프 범위 밖 값(이상치)은 무시하고 직전 값을 그대로 유지한다.
-    void rateCallback(const std_msgs::Float64::ConstPtr& msg) {
-        if (msg->data >= sim_rate_clamp_lo_ && msg->data <= sim_rate_clamp_hi_) {
-            sim_rate_ = msg->data;
-            has_sim_rate_ = true;
-            sim_rate_time_ = ros::Time::now();
-        }
     }
 
     void imuCallback(const sensor_msgs::Imu::ConstPtr& msg) {
@@ -600,33 +515,10 @@ private:
 
         if (!has_vx_) return;  // vx 한 번도 못 받았으면 아직 발행 안 함
 
-        // ★ 배속 보정: vy_는 위에서 이미 (시뮬단위 가속도/요레이트를 벽시계 dt로
-        //   적분해서) 1/r배 부풀어 있는 상태다. vx_는 실측값이라 그대로 두고,
-        //   여기서 한 번에 스케일해서 발행한다. /sim_rate 가 아직 없으면 r=1.0
-        //   (무보정)으로 통과시킨다 - 대회장 머신이 빨라서 r≈1 이면 이 블록은
-        //   사실상 무동작이 된다.
-        double vx_pub = vx_;
-        double vy_pub = vy_;
-        double var_vx = speed_var_;
-        double var_vy = vy_var_;
-
-        if (has_sim_rate_) {
-            double age = (now - sim_rate_time_).toSec();
-            if (age > sim_rate_stale_warn_sec_) {
-                // 끊겨도 직전 r을 유지한다 - 1.0으로 되돌리면 주행 중 속도가 튄다.
-                if (last_warn_time_.isZero() || (now - last_warn_time_).toSec() > 10.0) {
-                    ROS_WARN("[localization/speed] /sim_rate 가 %.1f초째 없다. "
-                             "r=%.3f 을 유지한다 (sim_rate_estimator 확인)", age, sim_rate_);
-                    last_warn_time_ = now;
-                }
-            }
-            double r = sim_rate_;
-            double var_r = std::pow(r * sim_rate_rel_std_, 2);
-            vx_pub = r * vx_;
-            vy_pub = r * r * vy_;
-            var_vx = r * r * speed_var_ + vx_ * vx_ * var_r;
-            var_vy = std::pow(r, 4) * vy_var_ + std::pow(2.0 * r * vy_, 2) * var_r;
-        }
+        const double vx_pub = vx_;
+        const double vy_pub = vy_;
+        const double var_vx = speed_var_;
+        const double var_vy = vy_var_;
 
         nav_msgs::Odometry out;
         out.header.stamp = now;
@@ -638,12 +530,12 @@ private:
         for (int i = 0; i < 6; ++i) out.pose.covariance[i * 6 + i] = 1e6;
 
         out.twist.twist.linear.x = vx_pub;
-        out.twist.twist.linear.y = vy_pub;  // IMU 기반 추정치(슬립각 반영) + 배속 보정 완료
+        out.twist.twist.linear.y = vy_pub;  // IMU 기반 추정치(슬립각 반영)
         out.twist.twist.linear.z = 0.0;
 
         std::fill(out.twist.covariance.begin(), out.twist.covariance.end(), 0.0);
-        out.twist.covariance[0] = var_vx;  // vx 신뢰(실측값, 배속 보정 반영)
-        out.twist.covariance[7] = var_vy;  // vy(추정치, 배속 보정 반영이라 vx보다 신뢰도 낮게)
+        out.twist.covariance[0] = var_vx;  // vx 신뢰(실측값)
+        out.twist.covariance[7] = var_vy;  // vy(추정치라 vx보다 신뢰도 낮게)
         for (int i : {2, 3, 4, 5}) out.twist.covariance[i * 6 + i] = 1e6;  // z,roll,pitch,yaw 미사용
 
         pub_.publish(out);
@@ -658,18 +550,8 @@ private:
     bool has_vx_ = false;
     ros::Time last_imu_time_;
 
-    // ★ 배속 보정 상태 (구 wheel_speed_scaler.py 멤버 그대로 이식)
-    double sim_rate_rel_std_ = 0.072;      // r̂ 자체의 상대 표준편차(실측 RMS)
-    double sim_rate_stale_warn_sec_ = 5.0;
-    double sim_rate_clamp_lo_ = 0.2;
-    double sim_rate_clamp_hi_ = 1.5;
-    double sim_rate_ = 1.0;
-    bool has_sim_rate_ = false;
-    ros::Time sim_rate_time_;
-    ros::Time last_warn_time_;
-
     ros::Publisher pub_;
-    ros::Subscriber speed_sub_, imu_sub_, rate_sub_;
+    ros::Subscriber speed_sub_, imu_sub_;
 };
 
 // ============================================================================
@@ -709,9 +591,31 @@ public:
         pnh.param("shadow_growth_var_per_s2", shadow_growth_var_per_s2_, 0.09);
         // !!! 2026-09-09 추가 !!! 음영구간 진입시 헤딩을 고정하고 진행/횡방향을
         // 나눠 적분함(직선구간 특화, ekfCallback의 in_shadow_ 블록 주석 참고).
-        // cross_track_clamp: 횡방향 적분값의 절댓값 상한 - 이보다 크게 새면 센서
-        // 편향으로 보고 여기서 멈춤(실제 회피주행의 횡이동은 대개 이 안에 들어옴).
-        pnh.param("cross_track_clamp", cross_track_clamp_, 2.5);
+        // !!! 2026-10-03 !!! 횡방향 ±2.5m 클램프(cross_track_clamp)는 없앴다. 횡방향/방향은 이제 라이다
+        // 벽 관측(/tunnel/wall_obs, perception/tunnel_wall_node.py)으로 잡는다. 벽 관측이 없으면(터널이
+        // 아니거나 벽을 못 보면) 횡방향은 속도 적분을 그대로 따른다.
+        pnh.param("shadow_vy_scale", shadow_vy_scale_, 0.0);
+        // 음영구간 속도 적분 배율. 시뮬이 느려지면(터널에서 r~0.7, GT 확인) 시뮬 속도를 벽시계 dt 로 적분해 거리가
+        // 1/r 배 과전진한다. 지금은 1.0(무보정) - 시뮬 시간 기준 교정이 정해지면 이 자리에 들어간다.
+        pnh.param("shadow_speed_scale", shadow_speed_scale_, 1.0);
+        // 터널 출구 앵커 (2026-10-03). 속도 적분은 시뮬이 느려지면(터널에서 r~0.7) 진행 거리가 앞서간다. 라이다로 벽이
+        // 앞쪽 몇 m 까지 이어지는지(wall_far)를 알 수 있으므로: 아직 far_open 이상 보이면 출구는 그보다 멀다 ->
+        // 진행 거리에 상한. far_open 보다 짧아지면 출구 위치(직선 끝 + portal_after_straight)에서 far 를 뺀 곳으로 맞춘다.
+        pnh.param("portal_after_straight", portal_after_straight_, 20.0);   // m, 경로 직선 끝 -> 터널 출구 (실측 19~22)
+        pnh.param("far_open", far_open_, 27.0);        // m, 라이다 시야(30m) 근처 - 이만큼 보이면 "벽이 계속된다"
+        pnh.param("anchor_tau", anchor_tau_, 0.3);     // s
+        pnh.param("use_anchor", use_anchor_, true);
+        // 시뮬 속도 r 모델 (2026-10-04): 속도는 시뮬 시간, dt 는 벽시계라 시뮬이 느려지면 음영 거리 적분이 1/r 배 앞서간다.
+        // 별도 추정 노드/토픽 없이, /ego_status 수신율(Hz)에서 r 을 구한다. 한 PC 의 GT 녹화 4개(123개 창) 실측:
+        // 40Hz 이상 r=1.00, 25Hz r~0.83, 20Hz r~0.71, 17Hz r~0.67, 잔차 표준편차 0.04 -> r = a + b*Hz (1 상한).
+        // 음영 구간 거리 적분에만 곱한다(/odom 속도, 제어, planning 시간 기준은 그대로).
+        pnh.param("use_rate_model", use_rate_model_, true);
+        pnh.param("rate_a", rate_a_, 0.401);
+        pnh.param("rate_b", rate_b_, 0.01605);
+        pnh.param("rate_min", rate_min_, 0.45);
+        pnh.param("wall_timeout", wall_timeout_, 0.3);   // s - 이보다 오래된 벽 관측은 안 쓴다
+        pnh.param("wall_tau", wall_tau_, 0.3);           // s - 벽 관측으로 끌어당기는 시정수
+        pnh.param("wall_init_samples", wall_init_samples_, 5);
         pnh.param("gps_outlier_speed_thresh", gps_outlier_speed_thresh_, 55.0);
 
         pub_ = nh.advertise<nav_msgs::Odometry>("/odom", 1);
@@ -719,6 +623,8 @@ public:
         shadow_sub_ = nh.subscribe("/localization/gps_shadow", 1,
                                     &OdomBlender::shadowCallback, this);
         ekf_sub_ = nh.subscribe("/odom/ekf_internal", 1, &OdomBlender::ekfCallback, this);
+        wall_sub_ = nh.subscribe("/tunnel/wall_obs", 1, &OdomBlender::wallCallback, this);
+        ego_rate_sub_ = nh.subscribe("/ego_status", 1, &OdomBlender::egoRateCallback, this);
 
         ROS_INFO("[localization/odom_blender] 시작 - GPS 정상시 위치 직접반영, "
                  "음영구간엔 추측항법(복귀시 %.1fs에 걸쳐 부드럽게 수렴)",
@@ -732,6 +638,67 @@ private:
 
     void shadowCallback(const std_msgs::Bool::ConstPtr& msg) {
         in_shadow_ = msg->data;
+    }
+
+    // /ego_status 수신율에서 시뮬 속도 r 을 구한다 (use_rate_model). 1초 창의 도착 수 / 창 길이.
+    void egoRateCallback(const morai_msgs::EgoVehicleStatus::ConstPtr&) {
+        const double t = ros::Time::now().toSec();
+        ego_rx_times_.push_back(t);
+        while (!ego_rx_times_.empty() && t - ego_rx_times_.front() > 1.0) ego_rx_times_.pop_front();
+        if (ego_rx_times_.size() < 8) return;
+        const double span = ego_rx_times_.back() - ego_rx_times_.front();
+        if (span < 0.5) return;
+        const double hz = (ego_rx_times_.size() - 1) / span;
+        const double r_raw = std::clamp(rate_a_ + rate_b_ * hz, rate_min_, 1.0);
+        r_hat_ += 0.2 * (r_raw - r_hat_);     // 완만하게 따라간다
+    }
+
+    // /tunnel/wall_obs = [stamp, valid, e_c, dpsi, width, sides] (perception/tunnel_wall_node.py)
+    void wallCallback(const std_msgs::Float64MultiArray::ConstPtr& msg) {
+        if (msg->data.size() < 6) return;
+        wall_valid_ = msg->data[1] > 0.5;
+        wall_e_c_ = msg->data[2];
+        wall_dpsi_ = msg->data[3];
+        // data[6], data[7]: 지도 경로에서 얻은 터널 축 방향(map 프레임 rad)과 직선 끝 거리(진입점에서 m). 없으면 NaN.
+        wall_axis_ = msg->data.size() >= 8 ? msg->data[6] : std::nan("");
+        wall_straight_end_ = msg->data.size() >= 8 ? msg->data[7] : std::nan("");
+        wall_far_ = msg->data.size() >= 9 ? msg->data[8] : std::nan("");   // 벽이 앞쪽으로 이어지는 거리[m]
+        wall_stamp_ = msg->data[0];         // 점군 시각(알고리즘 PC 시계) - 그 시각의 yaw 와 짝지으려고 저장
+        wall_rx_time_ = ros::Time::now();   // 시계 차이를 피하려고 받은 시각으로 신선도를 본다
+    }
+
+    static double wrapPi(double a) {
+        while (a > M_PI) a -= 2.0 * M_PI;
+        while (a < -M_PI) a += 2.0 * M_PI;
+        return a;
+    }
+
+    // 벽 관측은 점군을 받은 뒤 처리 지연(~0.2s)이 있어 "지금" yaw 와 짝지으면 회전 중에 최대 수 도 틀어진다
+    // (GT 비교로 확인: 진입 커브에서 축이 -1.6도 어긋났다). 관측 시각의 yaw 를 이력에서 보간해 쓴다.
+    double yawAt(double t, double fallback) const {
+        if (yaw_hist_.size() < 2) return fallback;
+        if (t <= yaw_hist_.front().first) return yaw_hist_.front().second;
+        if (t >= yaw_hist_.back().first) return yaw_hist_.back().second;
+        for (size_t i = 1; i < yaw_hist_.size(); ++i) {
+            if (yaw_hist_[i].first >= t) {
+                const auto& a = yaw_hist_[i - 1];
+                const auto& b = yaw_hist_[i];
+                const double f = (t - a.first) / std::max(1e-6, b.first - a.first);
+                return a.second + wrapPi(b.second - a.second) * f;
+            }
+        }
+        return fallback;
+    }
+
+    // q 에 z축 회전 h 를 곱한다 (yaw 보정을 롤/피치 손실 없이 적용)
+    static geometry_msgs::Quaternion rotateYaw(const geometry_msgs::Quaternion& q, double h) {
+        const double sz = std::sin(0.5 * h), cz = std::cos(0.5 * h);
+        geometry_msgs::Quaternion o;
+        o.w = cz * q.w - sz * q.z;
+        o.x = cz * q.x - sz * q.y;
+        o.y = cz * q.y + sz * q.x;
+        o.z = cz * q.z + sz * q.w;
+        return o;
     }
 
     void gpsCallback(const nav_msgs::Odometry::ConstPtr& msg) {
@@ -794,14 +761,18 @@ private:
         last_ekf_time_ = now;
 
         const double yaw = yawFromQuat(msg->pose.pose.orientation);
+        yaw_hist_.emplace_back(now.toSec(), yaw);
+        while (!yaw_hist_.empty() && now.toSec() - yaw_hist_.front().first > 2.0) yaw_hist_.pop_front();
         // !!! 2026-09-09 추가 !!! 추측항법 적분에만 쓰는 방어용 클램프 - ekf_internal의
         // twist가 한 프레임 이상치를 내도(예: 위 Q를 키운 뒤로 튀는 값에 더 민감해짐)
         // along_track_이 자기교정 없이 그 값을 영구히 먹어버리는 걸 막음. 출력
         // twist(out.twist, Planning이 받는 속도)는 이 클램프 영향 안 받음 - 위치
         // 적분용 로컬 변수만 방어.
-        const double vx = std::clamp(msg->twist.twist.linear.x,
+        // 음영 추측항법에서는 시뮬 속도 r 을 곱한다(use_rate_model). 음영이 아닐 땐 vx 를 위치에 쓰지 않으므로 영향 없음.
+        const double rate_scale = (use_rate_model_ && (in_shadow_ || was_dead_reckoning_)) ? r_hat_ : 1.0;
+        const double vx = shadow_speed_scale_ * rate_scale * std::clamp(msg->twist.twist.linear.x,
                                       -gps_outlier_speed_thresh_, gps_outlier_speed_thresh_);
-        const double vy = std::clamp(msg->twist.twist.linear.y, -10.0, 10.0);
+        const double vy = shadow_vy_scale_ * std::clamp(msg->twist.twist.linear.y, -10.0, 10.0);
 
         if (!has_fix_) {
             // 시작하자마자 터널 안이라 GPS를 한 번도 못 믿어본 경우 - 추측항법을
@@ -812,13 +783,22 @@ private:
                          "못 받음 - /odom 발행 보류");
                 last_warn_time_ = now;
             }
+            // 첫 GPS 를 받기 전엔 EKF 자세로 tf 를 낸다: navsat_transform 이 odom->base_link tf 가 있어야 /odometry/gps 를
+            // 내고, OdomBlender 는 그 /odometry/gps 가 있어야 시작하므로(닭과 달걀) 시작 때만 EKF 값을 빌려 준다.
+            publishTf(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z,
+                      msg->pose.pose.orientation, now);
             return;
         }
 
         double out_x, out_y;
         double var_x, var_y;
 
-        if (in_shadow_) {
+        // !!! 2026-10-04 경쟁 상태 수정 !!! 음영 플래그(/localization/gps_shadow)가 false 로 바뀐 직후부터 새 GPS 가 도착해
+        // gpsCallback 이 블렌드를 시작하기 전까지(수십 ms) 예전엔 else 분기로 가서 "터널 진입 직전의 마지막 GPS 위치"
+        // (last_gps_x_)를 그대로 냈다. 실측(tunnel_obj.bag): 터널 출구에서 /odom 이 한 틱 진입 지점으로 110m 뒤로 튀었다
+        // 돌아왔고, 신호등 정지 노드가 이를 POSITION_JUMP 오류로 래치해 속도 0 을 계속 내서 차가 급정거했다.
+        // 새 GPS 가 올 때까지(was_dead_reckoning_ 가 풀릴 때까지) 추측항법을 계속한다.
+        if (in_shadow_ || was_dead_reckoning_) {
             if (!was_dead_reckoning_) {
                 // 방금 음영구간에 진입 - 마지막 GPS 위치를 추측항법 시작점으로.
                 // !!! 2026-09-09 개선 !!! 진입 순간의 헤딩을 "고정 기준방향"으로
@@ -834,6 +814,11 @@ private:
                 shadow_bearing_ = yaw;
                 along_track_ = 0.0;
                 cross_track_ = 0.0;
+                axis_ready_ = false;       // 터널 축/중심선은 벽 관측이 모이면 정한다
+                post_straight_ = false;
+                wall_init_n_ = 0;
+                wall_init_sin_ = wall_init_cos_ = wall_init_ec_ = 0.0;
+                yaw_off_ = 0.0;
                 shadow_start_time_ = now;
                 was_dead_reckoning_ = true;
                 in_blend_ = false;  // 음영구간 재진입시 이전 blend는 무효화
@@ -842,28 +827,91 @@ private:
                          dr_x_, dr_y_, shadow_bearing_ * 180.0 / M_PI);
             }
             if (dt > 0.0 && dt < 0.5) {
-                // 차체좌표 속도(vx,vy) -> 월드(ENU) 순간속도로 회전(요 드리프트가
-                // 있어도 이 자체는 정확 - 그 다음 "고정 기준방향" 기준 along/cross로
-                // 다시 분해하는 단계에서 드리프트 영향을 차단함).
-                const double world_vx = vx * std::cos(yaw) - vy * std::sin(yaw);
-                const double world_vy = vx * std::sin(yaw) + vy * std::cos(yaw);
+                const bool wall_fresh = wall_valid_ && !wall_rx_time_.isZero()
+                                        && (now - wall_rx_time_).toSec() <= wall_timeout_;
+                const double yaw_c = yaw + yaw_off_;   // 벽으로 보정한 yaw (보정 전엔 yaw_off_=0)
 
-                // 고정 기준방향(shadow_bearing_) 기준으로 분해 - along은 클램프 없이
-                // (진행거리는 속도계가 직접 재는 값이라 신뢰), cross는 차선폭 정도로
-                // 클램프(회피주행으로 실제 옆으로 빠지는 건 반영하되, 센서 편향으로
-                // 무한정 새는 건 막음).
-                const double v_along = world_vx * std::cos(shadow_bearing_)
-                                      + world_vy * std::sin(shadow_bearing_);
-                const double v_cross = -world_vx * std::sin(shadow_bearing_)
-                                      + world_vy * std::cos(shadow_bearing_);
-                along_track_ += v_along * dt;
-                cross_track_ = std::clamp(cross_track_ + v_cross * dt,
-                                           -cross_track_clamp_, cross_track_clamp_);
+                // 터널 축을 아직 못 정했으면 벽 관측을 모은다. 모이면 축 방향(= yaw + dpsi 의 평균)과
+                // 중심선 위치를 확정한다. 터널은 직선이라 축 방향은 상수다.
+                const double yaw_w = yawAt(wall_stamp_, yaw);   // 벽 관측 시각의 EKF yaw
+                if (!axis_ready_ && wall_fresh) {
+                    wall_init_sin_ += std::sin(yaw_w + wall_dpsi_);
+                    wall_init_cos_ += std::cos(yaw_w + wall_dpsi_);
+                    wall_init_ec_ += wall_e_c_;
+                    if (++wall_init_n_ >= wall_init_samples_) {
+                        // 축 방향은 지도 경로에서 온 값을 우선 쓴다. EKF yaw 로 구하면 yaw 편향(실측 ~0.7도)이
+                        // 100m 에서 횡오차 ~1.2m 가 된다. 경로에서 못 구했으면(NaN) 벽 관측 평균을 쓴다.
+                        const bool map_axis = std::isfinite(wall_axis_);
+                        const double axis = map_axis ? wall_axis_ : std::atan2(wall_init_sin_, wall_init_cos_);
+                        // 지금까지의 추측항법 위치를 새 축 기준 along/cross 로 다시 표현한다(위치 불연속 없음)
+                        const double dx = dr_x_ - last_gps_x_, dy = dr_y_ - last_gps_y_;
+                        shadow_bearing_ = axis;
+                        along_track_ = dx * std::cos(axis) + dy * std::sin(axis);
+                        cross_track_ = -dx * std::sin(axis) + dy * std::cos(axis);
+                        // cross = e_c - ec0 : 지금 cross 와 지금 e_c 가 같은 위치를 가리키도록 ec0 를 잡는다
+                        wall_ec0_ = wall_init_ec_ / wall_init_n_ - cross_track_;
+                        axis_ready_ = true;
+                        if (map_axis) yaw_off_ = wrapPi(axis - wall_dpsi_ - yaw_w);   // 절대 yaw 로 바로 맞춘다
+                        ROS_WARN("[localization/odom_blender] 터널 벽 축 확정(%s): 방향 %.1f도, 중심선 대비 횡위치 %.2fm, 직선 끝 %.0fm",
+                                 map_axis ? "지도 경로" : "EKF yaw", axis * 180.0 / M_PI,
+                                 wall_init_ec_ / wall_init_n_, wall_straight_end_);
+                    }
+                }
 
-                dr_x_ = last_gps_x_ + along_track_ * std::cos(shadow_bearing_)
-                                     - cross_track_ * std::sin(shadow_bearing_);
-                dr_y_ = last_gps_y_ + along_track_ * std::sin(shadow_bearing_)
-                                     + cross_track_ * std::cos(shadow_bearing_);
+                // 차체좌표 속도(vx,vy) -> 월드(ENU) 순간속도로 회전. 축이 확정되면 벽으로 보정한 yaw 를 쓴다.
+                const double world_vx = vx * std::cos(yaw_c) - vy * std::sin(yaw_c);
+                const double world_vy = vx * std::sin(yaw_c) + vy * std::cos(yaw_c);
+
+                // 지도 경로의 직선 구간이 끝나면(터널 뒤 커브) "축 따라 직선" 가정이 틀리다. 그 뒤로는 벽 보정을
+                // 멈추고, 마지막으로 보정한 yaw 오프셋을 유지한 채 일반 추측항법(보정 yaw 로 회전)으로 이어간다.
+                // 추측항법의 종방향이 앞서가므로(실측 ~6%) 끝 지점보다 조금 일찍 넘어간다 - 직선 끝 근처에서
+                // 일찍 넘어가는 비용은 작다(yaw 편향 0.7도 x 8m = 0.1m).
+                // 출구 앵커가 있으면 진행 거리가 믿을 만하므로, 벽이 사라질 때(출구 통과) 또는 출구 위치에 닿았을 때 전환한다.
+                const bool portal_known = std::isfinite(wall_straight_end_);
+                const double portal_along = wall_straight_end_ + portal_after_straight_;
+                const bool far_valid = wall_fresh && std::isfinite(wall_far_);
+                if (axis_ready_ && !post_straight_ && portal_known
+                    && (along_track_ >= portal_along - 1.0 || (far_valid && wall_far_ < 3.0))) {
+                    post_straight_ = true;
+                    ROS_WARN("[localization/odom_blender] 터널 직선 구간 끝(진행 %.0fm) - 벽 보정 중단, 보정 yaw 로 일반 추측항법",
+                             along_track_);
+                }
+                if (post_straight_) {
+                    dr_x_ += world_vx * dt;
+                    dr_y_ += world_vy * dt;
+                } else {
+
+                    // 터널 축(shadow_bearing_) 기준으로 분해 - along 은 속도계가 직접 재는 값이라 그대로 적분.
+                    // cross 는 클램프 없이 적분하고, 벽 관측이 있으면 거기로 끌어당긴다.
+                    const double v_along = world_vx * std::cos(shadow_bearing_)
+                                          + world_vy * std::sin(shadow_bearing_);
+                    const double v_cross = -world_vx * std::sin(shadow_bearing_)
+                                          + world_vy * std::cos(shadow_bearing_);
+                    along_track_ += v_along * dt;
+                    cross_track_ += v_cross * dt;
+
+                    // 출구 앵커: 벽이 앞쪽으로 far 까지 이어지면 출구는 최소 far 앞이다.
+                    if (use_anchor_ && axis_ready_ && far_valid) {
+                        if (wall_far_ >= far_open_) {
+                            along_track_ = std::min(along_track_, portal_along - far_open_);   // 상한
+                        } else {
+                            const double k_a = 1.0 - std::exp(-dt / anchor_tau_);
+                            along_track_ += k_a * ((portal_along - wall_far_) - along_track_);  // 출구 위치에 맞춤
+                        }
+                    }
+
+                    if (axis_ready_ && wall_fresh) {
+                        const double k = 1.0 - std::exp(-dt / wall_tau_);
+                        cross_track_ += k * ((wall_e_c_ - wall_ec0_) - cross_track_);
+                        // 차 방향 = 축 방향 - dpsi. EKF yaw 와의 차이를 같은 시정수로 따라간다.
+                        yaw_off_ += k * (wrapPi(shadow_bearing_ - wall_dpsi_ - yaw_w) - yaw_off_);
+                    }
+
+                    dr_x_ = last_gps_x_ + along_track_ * std::cos(shadow_bearing_)
+                                         - cross_track_ * std::sin(shadow_bearing_);
+                    dr_y_ = last_gps_y_ + along_track_ * std::sin(shadow_bearing_)
+                                         + cross_track_ * std::cos(shadow_bearing_);
+                }
             }
             out_x = dr_x_;
             out_y = dr_y_;
@@ -882,6 +930,7 @@ private:
             const double grown_at_end = shadow_growth_var_per_s2_ * t_shadow_end * t_shadow_end;
             var_x = last_gps_cov_[0] + (1.0 - alpha) * grown_at_end;
             var_y = last_gps_cov_[7] + (1.0 - alpha) * grown_at_end;
+            yaw_off_out_ = yaw_off_ * (1.0 - alpha);   // 보정한 yaw 에서 EKF yaw 로 서서히 복귀
             if (alpha >= 1.0) in_blend_ = false;
         } else {
             out_x = last_gps_x_;
@@ -898,7 +947,10 @@ private:
         out.pose.pose.position.x = out_x;
         out.pose.pose.position.y = out_y;
         out.pose.pose.position.z = 0.0;
-        out.pose.pose.orientation = msg->pose.pose.orientation;
+        // 음영구간엔 벽으로 보정한 yaw, 복귀 블렌드 동안엔 그 보정을 서서히 푼다. 그 외엔 EKF yaw 그대로.
+        const double yaw_corr = in_shadow_ ? yaw_off_ : (in_blend_ ? yaw_off_out_ : 0.0);
+        out.pose.pose.orientation = (yaw_corr != 0.0)
+            ? rotateYaw(msg->pose.pose.orientation, yaw_corr) : msg->pose.pose.orientation;
 
         std::fill(out.pose.covariance.begin(), out.pose.covariance.end(), 0.0);
         out.pose.covariance[0] = var_x;
@@ -909,8 +961,25 @@ private:
         out.twist = msg->twist;  // 속도/각속도는 그대로 ekf_internal 승계(오늘 문제의 원인 아니었음)
 
         pub_.publish(out);
+        // tf(odom->base_link)도 최종 /odom 과 같은 위치로 낸다(2026-10-04). 예전엔 EKF 가 자기 내부 추정치로 냈고, 그래서
+        // RViz 의 base_link/lidar 축, 뷰 중심, base_link 프레임 마커가 /odom 과 달랐다(GT 비교: 터널에서 EKF 는 앞뒤 +42m).
+        // ekf.yaml 의 publish_tf 는 false 로 껐다 - 이 노드가 유일한 odom->base_link 발행자다.
+        publishTf(out_x, out_y, 0.0, out.pose.pose.orientation, now);
     }
 
+    void publishTf(double x, double y, double z, const geometry_msgs::Quaternion& q, const ros::Time& stamp) {
+        geometry_msgs::TransformStamped t;
+        t.header.stamp = stamp;
+        t.header.frame_id = "odom";      // map->odom 은 launch 의 정적 항등 tf
+        t.child_frame_id = "base_link";
+        t.transform.translation.x = x;
+        t.transform.translation.y = y;
+        t.transform.translation.z = z;
+        t.transform.rotation = q;
+        tf_br_.sendTransform(t);
+    }
+
+    tf::TransformBroadcaster tf_br_;
     double blend_duration_ = 1.5;
     double shadow_growth_var_per_s2_ = 0.09;
 
@@ -928,7 +997,32 @@ private:
     // 음영구간 진입시 고정하는 기준헤딩 + along/cross-track 적분값(위 ekfCallback 참고)
     double shadow_bearing_ = 0.0;
     double along_track_ = 0.0, cross_track_ = 0.0;
-    double cross_track_clamp_ = 2.5;  // m - 대략 차선 하나 폭 정도
+
+    // 라이다 벽 관측 (2026-10-03)
+    // EKF 의 횡속도 vy 는 터널에서 -1.2m/s(GT 는 0), 충돌 후엔 -20m/s 까지 폭주한다(GT 비교, 2026-10-03). 음영
+    // 추측항법에선 vy 를 0 으로 본다(횡방향은 벽 관측이 잡는다). 되돌리려면 1.0.
+    double shadow_vy_scale_ = 0.0, shadow_speed_scale_ = 1.0;
+    std::deque<std::pair<double, double>> yaw_hist_;   // (시각[s], EKF yaw)
+    double wall_stamp_ = 0.0;
+    double wall_far_ = std::nan("");
+    double portal_after_straight_ = 20.0, far_open_ = 27.0, anchor_tau_ = 0.3;
+    bool use_anchor_ = true;
+    bool use_rate_model_ = true;
+    double rate_a_ = 0.401, rate_b_ = 0.01605, rate_min_ = 0.45;
+    std::deque<double> ego_rx_times_;     // /ego_status 도착 시각(최근 1초)
+    double r_hat_ = 1.0;
+    double wall_timeout_ = 0.3, wall_tau_ = 0.3;
+    int wall_init_samples_ = 5;
+    bool wall_valid_ = false;
+    double wall_e_c_ = 0.0, wall_dpsi_ = 0.0;
+    ros::Time wall_rx_time_;
+    bool axis_ready_ = false;
+    int wall_init_n_ = 0;
+    double wall_init_sin_ = 0.0, wall_init_cos_ = 0.0, wall_init_ec_ = 0.0;
+    double wall_ec0_ = 0.0;
+    double wall_axis_ = std::nan(""), wall_straight_end_ = std::nan("");
+    bool post_straight_ = false;
+    double yaw_off_ = 0.0, yaw_off_out_ = 0.0;
 
     bool in_blend_ = false;
     double blend_from_x_ = 0.0, blend_from_y_ = 0.0;
@@ -938,7 +1032,7 @@ private:
     ros::Time last_warn_time_;
 
     ros::Publisher pub_;
-    ros::Subscriber gps_sub_, shadow_sub_, ekf_sub_;
+    ros::Subscriber gps_sub_, shadow_sub_, ekf_sub_, wall_sub_, ego_rate_sub_;
 };
 
 // ============================================================================
@@ -962,8 +1056,7 @@ int main(int argc, char** argv) {
              "최종 출력 /odom은 이제 OdomBlender가 냄(GPS 직접반영 + 음영구간 추측항법). "
              "ekf_localization_node는 자세/속도 융합용으로만 쓰이고 그 위치 출력은 "
              "/odom/ekf_internal로 내부용(launch에서 remap 필요). "
-             "/odom/wheel_speed 는 시뮬 배속(/sim_rate) 보정까지 마친 값임 "
-             "(별도 wheel_speed_scaler 노드 불필요).");
+             "/odom/wheel_speed 는 /ego_status 속도(시뮬 기준) 그대로임.");
 
     ros::spin();
     return 0;

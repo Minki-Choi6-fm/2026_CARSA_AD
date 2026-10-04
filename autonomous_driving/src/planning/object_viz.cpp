@@ -13,14 +13,17 @@
 #include <morai_msgs/ObjectStatusList.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <visualization_msgs/Marker.h>
+#include <string>
 
 ros::Publisher marker_pub;
 
 static visualization_msgs::Marker makeMarker(const morai_msgs::ObjectStatus& obj,
-                                             int id, float r, float g, float b)
+                                             int id, float r, float g, float b,
+                                             const std::string& frame)
 {
   visualization_msgs::Marker m;
-  m.header.frame_id = "map";
+  // 메시지가 말하는 프레임에 그린다: /Object_topic 은 map, /Object_topic_local 은 base_link (차를 따라다닌다).
+  m.header.frame_id = frame;
   m.header.stamp = ros::Time::now();
   m.ns = "objects";
   m.id = id;
@@ -47,6 +50,7 @@ static visualization_msgs::Marker makeMarker(const morai_msgs::ObjectStatus& obj
 
 void callback(const morai_msgs::ObjectStatusList::ConstPtr& msg)
 {
+  const std::string frame = msg->header.frame_id.empty() ? std::string("map") : msg->header.frame_id;
   visualization_msgs::MarkerArray arr;
   // 지난 프레임 마커 싹 지우고 다시 그림
   visualization_msgs::Marker del;
@@ -54,9 +58,9 @@ void callback(const morai_msgs::ObjectStatusList::ConstPtr& msg)
   arr.markers.push_back(del);
 
   int id = 0;
-  for (const auto& o : msg->npc_list)         arr.markers.push_back(makeMarker(o, id++, 1.0, 0.6, 0.0)); // 주황
-  for (const auto& o : msg->pedestrian_list)  arr.markers.push_back(makeMarker(o, id++, 1.0, 0.0, 0.0)); // 빨강
-  for (const auto& o : msg->obstacle_list)    arr.markers.push_back(makeMarker(o, id++, 1.0, 1.0, 0.0)); // 노랑
+  for (const auto& o : msg->npc_list)         arr.markers.push_back(makeMarker(o, id++, 1.0, 0.6, 0.0, frame)); // 주황
+  for (const auto& o : msg->pedestrian_list)  arr.markers.push_back(makeMarker(o, id++, 1.0, 0.0, 0.0, frame)); // 빨강
+  for (const auto& o : msg->obstacle_list)    arr.markers.push_back(makeMarker(o, id++, 1.0, 1.0, 0.0, frame)); // 노랑
 
   marker_pub.publish(arr);
 }

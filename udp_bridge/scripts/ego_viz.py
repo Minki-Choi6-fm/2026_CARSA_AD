@@ -13,7 +13,7 @@ import rospy
 import tf
 from morai_msgs.msg import EgoVehicleStatus
 from visualization_msgs.msg import Marker
-from nav_msgs.msg import Path
+from nav_msgs.msg import Odometry, Path
 from geometry_msgs.msg import PoseStamped
 
 
@@ -24,8 +24,17 @@ class EgoViz:
         self.path_pub = rospy.Publisher('/ego_path', Path, queue_size=1)
         self.path = Path()
         self.path.header.frame_id = 'map'
+        # 2026-10-04: 파란 차 박스를 /odom 위치에 그린다(기본 켜짐). GT 비교(gps_lag_sec=0 이후): 터널 밖은 EKF 와 /odom 이
+        # 모두 GT 와 1m 안이고, 터널 안에서는 EKF 가 앞뒤 +42m / 횡 1.5m 까지 어긋나는 반면 /odom 은 앞뒤 +10m / 횡 0.4m.
+        # 플래너/제어/장애물/신호등이 전부 /odom 을 쓰므로 화면도 같은 위치를 보여 준다. 옛 동작(EKF tf)은 _marker_from_odom:=false.
+        self.marker_from_odom = rospy.get_param('~marker_from_odom', True)
+        self.odom = None
+        rospy.Subscriber('/odom', Odometry, self.odom_cb, queue_size=1)
         rospy.Subscriber('/ego_status', EgoVehicleStatus, self.cb)
         rospy.loginfo('[ego_viz] started')
+
+    def odom_cb(self, msg):
+        self.odom = msg
 
     def cb(self, msg):
         now = rospy.Time.now()
@@ -64,14 +73,19 @@ class EgoViz:
         #   RViz 가 마커를 버리고 상자가 깜빡인다. Time(0) 은 "가장 최근 tf 를 써라"
         #   라는 뜻이라 이 문제가 안 생긴다.
         m = Marker()
-        m.header.frame_id = 'base_link'
         m.header.stamp = rospy.Time(0)
         m.ns = 'ego'
         m.id = 0
         m.type = Marker.CUBE
         m.action = Marker.ADD
-        m.pose.orientation.w = 1.0
-        m.pose.position.z = 0.75
+        if self.marker_from_odom and self.odom is not None:
+            m.header.frame_id = 'map'
+            m.pose = self.odom.pose.pose
+            m.pose.position.z = 0.75
+        else:
+            m.header.frame_id = 'base_link'
+            m.pose.orientation.w = 1.0
+            m.pose.position.z = 0.75
         m.scale.x, m.scale.y, m.scale.z = 4.6, 1.9, 1.5
         m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.6, 1.0, 0.9
         self.marker_pub.publish(m)

@@ -170,3 +170,62 @@ def empty_object_status_list(stamp):
         out.header.stamp = stamp
     out.header.frame_id = 'map'
     return out
+
+def _wrap_deg(a):
+    while a >= 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def to_local(global_list, ego_x, ego_y, ego_yaw):
+    """전역(map) ObjectStatusList 를 차(base_link) 기준 로컬 목록으로 바꾼다.
+
+    왜 (2026-10-02): 터널(GPS 음영)에서는 장애물을 전역으로 옮긴 위치(EKF tf)와 플래너가 쓰는 /odom 위치가
+    서로 다른 추정이라 어긋난다. 로컬 좌표면 "내 앞 x m, 내 왼쪽 y m" 를 위치추정 오차와 무관하게 쓸 수 있다.
+
+    좌표: 차 원점, +x 앞, +y 왼쪽 (ROS base_link 규약). ego_yaw 는 전역 기준 차의 방향[rad].
+      position  : 전역 위치를 차 기준으로 회전/이동.  z 는 그대로(지면 기준 높이로 취급).
+      heading   : 전역 heading[deg] - ego_yaw[deg], [-180,180) 로 정규화.
+      velocity  : 전역 속도 벡터(대지속도, km/h)를 차 축으로 회전한다. 상대속도가 아니다
+                  (차 자신의 속도를 빼지 않는다).
+      acceleration: 속도와 같은 회전.
+      size      : 그대로.
+    입력은 건드리지 않고 새 목록을 돌려준다. header.frame_id 는 'base_link'.
+    """
+    c, sn = math.cos(ego_yaw), math.sin(ego_yaw)
+    yaw_deg = math.degrees(ego_yaw)
+
+    def rot(vx, vy):                       # 전역 벡터 -> 차 축 (R^T)
+        return c * vx + sn * vy, -sn * vx + c * vy
+
+    out = ObjectStatusList()
+    # header 를 통째로 대입하면 원본과 같은 객체를 가리켜서 원본의 frame_id 까지 바뀐다 - 필드를 복사한다.
+    out.header.stamp = global_list.header.stamp
+    out.header.seq = global_list.header.seq
+    out.header.frame_id = 'base_link'
+    out.num_of_npcs = global_list.num_of_npcs
+    out.num_of_pedestrian = global_list.num_of_pedestrian
+    out.num_of_obstacle = global_list.num_of_obstacle
+
+    def conv(src):
+        st = ObjectStatus()
+        st.unique_id = src.unique_id
+        st.type = src.type
+        st.name = src.name
+        dx, dy = src.position.x - ego_x, src.position.y - ego_y
+        st.position.x, st.position.y = rot(dx, dy)
+        st.position.z = src.position.z
+        st.heading = _wrap_deg(src.heading - yaw_deg)
+        st.velocity.x, st.velocity.y = rot(src.velocity.x, src.velocity.y)
+        st.velocity.z = src.velocity.z
+        st.acceleration.x, st.acceleration.y = rot(src.acceleration.x, src.acceleration.y)
+        st.acceleration.z = src.acceleration.z
+        st.size.x, st.size.y, st.size.z = src.size.x, src.size.y, src.size.z
+        return st
+
+    out.npc_list = [conv(o) for o in global_list.npc_list]
+    out.pedestrian_list = [conv(o) for o in global_list.pedestrian_list]
+    out.obstacle_list = [conv(o) for o in global_list.obstacle_list]
+    return out

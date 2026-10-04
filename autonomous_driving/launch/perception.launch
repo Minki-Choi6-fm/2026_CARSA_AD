@@ -55,6 +55,11 @@
        MORAI 센서를 옮기면 이 노드의 rosparam 도 같이 봐야 한다. -->
   <node pkg="autonomous_driving" type="lidar_node.py" name="lidar_node" output="screen"/>
 
+  <!-- 1b) 터널 벽 직선 추정 (2026-10-03). GPS 음영구간에서만 계산해 /tunnel/wall_obs 를 낸다.
+       localization_node 의 OdomBlender 가 이 값으로 터널 안 횡방향 위치와 yaw 를 잡는다.
+       RViz: MarkerArray /tunnel/wall_markers (하늘색 벽 직선). -->
+  <node pkg="autonomous_driving" type="tunnel_wall_node.py" name="tunnel_wall" output="screen"/>
+
   <!-- 2) 카메라 YOLO 2D 검출.
        type 이 .py 가 아니라 래퍼 셸인 이유는 이 노드만 Python 3.9 로 돌려야 하기
        때문이다 (스크립트 안 주석 참고).

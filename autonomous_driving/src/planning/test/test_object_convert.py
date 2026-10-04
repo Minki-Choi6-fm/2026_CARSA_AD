@@ -14,10 +14,10 @@ import sys
 # path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from morai_msgs.msg import RecognizedObject, RecognizedObjectArray
+from morai_msgs.msg import ObjectStatus, ObjectStatusList, RecognizedObject, RecognizedObjectArray
 from lib.object_convert import (MAX_STATIC_LENGTH_M, MAX_STATIC_WIDTH_M, fused_heading,
                                 empty_object_status_list, is_plausible_static,
-                                to_object_status_list)
+                                to_local, to_object_status_list)
 
 
 def make_sized(type_, length, width, dist=1.0, uid=7):
@@ -200,6 +200,49 @@ def main():
     o2.velocity.x, o2.velocity.y, o2.yaw = 10.0, 0.0, 1.2
     ho2 = to_object_status_list(wrap([o2]), None).obstacle_list[0].heading
     ok &= check('정적 장애물 heading 은 박스 방향 그대로(%.1f도)' % ho2, abs(ho2 - d(1.2)) < 1e-6)
+
+    # ---- to_local: 전역 -> 차 기준 로컬 (2026-10-02) ----
+    def status(x, y, heading_deg, vx=0.0, vy=0.0, typ=1):
+        st = ObjectStatus()
+        st.unique_id, st.type, st.name = 5, typ, 'obj'
+        st.position.x, st.position.y, st.position.z = x, y, 0.4
+        st.heading = heading_deg
+        st.velocity.x, st.velocity.y = vx, vy
+        st.size.x, st.size.y, st.size.z = 4.5, 1.9, 1.5
+        return st
+
+    gl = ObjectStatusList()
+    gl.header.frame_id = 'map'
+    gl.npc_list = [status(110.0, 55.0, 90.0, vx=0.0, vy=36.0)]        # 전역 +y(북) 으로 36 km/h
+    gl.obstacle_list = [status(103.0, 50.0, 20.0, typ=2)]
+    # 차: (100, 50), 전역 +y(북) 을 보고 있다(yaw=90도)
+    lo = to_local(gl, 100.0, 50.0, math.radians(90.0))
+    n = lo.npc_list[0]
+    ok &= check('로컬 frame_id 는 base_link', lo.header.frame_id == 'base_link')
+    ok &= check('북쪽을 보는 차: 전역 동쪽 10m 는 로컬 오른쪽(y=-10), 북쪽 5m 는 앞(x=5)',
+                abs(n.position.x - 5.0) < 1e-9 and abs(n.position.y + 10.0) < 1e-9)
+    ok &= check('로컬 heading: 전역 90도 - 차 90도 = 0도', abs(n.heading) < 1e-9)
+    ok &= check('대지속도 36 km/h(북쪽)는 로컬 앞 방향 +x 로 회전(상대속도 아님)',
+                abs(n.velocity.x - 36.0) < 1e-9 and abs(n.velocity.y) < 1e-9)
+    ok &= check('정적 장애물: 전역 동쪽 3m = 로컬 오른쪽 3m', abs(lo.obstacle_list[0].position.y + 3.0) < 1e-9
+                and abs(lo.obstacle_list[0].position.x) < 1e-9)
+    ok &= check('크기/타입/ID 는 그대로', n.size.x == 4.5 and n.type == 1 and n.unique_id == 5 and n.position.z == 0.4)
+    ok &= check('원본(전역) 목록은 안 바뀐다', gl.npc_list[0].position.x == 110.0 and gl.header.frame_id == 'map')
+    # 왕복: 로컬 -> 전역 으로 되돌리면 원래 값
+    yaw = math.radians(37.0)
+    ex, ey = -12.0, 33.0
+    lo2 = to_local(gl, ex, ey, yaw)
+    p = lo2.npc_list[0].position
+    gx = ex + math.cos(yaw) * p.x - math.sin(yaw) * p.y
+    gy = ey + math.sin(yaw) * p.x + math.cos(yaw) * p.y
+    ok &= check('왕복(로컬->전역) 위치가 원래와 같다', abs(gx - 110.0) < 1e-9 and abs(gy - 55.0) < 1e-9)
+    hh = lo2.npc_list[0].heading
+    ok &= check('heading 은 [-180, 180) 로 정규화(%.1f)' % hh, -180.0 <= hh < 180.0 and abs(hh - (90.0 - 37.0)) < 1e-9)
+    gw = ObjectStatusList()
+    gw.npc_list = [status(0.0, 0.0, -170.0)]
+    hw = to_local(gw, 0.0, 0.0, math.radians(30.0)).npc_list[0].heading
+    ok &= check('heading 정규화: -170 - 30 = -200 -> 160 (%.1f)' % hw, abs(hw - 160.0) < 1e-9)
+    ok &= check('빈 목록도 그대로 변환된다', len(to_local(ObjectStatusList(), 0.0, 0.0, 0.0).npc_list) == 0)
 
     print('')
     print('결과: ' + ('전부 통과' if ok else '실패 있음'))
