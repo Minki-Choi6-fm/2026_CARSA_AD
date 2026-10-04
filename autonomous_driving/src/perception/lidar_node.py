@@ -38,8 +38,20 @@ EGO_VEHICLE_MARGIN_M = 0.1  # 범퍼/사이드미러 등 스펙에 안 잡히는
 LIDAR_MOUNT_Z = 1.23             # MORAI 마운트 설정값 (z=0=차축 기준)
 VEHICLE_Z_GROUND_OFFSET = -0.3   # MORAI 좌표계에서 실제 지면의 z값
 LIDAR_HEIGHT_M = LIDAR_MOUNT_Z - VEHICLE_Z_GROUND_OFFSET  # 지면 기준 실제 라이다 높이 (1.53m)
-GROUND_MARGIN_M = 0.15  # 노이즈/미세 굴곡 여유
-GROUND_Z_THRESH = -LIDAR_HEIGHT_M + GROUND_MARGIN_M
+
+# 2026-10-04: 단일 평평한 문턱(-1.32 등) 대신 "거리에 비례해 커지는" 문턱으로 교체.
+# 원인: IMU 피치 보정(_on_imu/gravity_rotation)이 라이다 스캔과 타임스탬프 동기화가
+# 안 되어 있어, 주행 중 차체가 계속 미세하게 피칭(실측 ±1~2.4°, 약 2초 주기, 급브레이크가
+# 아니어도 항시 발생)할 때 잔차 각도오차가 남는다. 이 오차로 인한 높이오차는
+# range * sin(angle_error) 로 거리에 비례해 커지므로(ROI 60m 끝에서 2° 오차 = 약 2m),
+# 평평한 여유값으로는 가까운 거리에 맞추면 먼 거리에서 지면이 못 걸러지고, 먼 거리에
+# 맞추면 가까운 거리의 저고도 장애물(연석/콘 등)이 잘려나간다. 그래서
+# "기본 여유 + 거리 * tan(안전각도)" 형태의 거리비례 여유로 바꿔 양쪽을 동시에 만족.
+GROUND_MARGIN_BASE_M = 0.15     # 거리 0 부근 여유(기존 평평한 값과 동일 - 노이즈/미세굴곡용)
+GROUND_MARGIN_ANGLE_DEG = 1.0   # 가정하는 잔차 피치오차 (2026-10-04: 1.5 -> 1.0, 터널은 좋아졌으나
+                                # 전방 장애물 원거리 인지가 가까워져야 되는 회귀 발견 - 터널 벽은
+                                # 보통 근거리에서 붙는 문제라 각도를 낮춰도 터널 개선은 거의 유지되면서
+                                # 원거리(60m)에서 커지는 여유값만 줄여 원거리 인지 저하를 완화)
 
 # ---- DBSCAN 클러스터링 ----
 DBSCAN_EPS_M = 0.8
@@ -82,7 +94,9 @@ class LidarNode:
                       rospy.get_param('~ego_y_max', EGO_VEHICLE_Y_MAX) + EGO_VEHICLE_MARGIN_M)
         self.ego_z = (rospy.get_param('~ego_z_min', EGO_VEHICLE_Z_MIN) - EGO_VEHICLE_MARGIN_M,
                       rospy.get_param('~ego_z_max', EGO_VEHICLE_Z_MAX) + EGO_VEHICLE_MARGIN_M)
-        self.ground_z_thresh = rospy.get_param('~ground_z_thresh', GROUND_Z_THRESH)
+        self.ground_margin_base = rospy.get_param('~ground_margin_base', GROUND_MARGIN_BASE_M)
+        self.ground_margin_angle_rad = np.radians(
+            rospy.get_param('~ground_margin_angle_deg', GROUND_MARGIN_ANGLE_DEG))
         self.dbscan_eps = rospy.get_param('~dbscan_eps', DBSCAN_EPS_M)
         self.dbscan_min_samples = rospy.get_param('~dbscan_min_samples', DBSCAN_MIN_SAMPLES)
         self.min_cluster_height = rospy.get_param('~min_cluster_height', MIN_CLUSTER_HEIGHT_M)
@@ -125,7 +139,13 @@ class LidarNode:
         # ROI/자차제외/클러스터링/OBB는 전부 원본(raw) 좌표 그대로 사용 (라이다에 고정된
         # 물체들 - 자차 본체 등 - 은 라이다랑 같이 기울어지므로 보정하면 오히려 틀어짐).
         gravity_z = (roi_points @ self.gravity_rotation.T)[:, 2]
-        obstacle_points = roi_points[gravity_z > self.ground_z_thresh]
+
+        # IMU-라이다 타임스탬프 비동기로 남는 잔차 피치오차가 거리에 비례해 높이오차를
+        # 키우므로(위 GROUND_MARGIN_* 주석 참고), 문턱도 각 점의 수평거리에 비례해 키운다.
+        horiz_range = np.linalg.norm(roi_points[:, :2], axis=1)
+        dynamic_ground_thresh = (-LIDAR_HEIGHT_M + self.ground_margin_base
+                                  + horiz_range * np.tan(self.ground_margin_angle_rad))
+        obstacle_points = roi_points[gravity_z > dynamic_ground_thresh]
 
         if obstacle_points.shape[0] < self.dbscan_min_samples:
             self.filtered_pub.publish(pc2.create_cloud_xyz32(cloud_msg.header, obstacle_points[:0]))
