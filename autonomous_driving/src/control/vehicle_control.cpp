@@ -10,6 +10,7 @@
 #include <ros/transport_hints.h>
 
 #include <morai_msgs/CtrlCmd.h>
+#include <morai_msgs/EgoVehicleStatus.h>
 
 #include <tf/tf.h>
 
@@ -94,6 +95,7 @@ public:
         // 안전장치다.
         // --------------------------------------------------------------------
         pnh_.param<double>("max_speed_kph", max_speed_kph_, 25.0);
+        pnh_.param("require_target_velocity", require_target_velocity_, false);
 
         max_speed_mps_ = max_speed_kph_ / 3.6;
 
@@ -114,6 +116,12 @@ public:
         pnh_.param<double>("profile_max_decel", profile_max_decel_, 2.5);
 
         pnh_.param<double>("profile_max_accel", profile_max_accel_, 1.5);
+
+        // 곡률 프로파일(원래 전역경로 기준 정지 속도표)을 쓸지. false 면 FSM 목표(/target_velocity)만
+        // 따른다 (2026-10-01 랩타임 우선). 전역경로의 S자/지터가 실제 주행경로와 무관하게 속도를
+        // 깎아서 고속도로 합류 구간에서 팬텀 감속이 났다. 곡률 감속은 acc_planner 가 한다.
+        // FSM 이 끊기면(0.5초) 안전하게 이 프로파일로 폴백한다.
+        pnh_.param<bool>("use_curvature_profile", use_curvature_profile_, true);
 
         // ====================================================================
         // 3. Pure Pursuit Parameters
@@ -159,7 +167,23 @@ public:
 
         pnh_.param<double>("lookahead/curve_distance", curve_lookahead_, 8.75);
 
-        pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 3.5);
+        // 급커브 룩어헤드 3.5 -> 5.5 (2026-10-02). 3.5m 에서는 이득(2L/Ld)이 커서 경로가 조금만 흔들려도
+        // alpha 가 한 틱에 0.4rad 씩 튀며 조향이 +-40도 한계로 갔다(vehicle_control.csv, 23~31km/h 곡선).
+        // 더 멀리 보면 같은 alpha 에서 조향이 작아진다. 급커브에서 안쪽을 깎으면 다시 줄이면 된다.
+        pnh_.param<double>("lookahead/sharp_distance", sharp_lookahead_, 5.5);
+
+        // 속도 비례 룩어헤드 (2026-10-01). 직진 16m 고정이면 100km/h 에서 0.58초 앞밖에 안 봐서
+        // 차선 변경 같은 횡이동 구간에서 조향이 뒤늦게 따라붙었다. 구간별 기본 거리를 하한으로 두고
+        // 속도 x 계수 만큼 늘린다(상한 있음). 급커브(SHARP)는 늘리지 않는다.
+        pnh_.param<double>("lookahead/speed_gain_straight", ld_gain_straight_, 0.9);   // [s]
+        pnh_.param<double>("lookahead/straight_max", ld_straight_max_, 35.0);          // [m]
+        pnh_.param<double>("lookahead/speed_gain_curve", ld_gain_curve_, 0.5);         // [s]
+        pnh_.param<double>("lookahead/curve_max", ld_curve_max_, 20.0);                // [m]
+        // 직진/커브 판정 곡률 임계를 속도에 따라 키운다. 고속 차선 변경 곡선의 곡률(약 0.01)이 임계에
+        // 걸려 룩어헤드가 8.75m 로 줄어드는 것을 막는다. v_lo 이하 x1, v_hi 이상 x boost.
+        pnh_.param<double>("lookahead/kappa_speed_boost", kappa_speed_boost_, 2.0);
+        pnh_.param<double>("lookahead/kappa_boost_v_lo", kappa_boost_v_lo_, 10.0);     // [m/s]
+        pnh_.param<double>("lookahead/kappa_boost_v_hi", kappa_boost_v_hi_, 20.0);     // [m/s]
 
         pnh_.param<double>("lookahead/rate_up", lookahead_rate_up_, 2.5); // Ld 증가 최대 속도 [m/s]
 
@@ -181,6 +205,12 @@ public:
         pnh_.param<double>("pid/kd", kd_, 0.03);
 
         pnh_.param<double>("pid/integral_limit", integral_limit_, 5.0);
+
+        // 적분 와인드업 억제: 가속 구간에서 쌓인 적분이 목표 도달 후에도 남아
+        // 60 km/h 위로 밀어 올리는 오버슈트 방지.
+        pnh_.param<double>("pid/integral_band_mps", integral_band_mps_, 0.8);
+
+        pnh_.param<double>("pid/integral_unwind_gain", integral_unwind_gain_, 5.0);
 
         // ====================================================================
         // 5. Control Rate
@@ -304,6 +334,13 @@ public:
 
         sub_odom_ = nh_.subscribe("/odom", 1, &VehicleControllerNode::odomCallback, this);
 
+        // 속도는 /ego_status(MORAI 가 준 시뮬 기준 실제 속도) 를 쓴다. /odom 의 twist 는 위치추정이 시뮬 배속(r)을
+        // 곱해 벽시계 기준으로 줄여서 내는 값이라, 시뮬이 느려지면(r<1) 제어가 그 값을 목표에 맞추고 실제 속도는
+        // 목표 / r 이 된다(r=0.84: 고속도로 100 -> 119 km/h, 터널 59 -> 70 km/h). 계획(acc/lattice)은 이미
+        // /ego_status 를 본다. 위치/자세는 계속 /odom 을 쓴다.
+        pnh_.param<bool>("speed_from_ego_status", use_ego_speed_, true);
+        sub_ego_status_ = nh_.subscribe("/ego_status", 1, &VehicleControllerNode::egoStatusCallback, this);
+
         sub_imu_ = nh_.subscribe("/imu", 1, &VehicleControllerNode::imuCallback, this);
 
         sub_lattice_path_ =
@@ -374,6 +411,9 @@ private:
     ros::NodeHandle pnh_;
 
     ros::Subscriber sub_odom_;
+    ros::Subscriber sub_ego_status_;
+    bool use_ego_speed_ = true;
+    ros::Time ego_speed_time_;
     ros::Subscriber sub_imu_;
 
     ros::Subscriber sub_lattice_path_;
@@ -420,6 +460,7 @@ private:
     double max_lateral_accel_;
     double min_speed_kph_;
     double profile_max_decel_;
+    bool use_curvature_profile_ = true;
     double profile_max_accel_;
 
     // ========================================================================
@@ -430,6 +471,8 @@ private:
 
     // Curvature-based Adaptive Look-ahead Parameters
     double straight_kappa_threshold_;
+    double ld_gain_straight_ = 0.9, ld_straight_max_ = 35.0, ld_gain_curve_ = 0.5, ld_curve_max_ = 20.0;
+    double kappa_speed_boost_ = 2.0, kappa_boost_v_lo_ = 10.0, kappa_boost_v_hi_ = 20.0;
     double sharp_kappa_threshold_;
 
     // Hysteresis 폭
@@ -465,6 +508,8 @@ private:
     double kd_;
 
     double integral_limit_;
+    double integral_band_mps_;
+    double integral_unwind_gain_;
 
     double integral_error_;
     double prev_speed_error_;
@@ -505,6 +550,7 @@ private:
     // behavior_fsm이 보내는 목표 속도
     // 단위: m/s
     double target_velocity_mps_ = 0.0;
+    bool require_target_velocity_ = false;
 
     // planning 데이터가 한 번이라도 들어왔는지 확인
     bool is_lattice_path_received_ = false;
@@ -893,9 +939,29 @@ private:
         // odometry의 차량 longitudinal velocity 사용
         // --------------------------------------------------------------------
 
-        current_speed_ = std::abs(msg->twist.twist.linear.x);
+        // /ego_status 가 최근(0.3초 안)에 왔으면 그 속도를 쓰고(egoStatusCallback 이 설정), 아니면 /odom 속도로 대체한다.
+        if (!(use_ego_speed_ && !ego_speed_time_.isZero() &&
+              (ros::Time::now() - ego_speed_time_).toSec() <= 0.3))
+        {
+            current_speed_ = std::abs(msg->twist.twist.linear.x);
+        }
 
         is_odom_received_ = true;
+    }
+
+    // ========================================================================
+    // /ego_status Callback - 시뮬 기준 실제 차속(km/h, 차체 종방향)
+    // ========================================================================
+
+    void egoStatusCallback(const morai_msgs::EgoVehicleStatus::ConstPtr &msg)
+    {
+        if (!use_ego_speed_)
+        {
+            return;
+        }
+
+        current_speed_ = std::abs(msg->velocity.x) / 3.6;
+        ego_speed_time_ = ros::Time::now();
     }
 
     // ========================================================================
@@ -1073,16 +1139,23 @@ private:
         // 1. Hysteresis Threshold
         // ========================================================================
 
+        // 속도에 따라 커진 직진/커브 임계 (kappa_speed_boost 참고)
+        const double boost_t = std::max(0.0, std::min(1.0,
+            (current_speed_ - kappa_boost_v_lo_) /
+                std::max(1e-6, kappa_boost_v_hi_ - kappa_boost_v_lo_)));
+        const double straight_thr =
+            straight_kappa_threshold_ * (1.0 + boost_t * (kappa_speed_boost_ - 1.0));
+
         // STRAIGHT -> CURVE
         const double straight_to_curve_threshold =
-            straight_kappa_threshold_ +
+            straight_thr +
             straight_kappa_hysteresis_;
 
         // CURVE -> STRAIGHT 판단용
         const double curve_to_straight_threshold =
             std::max(
                 0.0,
-                straight_kappa_threshold_ -
+                straight_thr -
                     straight_kappa_hysteresis_);
 
         // CURVE -> SHARP
@@ -1494,13 +1567,32 @@ private:
 
     void computePID(double target_speed, double &accel, double &brake)
     {
+        if (require_target_velocity_ && target_speed <= 0.01)
+        {
+            // Explicit stop/hold overrides residual positive PID integral.
+            accel = 0.0;
+            brake = 0.65;
+            integral_error_ = 0.0;
+            prev_speed_error_ = 0.0;
+            return;
+        }
         const double speed_error = target_speed - current_speed_;
 
         // --------------------------------------------------------------------
         // Integral
         // --------------------------------------------------------------------
 
-        integral_error_ += speed_error * control_period_;
+        // 목표에서 멀리 떨어진 가속/감속 구간(|e| > band)에서는 적분하지 않고,
+        // 목표 위로 넘어간(e<0) 상태에서 적분이 양수면 빠르게 풀어준다.
+        if (speed_error < 0.0 && integral_error_ > 0.0)
+        {
+            integral_error_ += speed_error * control_period_ * integral_unwind_gain_;
+            integral_error_ = std::max(integral_error_, 0.0);
+        }
+        else if (std::fabs(speed_error) <= integral_band_mps_)
+        {
+            integral_error_ += speed_error * control_period_;
+        }
 
         integral_error_ = clampValue(integral_error_, -integral_limit_, integral_limit_);
 
@@ -1626,11 +1718,25 @@ private:
         // 2-1. Curvature-based Target Look-ahead
         // ====================================================================
 
-        const double target_lookahead =
+        double target_lookahead =
             updateLookaheadFromCurvature(
                 tracking_path,
                 nearest_idx,
                 preview_max_kappa);
+
+        // 속도 비례: 구간별 기본 거리가 하한, 속도 x 계수가 더 크면 그만큼(상한까지) 더 멀리 본다.
+        if (lookahead_region_ == LOOKAHEAD_STRAIGHT)
+        {
+            target_lookahead = std::max(
+                target_lookahead,
+                std::min(ld_straight_max_, ld_gain_straight_ * current_speed_));
+        }
+        else if (lookahead_region_ == LOOKAHEAD_CURVE)
+        {
+            target_lookahead = std::max(
+                target_lookahead,
+                std::min(ld_curve_max_, ld_gain_curve_ * current_speed_));
+        }
 
         // ====================================================================
         // 2-2. Look-ahead Rate Limiter
@@ -1781,7 +1887,13 @@ private:
 
         if (target_velocity_fresh)
         {
-            target_speed = std::min(curvature_speed_mps, target_velocity_mps_);
+            target_speed = use_curvature_profile_
+                               ? std::min(curvature_speed_mps, target_velocity_mps_)
+                               : target_velocity_mps_;
+        }
+        else if (require_target_velocity_) {
+            target_speed = 0.0;
+            speed_source = "STALE_STOP";
         }
 
         // --------------------------------------------------------------------
@@ -1804,11 +1916,39 @@ private:
         // 7. PID
         // ====================================================================
 
-        double accel = 0.0;
+        double accel =
+            0.0;
 
-        double brake = 0.0;
+        double brake =
+            0.0;
 
-        computePID(target_speed, accel, brake);
+        computePID(
+            target_speed,
+            accel,
+            brake);
+
+        // ====================================================================
+        // STOP HOLD
+        //
+        // Planning에서 신호등 STOP 등으로 target_speed = 0이 들어오고
+        // 차량이 거의 정지했으면 brake = 1.0으로 정지 상태 유지
+        //
+        // target_speed, current_speed_ 단위 = m/s
+        // ====================================================================
+
+        const double stop_target_threshold = 0.05; // 약 0.18 km/h
+        const double stop_speed_threshold = 0.15;  // 약 0.54 km/h
+
+        if (target_speed <= stop_target_threshold &&
+            current_speed_ <= stop_speed_threshold)
+        {
+            accel = 0.0;
+            brake = 1.0;
+
+            // 정지 중 PID 적분항이 쌓이지 않도록 초기화
+            integral_error_ = 0.0;
+            prev_speed_error_ = 0.0;
+        }
 
         // ====================================================================
         // 8. MORAI Control Command

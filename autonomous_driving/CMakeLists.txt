@@ -75,15 +75,6 @@ add_dependencies(ekf_localization_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${cat
 target_link_libraries(ekf_localization_node
   ${catkin_LIBRARIES}
 )
-# ---- localization 레이어: 시뮬 배속(r) 추정 노드 (원래 팀원 파이썬 노드를 C++로 이식,
-#      2026-09-02) - GPS/속도계/IMU로 GT 없이 r을 추정해서 /sim_rate로 발행.
-#      localization_node의 EgoSpeedPreprocessor가 이 토픽을 구독해서 /odom/wheel_speed를
-#      보정함. Eigen/OSQP 불필요 - 표준 메시지 타입만 씀. ----
-add_executable(sim_rate_estimator src/localization/sim_rate_estimator.cpp)
-add_dependencies(sim_rate_estimator ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
-target_link_libraries(sim_rate_estimator
-  ${catkin_LIBRARIES}
-)
 # ---- perception 레이어: 카메라 그레이스케일 차선인식 노드 (C++ 전환) ----
 # 예전 Python 버전(scripts/lane_detection_node.py)은 참고용으로 남겨두되 더 이상 설치 안 함.
 # TODO: src/perception/lane_detection_node.cpp 아직 로컬에 없음 - 받으면 아래 주석 해제
@@ -126,6 +117,10 @@ add_executable(lattice_planner src/planning/lattice_planner.cpp)
 add_dependencies(lattice_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(lattice_planner ${catkin_LIBRARIES})
 
+add_executable(frenet_planner src/planning/frenet_planner.cpp)
+add_dependencies(frenet_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(frenet_planner ${catkin_LIBRARIES})
+
 add_executable(behavior_fsm src/planning/behavior_fsm.cpp)
 add_dependencies(behavior_fsm ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
@@ -133,7 +128,15 @@ target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
 add_executable(acc_planner src/planning/acc_planner.cpp)
 add_dependencies(acc_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(acc_planner ${catkin_LIBRARIES})
-
+# ---- planning: 보행자 충돌 판단 + 정지 속도 제한 ----
+add_executable(pedestrian_limit src/planning/pedestrian_limit.cpp)
+add_dependencies(pedestrian_limit
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+target_link_libraries(pedestrian_limit
+  ${catkin_LIBRARIES}
+)
 ## ---- planning 순수 로직 단위테스트 (catkin_make run_tests 로 실행) ----
 ## catkin_add_gtest 는 이 catkin 버전 기준 core gtest 만 링크하고 gtest_main
 ## (=main())은 빼므로, 테스트 파일에 main() 을 안 두는 우리 방식에선
@@ -156,4 +159,9 @@ endif()
 catkin_add_gtest(lane_merge_core_test src/planning/test/lane_merge_core_test.cpp)
 if(TARGET lane_merge_core_test)
   target_link_libraries(lane_merge_core_test ${catkin_LIBRARIES} gtest_main)
+endif()
+
+catkin_add_gtest(frenet_core_test src/planning/test/frenet_core_test.cpp)
+if(TARGET frenet_core_test)
+  target_link_libraries(frenet_core_test ${catkin_LIBRARIES} gtest_main)
 endif()

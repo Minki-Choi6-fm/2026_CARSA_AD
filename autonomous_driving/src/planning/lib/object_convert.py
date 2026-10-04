@@ -28,6 +28,26 @@ TYPE_STATIC_OBSTACLE = 2
 # ObjectStatusList.msg 주석: "Details of the 20 closest objects".
 MAX_OBJECTS = 20
 
+# 움직이는 차의 방향은 라이다 박스 방향이 아니라 속도 벡터 방향을 쓴다 (2026-10-01).
+# 박스 방향(L-shape 피팅)은 프레임마다 흔들리고 앞뒤(180도)도 헷갈려서, 고속도로 옆 차로 차의
+# 상자가 고무줄처럼 돌며 우리 경로를 간섭했다. 속도는 칼만필터를 거쳐 매끈하다.
+HEADING_FROM_VELOCITY_MIN = 1.0   # [m/s] 이보다 느리면 박스 방향 그대로
+HEADING_FROM_VELOCITY_FULL = 2.0  # [m/s] 이 이상이면 속도 방향만 쓴다 (사이는 섞는다)
+
+
+def fused_heading(yaw, vx, vy):
+    """박스 방향 yaw[rad] 와 속도 (vx,vy)[m/s] 로 만든 방향 [rad]."""
+    speed = math.hypot(vx, vy)
+    if speed <= HEADING_FROM_VELOCITY_MIN:
+        return yaw
+    vh = math.atan2(vy, vx)
+    w = min(1.0, (speed - HEADING_FROM_VELOCITY_MIN) /
+            (HEADING_FROM_VELOCITY_FULL - HEADING_FROM_VELOCITY_MIN))
+    if math.cos(yaw - vh) < 0.0:
+        yaw += math.pi        # 박스 방향은 앞뒤 구분이 불확실하다 - 속도 쪽으로 맞춘다
+    return math.atan2(w * math.sin(vh) + (1.0 - w) * math.sin(yaw),
+                      w * math.cos(vh) + (1.0 - w) * math.cos(yaw))
+
 # 정적장애물로 인정할 최대 크기 [m].
 #
 # 값 출처: 팀 tracking_node.py 의 MAX_PLAUSIBLE_LENGTH_M / MAX_PLAUSIBLE_WIDTH_M.
@@ -68,29 +88,22 @@ def is_plausible_static(obj):
 
 
 def merge_sources(tracked_objs, static_objs):
-    """두 인지 출력을 합쳐 /Object_topic 에 실을 목록을 만든다.
+    tracked = sorted(
+        tracked_objs,
+        key=lambda o: o.distance
+    )[:MAX_OBJECTS]
 
-    왜 두 개인가 (2026-09-03)
-      tracking_node 가 2026-08-15 부터 카메라+라이다 둘 다 잡힌 것(차 type=1 /
-      사람 type=0)만 트래킹한다. 라이다에만 잡힌 정적장애물(type=2)은 트래킹
-      대상에서 빠져 /perception/tracked_objects 에 안 들어온다. 그래서
-      /perception/recognized_objects_global 을 따로 받아야 정적장애물이 보인다.
-      한쪽만 받으면 대회의 "정적장애물 회피" 미션을 아예 못 한다.
+    # Planning 이전 단계에서는 정적 객체를 삭제하지 않는다.
+    static_all = list(static_objs)
 
-    왜 트래킹된 것을 먼저 채우는가
-      정적장애물은 DBSCAN 과분할로 조각이 많이 나온다. 거리순으로만 20개를
-      자르면 조각들이 자리를 다 먹어서 정작 중요한 차/사람이 밀려난다
-      (팀 object_topic_node.py 가 2026-08-21 실측으로 확인한 문제).
-      그래서 차/사람을 먼저 다 넣고, 남는 자리만 가까운 정적물로 채운다.
-    """
-    tracked = sorted(tracked_objs, key=lambda o: o.distance)[:MAX_OBJECTS]
-    # 크기 검사는 정적물에만 한다. 차/사람은 tracking_node 가 같은 임계로 이미
-    # 걸렀다 - 두 번 걸르면 어느 단계에서 사라졌는지 못 찾는다.
-    plausible = [o for o in static_objs if is_plausible_static(o)]
     remaining = max(MAX_OBJECTS - len(tracked), 0)
-    nearest_static = sorted(plausible, key=lambda o: o.distance)[:remaining]
-    return tracked + nearest_static
 
+    nearest_static = sorted(
+        static_all,
+        key=lambda o: o.distance
+    )[:remaining]
+
+    return tracked + nearest_static
 
 def to_object_status_list(tracked, stamp, static_objs=None):
     """RecognizedObjectArray -> ObjectStatusList.
@@ -128,7 +141,10 @@ def to_object_status_list(tracked, stamp, static_objs=None):
         st.size.y = obj.size.y
         st.size.z = obj.size.z
 
-        st.heading = math.degrees(obj.yaw)
+        yaw = obj.yaw
+        if obj.type == TYPE_NPC:
+            yaw = fused_heading(yaw, obj.velocity.x, obj.velocity.y)
+        st.heading = math.degrees(yaw)
 
         st.velocity.x = obj.velocity.x * MPS_TO_KMH
         st.velocity.y = obj.velocity.y * MPS_TO_KMH
@@ -153,4 +169,63 @@ def empty_object_status_list(stamp):
     if stamp is not None:
         out.header.stamp = stamp
     out.header.frame_id = 'map'
+    return out
+
+def _wrap_deg(a):
+    while a >= 180.0:
+        a -= 360.0
+    while a < -180.0:
+        a += 360.0
+    return a
+
+
+def to_local(global_list, ego_x, ego_y, ego_yaw):
+    """전역(map) ObjectStatusList 를 차(base_link) 기준 로컬 목록으로 바꾼다.
+
+    왜 (2026-10-02): 터널(GPS 음영)에서는 장애물을 전역으로 옮긴 위치(EKF tf)와 플래너가 쓰는 /odom 위치가
+    서로 다른 추정이라 어긋난다. 로컬 좌표면 "내 앞 x m, 내 왼쪽 y m" 를 위치추정 오차와 무관하게 쓸 수 있다.
+
+    좌표: 차 원점, +x 앞, +y 왼쪽 (ROS base_link 규약). ego_yaw 는 전역 기준 차의 방향[rad].
+      position  : 전역 위치를 차 기준으로 회전/이동.  z 는 그대로(지면 기준 높이로 취급).
+      heading   : 전역 heading[deg] - ego_yaw[deg], [-180,180) 로 정규화.
+      velocity  : 전역 속도 벡터(대지속도, km/h)를 차 축으로 회전한다. 상대속도가 아니다
+                  (차 자신의 속도를 빼지 않는다).
+      acceleration: 속도와 같은 회전.
+      size      : 그대로.
+    입력은 건드리지 않고 새 목록을 돌려준다. header.frame_id 는 'base_link'.
+    """
+    c, sn = math.cos(ego_yaw), math.sin(ego_yaw)
+    yaw_deg = math.degrees(ego_yaw)
+
+    def rot(vx, vy):                       # 전역 벡터 -> 차 축 (R^T)
+        return c * vx + sn * vy, -sn * vx + c * vy
+
+    out = ObjectStatusList()
+    # header 를 통째로 대입하면 원본과 같은 객체를 가리켜서 원본의 frame_id 까지 바뀐다 - 필드를 복사한다.
+    out.header.stamp = global_list.header.stamp
+    out.header.seq = global_list.header.seq
+    out.header.frame_id = 'base_link'
+    out.num_of_npcs = global_list.num_of_npcs
+    out.num_of_pedestrian = global_list.num_of_pedestrian
+    out.num_of_obstacle = global_list.num_of_obstacle
+
+    def conv(src):
+        st = ObjectStatus()
+        st.unique_id = src.unique_id
+        st.type = src.type
+        st.name = src.name
+        dx, dy = src.position.x - ego_x, src.position.y - ego_y
+        st.position.x, st.position.y = rot(dx, dy)
+        st.position.z = src.position.z
+        st.heading = _wrap_deg(src.heading - yaw_deg)
+        st.velocity.x, st.velocity.y = rot(src.velocity.x, src.velocity.y)
+        st.velocity.z = src.velocity.z
+        st.acceleration.x, st.acceleration.y = rot(src.acceleration.x, src.acceleration.y)
+        st.acceleration.z = src.acceleration.z
+        st.size.x, st.size.y, st.size.z = src.size.x, src.size.y, src.size.z
+        return st
+
+    out.npc_list = [conv(o) for o in global_list.npc_list]
+    out.pedestrian_list = [conv(o) for o in global_list.pedestrian_list]
+    out.obstacle_list = [conv(o) for o in global_list.obstacle_list]
     return out

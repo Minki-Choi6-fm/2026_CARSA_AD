@@ -84,11 +84,23 @@ def base_link_to_map(points_bl, ego_x, ego_y, ego_yaw):
     return out
 
 
-def stitch_path(near_points, far_points, min_gap=1.0):
+def _smoothstep(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def stitch_path(near_points, far_points, min_gap=1.0, blend_m=30.0):
     """near_points(차선 유래, map, 가까운->먼 순) 뒤에 far_points(전역경로 유래, map,
     가까운->먼 순)를 이어붙인다. near_points 끝점과 가장 가까운 far_points의
     인덱스를 찾아 그 다음부터만 붙인다(뒤로 되돌아가는 점이 안 섞이게) - 이음매
-    근처 중복점(min_gap 이내)은 한 번 더 걸러서 뾰족한 꺾임을 줄인다."""
+    근처 중복점(min_gap 이내)은 한 번 더 걸러서 뾰족한 꺾임을 줄인다.
+
+    이음매 연속성 (2026-10-01): 차선 중앙과 전역경로는 같은 선이 아니다. 고속도로에서
+    차가 전역경로보다 3~4m 옆 차로에 있으면 그대로 이어붙이는 순간 경로가 옆으로 3.7m
+    튀고(방향이 -88° -> -163°) lattice 가 그 방향으로 긴 벽의 횡반폭을 계산해 모든 후보를
+    막았다. 그래서 이음매의 어긋남(near 끝점 - 가장 가까운 far 점)을 꼬리에 그대로 얹고,
+    blend_m 에 걸쳐 smoothstep 으로 0 으로 줄여 전역경로로 돌아온다. blend_m<=0 이면 예전처럼
+    그냥 이어붙인다."""
     if not near_points:
         return list(far_points)
     if not far_points:
@@ -99,11 +111,25 @@ def stitch_path(near_points, far_points, min_gap=1.0):
     idx = min(range(len(dists)), key=lambda i: dists[i])
     tail = [p for p in far_points[idx + 1:]
             if math.hypot(p[0] - last[0], p[1] - last[1]) > min_gap]
-    return list(near_points) + tail
+    if blend_m <= 0.0 or not tail:
+        return list(near_points) + tail
+
+    ox = last[0] - far_points[idx][0]
+    oy = last[1] - far_points[idx][1]
+    blended = []
+    run = 0.0
+    prev = far_points[idx]
+    for p in tail:
+        run += math.hypot(p[0] - prev[0], p[1] - prev[1])
+        prev = p
+        w = 1.0 - _smoothstep(run / blend_m)
+        blended.append((p[0] + ox * w, p[1] + oy * w))
+    return list(near_points) + blended
 
 
 def build_corrected_path(mode, local_path_points, left_line, right_line,
-                          ego_x, ego_y, ego_yaw, min_gap=1.0, near_extrapolate_m=5.0):
+                          ego_x, ego_y, ego_yaw, min_gap=1.0, near_extrapolate_m=5.0,
+                          blend_m=30.0):
     """이번 tick에 발행할 최종 local path(map, [(x,y),...])를 결정한다.
 
     local_path_points: /local_path 그대로(map, 가까운->먼 순) - 전역경로 폴백용.
@@ -127,4 +153,4 @@ def build_corrected_path(mode, local_path_points, left_line, right_line,
         # 합의: 음영구간에서는 전역경로를 아예 안 섞는다(위치추정 자체를 못 믿는 구간).
         return near_map
 
-    return stitch_path(near_map, local_path_points, min_gap)
+    return stitch_path(near_map, local_path_points, min_gap, blend_m)

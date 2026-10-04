@@ -1,0 +1,6 @@
+route_pos_m,tl_id,light_index,enforce_stop
+208.5,C1256W000077,1,true
+315.9,C1256W000091,2,false
+436.8,C1256W000016,3,true
+550.6,C1256W000123,3,false
+609.9,C1256W000052,4,true

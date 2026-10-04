@@ -188,6 +188,9 @@ class ClrernetLaneNode:
         self.debug_pub = rospy.Publisher(
             '/clrernet_lane_debug/compressed', CompressedImage, queue_size=1)
         self.lane_pub = rospy.Publisher('/lane_lines', LaneLineArray, queue_size=1)
+        # 검출된 선 전부(CLRerNet nms_topk=4 라 최대 4개). side 는 자차 중심 기준 부호로만 채운다.
+        # 어느 선이 "내 차로의 경계" 인지는 lane_path_fusion 이 내 경로 기준으로 고른다(2026-10-01).
+        self.lane_all_pub = rospy.Publisher('/lane_lines_all', LaneLineArray, queue_size=1)
 
     def _preds_to_lane_lines(self, preds, stamp):
         """preds: get_prediction()의 원본 출력 - CULANE_SIZE(1640x590) 픽셀 좌표,
@@ -216,6 +219,14 @@ class ClrernetLaneNode:
         out.header.stamp = stamp   # 카메라 원본 촬영 시각 (Planning 스펙, rospy.Time.now() 아님)
         out.header.frame_id = "base_link"
         out.lines = []
+
+        self._last_all = LaneLineArray()
+        self._last_all.header = out.header
+        for cand, side in ((left_candidates, LaneLine.SIDE_LEFT), (right_candidates, LaneLine.SIDE_RIGHT)):
+            for _, xs, ys in cand:
+                line = _build_lane_line(xs, ys, side)
+                if line is not None:
+                    self._last_all.lines.append(line)
 
         # 자차 중심(y=0)에 제일 가까운 것 = 지금 달리는 차로의 경계선.
         if left_candidates:
@@ -280,6 +291,7 @@ class ClrernetLaneNode:
             # !!! 2026-09-15 추가 !!! /lane_lines 발행 - 위 _preds_to_lane_lines 주석 참고
             lane_msg = self._preds_to_lane_lines(preds, msg.header.stamp)
             self.lane_pub.publish(lane_msg)
+            self.lane_all_pub.publish(self._last_all)
             rospy.loginfo_throttle(
                 1.0, "[clrernet_lane_node] /lane_lines: %d개 선(%s)", len(lane_msg.lines),
                 ", ".join("side=%d x=[%.1f,%.1f] conf=%.2f" %
