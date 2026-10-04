@@ -236,7 +236,27 @@ TEST(RealCourse, MostOfCourseHasNoSideLane) {
     if (t.at(i).left_ok)  ++l;
   }
   EXPECT_EQ(r, 1097u) << "우측 차로가 있는 웨이포인트 (25.0%)";
-  EXPECT_EQ(l, 953u)  << "좌측 차로가 있는 웨이포인트 (21.7%)";
+  // MGeo 953 + 터널 238
+  EXPECT_EQ(l, 1191u) << "좌측 차로가 있는 웨이포인트 (27.1%, 터널 포함)";
+}
+
+// 터널은 같은 방향 2차로로 본다: 좌측만 열리고 우측(벽)·터널 밖은 막힌다.
+TEST(RealCourse, TunnelTreatedAsTwoLanesLeftOnly) {
+  LaneTable t;
+  ASSERT_TRUE(t.load(realTablePath()));
+
+  for (std::size_t i = 3775; i <= 4012; ++i) {
+    ASSERT_TRUE(t.at(i).left_ok)   << "wp " << i << " - 터널 좌측 차로";
+    ASSERT_FALSE(t.at(i).right_ok) << "wp " << i << " - 터널 우측은 벽";
+  }
+  // 터널 밖은 지도 그대로
+  EXPECT_FALSE(t.at(3774).left_ok) << "터널 입구 직전";
+  EXPECT_FALSE(t.at(4013).left_ok) << "터널 출구 직후";
+
+  EXPECT_TRUE(offsetAllowed(t, +3.51, 3800, 3900));
+  EXPECT_FALSE(offsetAllowed(t, -3.51, 3800, 3900));
+  // 출구 밖까지 걸치면 막힌다
+  EXPECT_FALSE(offsetAllowed(t, +3.51, 3950, 4030));
 }
 
 // 좌표로 조회해도 같은 답이 나온다 (lattice 가 쓰는 경로).

@@ -611,17 +611,10 @@ def main():
                               ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.6),
                               2.5, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
 
-    # ⚠️ 구간 마진의 대가. 입구/출구 25m 안에서는 "깊다" 가 아니라 좌측 상한이
-    # kNudgeMax(2.0) 로 남는다. 큰 상자를 못 피하고 0 을 낸다(= 종방향으로 푼다).
-    # 의도된 동작이다 - 마진은 터널 안 GPS 드리프트 예산(20m)이고, 드리프트를
-    # 실측해 마진을 줄이면 이 사각지대도 같이 줄어든다.
-    #
-    # ⚠️ 이 케이스는 **도로 경계 게이트가 실제로 걸려야** 성립한다. 가짜 경로를
-    # TUNNEL_YAW 로 돌려놓지 않으면 lane_table 조회가 실패해 게이트가 건너뛰어지고
-    # +2.5 가 그냥 통과한다 (2026-09-14 에 실제로 이 함정에 빠졌다).
-    results.append(h.run_case('터널 입구(깊지 않음): 큰 상자 -> 못 피하고 0',
+    # 터널은 2차로로 보므로 입구에서도 좌측 +2.5 로 피한다
+    results.append(h.run_case('터널 입구(깊지 않음): 큰 상자 -> 좌측 +2.5',
                               ahead(TUNNEL_EDGE, TUNNEL_YAW, 15.0, 1.6),
-                              0.0, origin=TUNNEL_EDGE, yaw=TUNNEL_YAW))
+                              2.5, origin=TUNNEL_EDGE, yaw=TUNNEL_YAW))
 
     # 출구 근처도 같은 이유로 깊지 않다 - 중앙선이 터널 밖으로 새면 안 된다
     results.append(h.run_no_right_case(

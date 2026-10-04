@@ -48,6 +48,9 @@ ZONE_NORMAL = 0
 ZONE_TUNNEL = 1
 ZONE_BY_ROAD_TYPE = {'2': ZONE_TUNNEL}
 
+# 대회에선 터널을 같은 방향 2차로로 본다 -> 좌측 차로 있음. 우측은 벽 그대로.
+LEFT_OK_BY_ZONE = {ZONE_TUNNEL: True}
+
 
 def build(map_dir):
     mapping_csv = os.path.join(map_dir, 'mapping_result.csv')
@@ -78,31 +81,35 @@ def build(map_dir):
         # 받아서 자기가 전역경로의 몇 번 점에 있는지 모른다. 좌표가 표 안에 있으면
         # road_core 가 스스로 최근접 인덱스를 찾을 수 있어서, lattice 가 전역경로를
         # 따로 구독할 필요가 없어진다.
+        nl = 0
         w.writerow(['waypoint_idx', 'x', 'y', 'right_ok', 'left_ok', 'ego_lane',
                     'road_width', 'zone', 'link_id'])
         for r in rows:
             L = by_id[r['link_id']]
+            zone = ZONE_BY_ROAD_TYPE.get(str(L.get('road_type')), ZONE_NORMAL)
+            left_ok = LEFT_OK_BY_ZONE.get(zone, bool(L.get('can_move_left_lane')))
             width = 0.5 * (float(L.get('width_start') or 0.0) +
                            float(L.get('width_end') or 0.0))
             w.writerow([r['waypoint_idx'],
                         '%.3f' % float(r['wp_x']),
                         '%.3f' % float(r['wp_y']),
                         1 if L.get('can_move_right_lane') else 0,
-                        1 if L.get('can_move_left_lane') else 0,
+                        1 if left_ok else 0,
                         L.get('ego_lane') if L.get('ego_lane') is not None else -1,
                         '%.2f' % width,
-                        ZONE_BY_ROAD_TYPE.get(str(L.get('road_type')), ZONE_NORMAL),
+                        zone,
                         r['link_id']])
+            if left_ok:
+                nl += 1
 
     n = len(rows)
     nr = sum(1 for r in rows if by_id[r['link_id']].get('can_move_right_lane'))
-    nl = sum(1 for r in rows if by_id[r['link_id']].get('can_move_left_lane'))
     nt = sum(1 for r in rows
              if ZONE_BY_ROAD_TYPE.get(str(by_id[r['link_id']].get('road_type'))) == ZONE_TUNNEL)
     print('[build_lane_table] %s' % out_csv)
     print('  웨이포인트 %d개' % n)
     print('  우측 차로 있음 %d (%.1f%%)' % (nr, 100.0 * nr / n))
-    print('  좌측 차로 있음 %d (%.1f%%)' % (nl, 100.0 * nl / n))
+    print('  좌측 차로 있음 %d (%.1f%%, 터널 덮어쓰기 포함)' % (nl, 100.0 * nl / n))
     print('  터널(zone=%d) %d개 (%.1f%%)' % (ZONE_TUNNEL, nt, 100.0 * nt / n))
     if nt == 0:
         sys.stderr.write('[build_lane_table] ⚠️ 터널 구간이 0개다. '
