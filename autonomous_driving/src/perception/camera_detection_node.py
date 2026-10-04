@@ -30,6 +30,11 @@ TRACKER_CONF = 0.1
 # 반복 안 하고 상/하한을 나눠 잡는 것과 같은 원리.
 CONFIRM_CONF = 0.6   # 아직 안 잡고 있던 ID를 새로 확정(발행 시작)할 때 필요한 최소 확신도
 SUSTAIN_CONF = 0.4   # 이미 확정된 ID를 계속 발행(유지)할 때 필요한 최소 확신도
+# 2026-10-04: 사람(person)은 멀리서 bbox 가 작아 확신도가 낮고(23m 에서 0.66 -> 0.46 으로 떨어지다 0.4 아래로 사라져 0.9초 뒤
+# 12m 에서 다른 번호로 다시 확정, ped_stages.bag), 놓치면 치명적이라 차량보다 낮은 기준을 쓴다. 사람이 아닌 것이 사람으로 잡히면
+# 길가 서 있는 물체 옆에서 속도 제한이 걸릴 뿐이라 비용이 작다. 되돌리려면 launch 에서 ~person_confirm_conf:=0.6 ~person_sustain_conf:=0.4.
+PERSON_CONFIRM_CONF = 0.45
+PERSON_SUSTAIN_CONF = 0.25
 CONFIRMED_ID_TIMEOUT_SEC = 2.0  # 이 시간 이상 안 보이면 확정 상태 해제(재확정하려면 다시 0.6 필요)
 
 
@@ -38,6 +43,8 @@ class CameraDetectionNode:
         model_path = rospy.get_param('~model_path', DEFAULT_MODEL)
         self.confirm_conf = rospy.get_param('~confirm_conf', CONFIRM_CONF)
         self.sustain_conf = rospy.get_param('~sustain_conf', SUSTAIN_CONF)
+        self.person_confirm_conf = rospy.get_param('~person_confirm_conf', PERSON_CONFIRM_CONF)
+        self.person_sustain_conf = rospy.get_param('~person_sustain_conf', PERSON_SUSTAIN_CONF)
         self.img_size = rospy.get_param('~img_size', DEFAULT_IMG_SIZE)
 
         self._confirmed_ids = {}  # track_id -> 마지막으로 발행 기준을 넘긴 시각(sec)
@@ -81,7 +88,11 @@ class CameraDetectionNode:
             # ID별로 이미 확정된 적 있으면 낮은 유지 기준(SUSTAIN_CONF), 처음이면 높은
             # 확정 기준(CONFIRM_CONF) 적용 - 확신도가 경계선에서 흔들려도 한 번 확정되면
             # 계속 발행되게 해서 박스/트래킹이 깜빡이는 걸 막음.
-            required_conf = self.sustain_conf if track_id in self._confirmed_ids else self.confirm_conf
+            is_person = self.model.names[int(box.cls[0])] == 'person'
+            if track_id in self._confirmed_ids:
+                required_conf = self.person_sustain_conf if is_person else self.sustain_conf
+            else:
+                required_conf = self.person_confirm_conf if is_person else self.confirm_conf
             if confidence < required_conf:
                 continue
             if track_id >= 0:
