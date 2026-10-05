@@ -38,8 +38,20 @@ EGO_VEHICLE_MARGIN_M = 0.1  # 범퍼/사이드미러 등 스펙에 안 잡히는
 LIDAR_MOUNT_Z = 1.23             # MORAI 마운트 설정값 (z=0=차축 기준)
 VEHICLE_Z_GROUND_OFFSET = -0.3   # MORAI 좌표계에서 실제 지면의 z값
 LIDAR_HEIGHT_M = LIDAR_MOUNT_Z - VEHICLE_Z_GROUND_OFFSET  # 지면 기준 실제 라이다 높이 (1.53m)
-GROUND_MARGIN_M = 0.15  # 노이즈/미세 굴곡 여유
-GROUND_Z_THRESH = -LIDAR_HEIGHT_M + GROUND_MARGIN_M
+
+# 2026-10-04: 단일 평평한 문턱(-1.32 등) 대신 "거리에 비례해 커지는" 문턱으로 교체.
+# 원인: IMU 피치 보정(_on_imu/gravity_rotation)이 라이다 스캔과 타임스탬프 동기화가
+# 안 되어 있어, 주행 중 차체가 계속 미세하게 피칭(실측 ±1~2.4°, 약 2초 주기, 급브레이크가
+# 아니어도 항시 발생)할 때 잔차 각도오차가 남는다. 이 오차로 인한 높이오차는
+# range * sin(angle_error) 로 거리에 비례해 커지므로(ROI 60m 끝에서 2° 오차 = 약 2m),
+# 평평한 여유값으로는 가까운 거리에 맞추면 먼 거리에서 지면이 못 걸러지고, 먼 거리에
+# 맞추면 가까운 거리의 저고도 장애물(연석/콘 등)이 잘려나간다. 그래서
+# "기본 여유 + 거리 * tan(안전각도)" 형태의 거리비례 여유로 바꿔 양쪽을 동시에 만족.
+GROUND_MARGIN_BASE_M = 0.15     # 거리 0 부근 여유(기존 평평한 값과 동일 - 노이즈/미세굴곡용)
+GROUND_MARGIN_ANGLE_DEG = 1.0   # 가정하는 잔차 피치오차 (2026-10-04: 1.5 -> 1.0, 터널은 좋아졌으나
+                                # 전방 장애물 원거리 인지가 가까워져야 되는 회귀 발견 - 터널 벽은
+                                # 보통 근거리에서 붙는 문제라 각도를 낮춰도 터널 개선은 거의 유지되면서
+                                # 원거리(60m)에서 커지는 여유값만 줄여 원거리 인지 저하를 완화)
 
 # ---- DBSCAN 클러스터링 ----
 DBSCAN_EPS_M = 0.8
@@ -53,24 +65,18 @@ MIN_CLUSTER_HEIGHT_M = 0.3
 # OBB 방향(yaw) 추정(L-shape fitting)은 cluster_geometry.py로 분리됨 - object_fusion_node.py도
 # 같은 알고리즘을 재사용하기 때문(2026-09-24).
 
-# ---- 긴 클러스터 곡률 기반 분할 ----
-# 커브 구간 가드레일처럼 길게 이어진 구조물은 물리적으로 계속 연결되어 있어서 DBSCAN이
-# 전체를 하나의 클러스터로 묶어버림. 그 위에 OBB(사각형) 하나를 맞추면 휘어진 정도만큼
-# 폭이 실제보다 부풀려진 박스가 나와서 주행경로를 불필요하게 막는 문제가 실측 확인됨
-# (2026-09-24). 무조건 일정 길이로 자르지 않고, Ramer-Douglas-Peucker 방식으로 "양 끝을
-# 잇는 직선에서 가장 멀리 벗어난 점"을 찾아 그 벗어난 정도(≈곡률)가 기준을 넘을 때만
-# 재귀적으로 분할 - 곧은 구조물(똑바른 가드레일, 벽, 큰 차량 등)은 안 쪼개지고 그대로 유지됨.
-CURVATURE_SPLIT_MIN_LENGTH_M = 3.0   # 이보다 짧은 클러스터는 분할 검토 대상에서 제외(작은 물체 보호)
-CURVATURE_SPLIT_SAGITTA_M = 0.6      # 양끝 직선 대비 벗어난 거리가 이보다 크면 그 점에서 분할
-                                      # (2026-09-24: 0.3 -> 0.6 - 너무 민감해서 완화했다가, 5.0/1.0까지
-                                      # 널널하게 갔더니 이번엔 너무 안 쪼개져서 3.0/0.6으로 원복)
-
-# 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난 점"으로
-# 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - 분할 여부를 정하기 전에,
-# 기존 L-shape fitting으로 사각형 하나가 이 클러스터를 얼마나 잘 설명하는지부터 확인해서
-# 게이트로 씀. 위 SAGITTA_M(양끝 직선 기준)이랑은 측정 기준 자체가 달라 스케일이 다름 -
-# 실측: 차 모서리 최대편차 0.084m, 커브 가드레일 최대편차 0.330m로 명확히 구분됨.
-CURVATURE_SPLIT_RECT_RESIDUAL_M = 0.2  # 이 이하면 사각형으로 이미 잘 설명됨(=차 등 강체) -> 분할 안 함
+# ---- 느슨하게 이어진 클러스터 간극(gap) 기반 분할 ----
+# 서로 다른 두 물체(예: 차와 바로 옆 가드레일)가 DBSCAN(eps=0.5) 범위 안에서 어쩌다
+# 몇 개의 점으로 아슬아슬하게 이어지면 하나의 클러스터로 합쳐져 버림. 주축(PCA) 방향으로
+# 점들을 정렬했을 때, 인접한 점 사이 간격이 크게 벌어지는 지점(=그 구간 전체가 비어있다는
+# 뜻)을 찾아 그 자리에서 분할 - 참고 자료(세종대 AIV 기술보고서)의 "PCA 주축 최대 간극
+# 기준 분할"과 같은 원리(2026-10-04).
+GAP_SPLIT_MIN_LENGTH_M = 2.0  # 이보다 짧은 클러스터는 분할 검토 대상에서 제외(작은 물체 보호)
+# ⚠️ 이 값은 반드시 DBSCAN_EPS_M(0.5)보다 작아야 함 - DBSCAN이 체인으로 연결한 두 점
+# 사이 실제 거리는 정의상 항상 eps 이하라서, 기준을 eps보다 높게 잡으면 애초에 분할이
+# 하나도 안 걸림(2026-10-04 실측으로 확인된 설계 실수 - 첫 시도 때 0.6으로 뒀다가
+# 전혀 안 쪼개져서 eps보다 작은 값으로 재조정).
+GAP_SPLIT_THRESHOLD_M = 0.35  # 주축 정렬 후 인접 점 사이 간격이 이보다 크면 그 지점에서 분할
 
 
 class LidarNode:
@@ -88,7 +94,9 @@ class LidarNode:
                       rospy.get_param('~ego_y_max', EGO_VEHICLE_Y_MAX) + EGO_VEHICLE_MARGIN_M)
         self.ego_z = (rospy.get_param('~ego_z_min', EGO_VEHICLE_Z_MIN) - EGO_VEHICLE_MARGIN_M,
                       rospy.get_param('~ego_z_max', EGO_VEHICLE_Z_MAX) + EGO_VEHICLE_MARGIN_M)
-        self.ground_z_thresh = rospy.get_param('~ground_z_thresh', GROUND_Z_THRESH)
+        self.ground_margin_base = rospy.get_param('~ground_margin_base', GROUND_MARGIN_BASE_M)
+        self.ground_margin_angle_rad = np.radians(
+            rospy.get_param('~ground_margin_angle_deg', GROUND_MARGIN_ANGLE_DEG))
         self.dbscan_eps = rospy.get_param('~dbscan_eps', DBSCAN_EPS_M)
         self.dbscan_min_samples = rospy.get_param('~dbscan_min_samples', DBSCAN_MIN_SAMPLES)
         self.min_cluster_height = rospy.get_param('~min_cluster_height', MIN_CLUSTER_HEIGHT_M)
@@ -131,7 +139,13 @@ class LidarNode:
         # ROI/자차제외/클러스터링/OBB는 전부 원본(raw) 좌표 그대로 사용 (라이다에 고정된
         # 물체들 - 자차 본체 등 - 은 라이다랑 같이 기울어지므로 보정하면 오히려 틀어짐).
         gravity_z = (roi_points @ self.gravity_rotation.T)[:, 2]
-        obstacle_points = roi_points[gravity_z > self.ground_z_thresh]
+
+        # IMU-라이다 타임스탬프 비동기로 남는 잔차 피치오차가 거리에 비례해 높이오차를
+        # 키우므로(위 GROUND_MARGIN_* 주석 참고), 문턱도 각 점의 수평거리에 비례해 키운다.
+        horiz_range = np.linalg.norm(roi_points[:, :2], axis=1)
+        dynamic_ground_thresh = (-LIDAR_HEIGHT_M + self.ground_margin_base
+                                  + horiz_range * np.tan(self.ground_margin_angle_rad))
+        obstacle_points = roi_points[gravity_z > dynamic_ground_thresh]
 
         if obstacle_points.shape[0] < self.dbscan_min_samples:
             self.filtered_pub.publish(pc2.create_cloud_xyz32(cloud_msg.header, obstacle_points[:0]))
@@ -148,7 +162,7 @@ class LidarNode:
             if label == -1:
                 continue  # noise
             raw_cluster_points = obstacle_points[labels == label]
-            for cluster_points in self._split_curved_cluster(raw_cluster_points, self.dbscan_min_samples):
+            for cluster_points in self._split_by_gap(raw_cluster_points, self.dbscan_min_samples):
                 cluster = cluster_geometry.describe_cluster(cluster_points)
                 if cluster['height'] < self.min_cluster_height:
                     continue  # 연석 등 낮은 턱 걸러냄
@@ -211,69 +225,58 @@ class LidarNode:
         return box
 
     @staticmethod
-    def _rdp_split_ranges(points_xy, min_samples):
-        """주축 방향으로 정렬된 (N,2) 배열을 받아, RDP 방식으로 (start, end) 인덱스
-        슬라이스 목록으로 분할. 양 끝을 잇는 직선에서 가장 멀리 벗어난 점의 거리가
-        CURVATURE_SPLIT_SAGITTA_M을 넘으면 그 점에서 재귀적으로 둘로 나눔 - 안 넘으면
-        (직선에 가까우면) 분할 없이 통째로 반환."""
-        n = points_xy.shape[0]
-        if n < 2 * min_samples:
-            return [(0, n)]
-
-        p0, p1 = points_xy[0], points_xy[-1]
-        edge = p1 - p0
-        edge_len = np.linalg.norm(edge)
-        if edge_len < 1e-6:
-            return [(0, n)]
-
-        to_points = points_xy - p0
-        cross = to_points[:, 0] * edge[1] - to_points[:, 1] * edge[0]
-        dist = np.abs(cross) / edge_len
-
-        idx_max = int(np.argmax(dist))
-        # 2026-09-24: 분할 지점 한쪽이 min_samples보다 작아지면(사이드미러/안테나 등 돌출
-        # 노이즈 점 한두 개가 우연히 최대편차로 뽑힌 경우) 실측으로 1~2점짜리 쓰레기
-        # 클러스터가 따로 생기는 문제 확인 - 양쪽 다 최소 점 개수 이상일 때만 분할.
-        if (dist[idx_max] <= CURVATURE_SPLIT_SAGITTA_M or idx_max in (0, n - 1)
-                or idx_max + 1 < min_samples or n - idx_max < min_samples):
-            return [(0, n)]
-
-        left = LidarNode._rdp_split_ranges(points_xy[:idx_max + 1], min_samples)
-        right = [(s + idx_max, e + idx_max)
-                 for s, e in LidarNode._rdp_split_ranges(points_xy[idx_max:], min_samples)]
-        return left + right
-
-    @staticmethod
-    def _split_curved_cluster(cluster_points, min_samples):
-        """길고 휘어진 클러스터(커브 구간 가드레일 등)를 곡률 기준으로 여러 조각으로
-        나눔. 짧은 클러스터, 이미 사각형 하나로 잘 설명되는 클러스터(차 모서리 등)는
-        그대로 1개짜리 리스트로 반환됨."""
+    def _split_by_gap(cluster_points, min_samples):
+        """주축(길이 방향)으로 먼저 간극을 찾아보고, 거기서 못 쪼개면 부축(폭 방향)
+        으로도 시도. 터널 양쪽 벽처럼 "길이 방향으로는 각자 쭉 이어져 있지만 폭
+        방향으로 떨어진" 경우는 주축 간극만으론 안 잡혀서(둘 다 길이 방향 분산이
+        커서 주축이 그쪽으로 잡힘, 벽 사이 간격은 부축에 있음) 부축도 확인함
+        (2026-10-04, 터널 양쪽 벽 합쳐짐 실측 확인). 짧은 클러스터는 검토 대상에서
+        제외."""
         xy = cluster_points[:, :2]
         extent = float(np.ptp(xy, axis=0).max())
-        if extent < CURVATURE_SPLIT_MIN_LENGTH_M:
-            return [cluster_points]
-
-        # 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난
-        # 점"으로 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - L-shape
-        # fitting(기존 알고리즘)으로 이 클러스터가 사각형 하나에 이미 잘 들어맞으면
-        # (차 모서리처럼 두 곧은 변으로 설명 가능하면) 곡률 분할 자체를 건너뜀.
-        if cluster_geometry.rectangle_fit_max_deviation(xy) <= CURVATURE_SPLIT_RECT_RESIDUAL_M:
+        if extent < GAP_SPLIT_MIN_LENGTH_M:
             return [cluster_points]
 
         centroid = xy.mean(axis=0)
         centered = xy - centroid
         cov = np.cov(centered.T)
         eigvals, eigvecs = np.linalg.eigh(cov)
-        major_axis = eigvecs[:, np.argmax(eigvals)]
+        axis_order = np.argsort(eigvals)[::-1]  # 분산 큰 순 = [주축, 부축]
+        major_axis = eigvecs[:, axis_order[0]]
+        minor_axis = eigvecs[:, axis_order[1]]
 
-        order = np.argsort(centered @ major_axis)
+        result = LidarNode._split_along_axis(cluster_points, centered, major_axis, min_samples)
+        if len(result) > 1:
+            return result
+        return LidarNode._split_along_axis(cluster_points, centered, minor_axis, min_samples)
+
+    @staticmethod
+    def _split_along_axis(cluster_points, centered, axis, min_samples):
+        """centered 점들을 axis 방향으로 투영·정렬한 뒤, 인접한 점 사이 간격이
+        GAP_SPLIT_THRESHOLD_M보다 크게 벌어지는 지점에서 분할. 분할했을 때 어느
+        한쪽이 min_samples보다 작아지는 지점은 후보에서 빠짐(이상치 점 한두 개가
+        쪼개져 나와 유령 클러스터가 되는 것 방지 - 예전 곡률 분할 때와 같은 이유)."""
+        proj = centered @ axis
+        order = np.argsort(proj)
         sorted_points = cluster_points[order]
-        sorted_xy = xy[order]
+        sorted_proj = proj[order]
 
-        ranges = LidarNode._rdp_split_ranges(sorted_xy, min_samples)
-        if len(ranges) <= 1:
+        gaps = np.diff(sorted_proj)
+        candidate_idx = np.where(gaps > GAP_SPLIT_THRESHOLD_M)[0]
+        if candidate_idx.size == 0:
             return [cluster_points]
-        return [sorted_points[s:e] for s, e in ranges]
+
+        n = sorted_points.shape[0]
+        boundaries = [0]
+        for idx in candidate_idx:
+            split_at = idx + 1
+            if split_at - boundaries[-1] >= min_samples and n - split_at >= min_samples:
+                boundaries.append(split_at)
+        boundaries.append(n)
+
+        if len(boundaries) <= 2:
+            return [cluster_points]
+        return [sorted_points[boundaries[i]:boundaries[i + 1]] for i in range(len(boundaries) - 1)]
 
     def _publish_markers(self, header, clusters):
         markers = MarkerArray()
