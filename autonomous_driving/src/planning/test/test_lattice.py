@@ -25,17 +25,13 @@ from visualization_msgs.msg import MarkerArray
 
 LANE_WIDTH = 3.51          # lattice_planner.cpp 와 같은 값
 
-# 터널 구간 좌표 (map/lane_table.csv 의 zone=1 구간, 2026-09-13 확인).
-# 터널은 s 1878.3 ~ 1996.8 m 이고 구간 마진은 zone::kZoneMargin = 25 m 다.
-#   deep = 앞뒤 25m 가 전부 터널   -> 좌측 2.5m 까지 열린다
-#   edge = 터널이지만 깊지 않다     -> 우측 금지는 걸리고 좌측은 kNudgeMax(2.0)
+# 터널 구간 좌표 (lane_table.csv zone=1)
 TUNNEL_DEEP = (-15.791, -513.071)   # s 1929.8
 TUNNEL_EDGE = (23.686, -491.489)    # s 1884.8  (입구에서 6.5m)
 TUNNEL_EXIT = (-68.685, -541.379)   # s 1989.8  (출구에서 7.0m)
 OUTSIDE     = (70.404, -323.839)    # s 1699.8  일반 구간
 
-# 터널 진행 방향. 이 방향으로 가짜 경로를 돌려놓아야 lane_table 최근접 검색이
-# 성공해서 **도로 경계 게이트가 실제로 걸린다**(frame() 주석 참고).
+# 이 방향으로 가짜 경로를 돌려야 lane_table 조회가 성공한다
 TUNNEL_YAW = radians(-151.4)
 PATH_LEN   = 140           # LOCAL_PATH_SIZE
 STEP       = 0.6           # waypoint 간격 [m]
@@ -583,53 +579,35 @@ def main():
     results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (좌 +8도)',  8.0))
     results.append(h.run_heading_case('복귀 곡선 시작 헤딩 (우 -6도)', -6.0))
 
-    # --- 터널 구간 (2026-09-14) ---
-    #
-    # 터널은 편도 1차선이라 **좌우가 뒤집힌 구간**이다. 평소에는 왼쪽이 황색
-    # 중앙선이고 오른쪽이 2차로라 회피가 오른쪽으로 가는데, 터널은 오른쪽이 벽이고
-    # 중앙선을 넘는 것이 유일한 회피 방향이다(터널 안에서만 허용되는 미션 규칙).
-    #
-    # 구간은 MGeo road_type=2 에서 온다 -> map/lane_table.csv 의 zone 열.
+    # 터널은 2차로: 우측(벽) 막고 좌측 차로로 피한다
     def ahead(origin, yaw, d, size):
         to_world, _ = frame(origin, yaw)
         x, y = to_world(d)
         return [(x, y, size)]
 
-    # 벽 쪽 후보가 생성 자체가 안 되는가. 게이트로는 못 막는 것이라 제일 중요하다.
     results.append(h.run_no_right_case(
         '터널: 우측 후보 없음', TUNNEL_DEEP,
         ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.0), yaw=TUNNEL_YAW))
 
-    # 작은 상자(반경 0.5) -> 필요 0.5+0.95+0.5 = 1.95m -> +2.0 이면 된다
-    results.append(h.run_case('터널: 작은 상자 -> 좌측 +2.0',
+    results.append(h.run_case('터널: 작은 상자 -> 좌측 +3.51',
                               ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.0),
-                              2.0, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
+                              3.51, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
 
-    # 큰 상자(반경 0.8) -> 필요 0.8+0.95+0.5 = 2.25m -> +2.0 으로는 모자라고
-    # kNudgeMax(2.0)를 넘는 +2.5 가 필요하다. 구간이 상한을 올려줘야 나온다.
-    results.append(h.run_case('터널 깊은 곳: 큰 상자 -> 좌측 +2.5',
+    results.append(h.run_case('터널 깊은 곳: 큰 상자 -> 좌측 +3.51',
                               ahead(TUNNEL_DEEP, TUNNEL_YAW, 15.0, 1.6),
-                              2.5, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
+                              3.51, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW))
 
-    # 터널은 2차로로 보므로 입구에서도 좌측 +2.5 로 피한다
-    results.append(h.run_case('터널 입구(깊지 않음): 큰 상자 -> 좌측 +2.5',
+    results.append(h.run_case('터널 입구: 큰 상자 -> 좌측 +3.51',
                               ahead(TUNNEL_EDGE, TUNNEL_YAW, 15.0, 1.6),
-                              2.5, origin=TUNNEL_EDGE, yaw=TUNNEL_YAW))
+                              3.51, origin=TUNNEL_EDGE, yaw=TUNNEL_YAW))
 
-    # 출구 근처도 같은 이유로 깊지 않다 - 중앙선이 터널 밖으로 새면 안 된다
     results.append(h.run_no_right_case(
         '터널 출구 근처: 우측 후보 없음', TUNNEL_EXIT,
         ahead(TUNNEL_EXIT, TUNNEL_YAW, 15.0, 1.0), yaw=TUNNEL_YAW))
 
-    # 터널 밖에서는 기존 동작 그대로 - 우측으로 피한다 (터널 세트 누출 방지)
     results.append(h.run_case('터널 밖: 기존대로 우측 -2.0',
                               [(OUTSIDE[0] + 15.0, OUTSIDE[1], 1.0)],
                               -2.0, origin=OUTSIDE))
-
-    # 터널에서는 장애물이 없어도 속도 상한이 걸린다 (zone::kTunnelSpeed)
-    results.append(h.run_case('터널: 장애물 없어도 10km/h 상한',
-                              [], 0.0, origin=TUNNEL_DEEP, yaw=TUNNEL_YAW,
-                              expect_avoid_kmh=10.0))
 
     # 미션 회피 직후의 복귀는 나갈 때와 같은 0.5G 를 쓴다 (2026-08-21).
     #

@@ -257,6 +257,11 @@ TEST(RealCourse, TunnelTreatedAsTwoLanesLeftOnly) {
   EXPECT_FALSE(offsetAllowed(t, -3.51, 3800, 3900));
   // 출구 밖까지 걸치면 막힌다
   EXPECT_FALSE(offsetAllowed(t, +3.51, 3950, 4030));
+
+  // 우측은 벽: 차로 안(0.8m)까지만
+  EXPECT_TRUE(offsetAllowed(t, -0.5, 3800, 3900));
+  EXPECT_FALSE(offsetAllowed(t, -1.0, 3800, 3900));
+  EXPECT_FALSE(offsetAllowed(t, -2.0, 3800, 3900));
 }
 
 // 좌표로 조회해도 같은 답이 나온다 (lattice 가 쓰는 경로).

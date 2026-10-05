@@ -155,8 +155,8 @@ class FrenetPlanner {
       for (std::size_t j = i; j < std::min(n, i + 5); ++j) {
         r.road_left[j]  = rl;
         r.road_right[j] = rr;
-        r.max_left[j]   = li.left_ok  ? kLane : 2.0;
-        r.max_right[j]  = li.right_ok ? kLane : 2.0;
+        r.max_left[j]   = li.left_ok  ? kLane : li.left_nudge;
+        r.max_right[j]  = li.right_ok ? kLane : li.right_nudge;
       }
       last = k;
     }

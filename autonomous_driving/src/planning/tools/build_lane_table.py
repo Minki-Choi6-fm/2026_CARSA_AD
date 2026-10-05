@@ -5,21 +5,7 @@
   map/mapping_result.csv   웨이포인트 -> MGeo link_id   (팀 global_path_link_mapper.py 산출물)
   map/link_set.json        link_id -> 차로 정보          (대회 제공 MGeo, 9MB)
         │
-        └─ 조인 ─> map/lane_table.csv   (약 200KB, 이것만 커밋한다)
-
-왜 미리 만들어 두는가
-  link_set.json 이 9MB 라 repo 에 안 넣는다(.gitignore). 그러면 대회장 PC 에서
-  받아올 수 없으니, 런타임에 실제로 필요한 열만 뽑아 작은 표로 만들어 커밋한다.
-  런타임 조회도 배열 인덱싱이 되어 기하 검색이 사라진다.
-
-왜 이 표가 필요한가 (2026-09-03 실패 기록)
-  경로 417.8m 에서 오탐으로 회피가 걸렸고, lattice 가 우측 -3.51m 후보를 골랐다.
-  그 지점 링크는 can_move_right_lane=True 라 맞는 선택처럼 보였지만, 12m 앞
-  429.9m 에서 링크가 바뀌며 False 가 된다. 차는 인도로 올라가 멈췄고 60초간
-  복구하지 못했다.
-    -> 자차 위치 하나만 보면 못 잡는다. 후보가 지나갈 "구간 전체" 를 봐야 한다.
-    -> 전역경로 4392점 중 우측 차로가 있는 곳은 25.0% 뿐이다. 나머지 75% 에서
-       우측 회피는 도로 밖이다.
+        └─ 조인 ─> map/lane_table.csv   
 
 사용법
   rosrun autonomous_driving build_lane_table.py
@@ -50,6 +36,10 @@ ZONE_BY_ROAD_TYPE = {'2': ZONE_TUNNEL}
 
 # 대회에선 터널을 같은 방향 2차로로 본다 -> 좌측 차로 있음. 우측은 벽 그대로.
 LEFT_OK_BY_ZONE = {ZONE_TUNNEL: True}
+# 옆 차로 없이 비켜갈 수 있는 거리 [m]. road_core.hpp kNudgeMax 와 같은 값.
+NUDGE_DEFAULT = 2.0
+# 터널 우측은 벽이라 차로 안까지만 (차로 반폭 1.75 - 차 반폭 0.95). (좌, 우)
+NUDGE_BY_ZONE = {ZONE_TUNNEL: (NUDGE_DEFAULT, 0.8)}
 
 
 def build(map_dir):
@@ -83,11 +73,12 @@ def build(map_dir):
         # 따로 구독할 필요가 없어진다.
         nl = 0
         w.writerow(['waypoint_idx', 'x', 'y', 'right_ok', 'left_ok', 'ego_lane',
-                    'road_width', 'zone', 'link_id'])
+                    'road_width', 'zone', 'link_id', 'left_nudge', 'right_nudge'])
         for r in rows:
             L = by_id[r['link_id']]
             zone = ZONE_BY_ROAD_TYPE.get(str(L.get('road_type')), ZONE_NORMAL)
             left_ok = LEFT_OK_BY_ZONE.get(zone, bool(L.get('can_move_left_lane')))
+            nudge_l, nudge_r = NUDGE_BY_ZONE.get(zone, (NUDGE_DEFAULT, NUDGE_DEFAULT))
             width = 0.5 * (float(L.get('width_start') or 0.0) +
                            float(L.get('width_end') or 0.0))
             w.writerow([r['waypoint_idx'],
@@ -98,7 +89,9 @@ def build(map_dir):
                         L.get('ego_lane') if L.get('ego_lane') is not None else -1,
                         '%.2f' % width,
                         zone,
-                        r['link_id']])
+                        r['link_id'],
+                        '%.2f' % nudge_l,
+                        '%.2f' % nudge_r])
             if left_ok:
                 nl += 1
 

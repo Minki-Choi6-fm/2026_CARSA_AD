@@ -804,7 +804,7 @@ private:
       // 차로 안에서 비켜가는 수준(|offset| <= kNudgeMax)은 게이트 대상이 아니다.
       // 옆 차로가 없어도 해야 한다 - 안 그러면 편도 1차선 구간의 정적장애물 앞에서
       // 그냥 선다(2026-09-03 실측). 자세한 근거는 road_core.hpp kNudgeMax 주석.
-      if (a_off > 1e-9 && !road::isNudge(off)) {
+      if (a_off > 1e-9 && (lane_table_.loaded() || !road::isNudge(off))) {
         if (!lane_table_.loaded()) {
           cand_allowed_.back() = 0;
           out.push_back(cand);
