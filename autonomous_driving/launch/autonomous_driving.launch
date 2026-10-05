@@ -92,8 +92,7 @@
   <arg name="frenet_mission"    default="true"/>  <!-- 정적장애물 미션을 Frenet 의 정해진 기동으로 처리(true) / 기존 lattice 에 맡김(false). planner:=frenet 일 때만 의미 -->
   <arg name="planner"           default="frenet"/>  <!-- frenet(기본, 2026-10-02) | lattice: frenet 이면 일반 도로는 Frenet 비용 기반 플래너가, 고속도로/미션 구간은 기존 lattice 가 /lattice_path 를 낸다(path_mux). lattice 는 예전 동작 그대로 -->
   <arg name="frenet_shadow"     default="false"/>  <!-- 새 Frenet 비용 기반 플래너를 그림자로 같이 띄운다(/frenet_path, 제어는 안 씀). logs/frenet_shadow.csv 에 lattice 와 비교 기록 -->
-  <arg name="interrupt"         default="false"/>  <!-- 내 경로에 끼어들 차 예측(구간 구분 없음). 검증 후 true 로 -->
-  <arg name="roundabout"        default="false"/>  <!-- 회전교차로 진입 양보(상대 차 도착시간 비교). 검증 후 true 로 -->
+  <arg name="interrupt"         default="true"/>  <!-- 내 경로에 끼어들 차 예측(구간 구분 없음). 기본 true (2026-10-04) -->
   <arg name="merge_lat_accel"   default="6.5"/>  <!-- 차로 합류 곡선 횡가속 예산 [m/s^2]. 클수록 옆 차로에 빨리 들어간다(예전 일반 회피 예산 2.94) -->
   <arg name="lane_merge"        default="true"/>  <!-- K-City 콘 구간 선제 차로합류. 기본 true (2026-10-03) -->
 
@@ -428,22 +427,10 @@
     </node>
   </group>
 
-  <!-- 회전교차로 진입 양보 (2026-10-01 추가. 기본 꺼둠 - 시뮬 검증 전)
+  <!-- 회전교차로 전용 노드(roundabout_limit)는 2026-10-04 에 삭제했다. 회전교차로를 포함한 모든 끼어들기는 아래
+       interrupt_limit 하나가 맡는다(시뮬 확인: 정지선 쪽에서 25 -> 7 km/h 로 줄여 약 6초에 통과). -->
 
-       roslaunch autonomous_driving autonomous_driving.launch roundabout:=true
-
-       링을 도는 차(트래킹 속도)가 합류점에 언제 도착하는지와 우리가 언제 지나가는지를 비교해서,
-       겹치면 정지선 앞에서 기다린다. 판단 규칙: lib/roundabout_yield.py, 좌표/링크: config/roundabout_table.csv
-
-         odom + /perception/tracked_objects -> roundabout_limit -> /speed_limit/roundabout (m/s)
-                                                                 -> behavior_fsm 이 min() 에 넣는다
-       ⚠️ perception:=true (트래킹 노드가 떠 있어야) 의미가 있다. -->
-  <group if="$(arg roundabout)">
-    <node pkg="autonomous_driving" type="roundabout_limit.py"
-          name="roundabout_limit" output="screen"/>
-  </group>
-
-  <!-- 경로 끼어들기 예측 (2026-10-01 추가. 기본 꺼둠 - 시뮬 검증 전)
+  <!-- 경로 끼어들기 예측 (2026-10-01 추가, 2026-10-04 기본 켜짐)
 
        roslaunch autonomous_driving autonomous_driving.launch interrupt:=true
 

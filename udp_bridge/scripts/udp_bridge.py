@@ -85,9 +85,7 @@ CTRL_CMD_PORT = 9093  # MORAI Network Settings 의 Host PORT 와 일치해야 �
 # MORAI Network Settings 화면에서 직접 확인한 값 = 9099.
 # (과거 코드에 9109/9111 이 섞여 쓰인 적이 있었는데 둘 다 틀렸음 - 9111은
 #  Ego Vehicle Status(GT, 개발용, 제출 시 실격), 9109는 예전에 잘못 적었던 값.)
-EGO_INFO_RECV_PORT_DEFAULT = 9111
-# 개발/오차측정 전용. 제출본에는 절대 쓰면 안 됨.
-EGO_INFO_RECV_PORT_GROUND_TRUTH = 9111
+EGO_INFO_RECV_PORT_DEFAULT = 9099
 
 GPS_RECV_PORT = 2503
 IMU_RECV_PORT = 2505
