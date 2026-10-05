@@ -102,6 +102,20 @@ MIN_PLAUSIBLE_DIM_M = 0.25
 # 중심은 안정적인데 박스 크기/회전만 계속 떪). 지수이동평균(EMA)으로 별도 스무딩.
 SIZE_YAW_EMA_ALPHA = 0.3  # 0~1, 클수록 최신 값 비중 큼(반응 빠름) / 작을수록 부드러움(반응 느림)
 
+# 2026-09-24: EMA는 "새 값 쪽으로 alpha만큼 다가간다"는 비율 방식이라, 원본 측정값
+# 자체가 순간적으로 크게 튀면(급정거/급출발처럼 모델이 안 맞는 구간, 또는 근접 물체가
+# 잠깐 다른 클러스터랑 합쳐졌다 떨어지는 경우) alpha만큼도 여전히 꽤 큰 폭으로 흔들릴
+# 수 있음. EMA 위에 프레임당 변화폭 자체를 하드 캡으로 한 번 더 제한 - 현재 크기 대비
+# 이 비율 이상은 한 프레임에 못 바뀌게 막아서, 원본이 아무리 튀어도 박스가 순간적으로
+# 확 커지거나 작아지는 걸 방지함.
+MAX_SIZE_CHANGE_RATIO_PER_FRAME = 0.15  # 프레임당 크기 변화 상한 (현재 크기의 ±15%)
+
+
+def _clamp_size_change(old, new):
+    """new가 old 대비 MAX_SIZE_CHANGE_RATIO_PER_FRAME 이상 벗어나면 그 한도까지만 허용."""
+    max_delta = abs(old) * MAX_SIZE_CHANGE_RATIO_PER_FRAME
+    return max(old - max_delta, min(old + max_delta, new))
+
 
 def _ca_matrices(dt):
     """등가속도(constant acceleration) 모델의 상태전이(F)/프로세스노이즈(Q) - Bar-Shalom
@@ -170,9 +184,12 @@ class Track:
         self.obj = obj
 
         a = SIZE_YAW_EMA_ALPHA
-        self.size_x = (1 - a) * self.size_x + a * obj.size.x
-        self.size_y = (1 - a) * self.size_y + a * obj.size.y
-        self.size_z = (1 - a) * self.size_z + a * obj.size.z
+        ema_x = (1 - a) * self.size_x + a * obj.size.x
+        ema_y = (1 - a) * self.size_y + a * obj.size.y
+        ema_z = (1 - a) * self.size_z + a * obj.size.z
+        self.size_x = _clamp_size_change(self.size_x, ema_x)
+        self.size_y = _clamp_size_change(self.size_y, ema_y)
+        self.size_z = _clamp_size_change(self.size_z, ema_z)
         # yaw는 각도라 그냥 평균내면 -pi/+pi 경계에서 깨짐 - sin/cos으로 풀어서 블렌딩 후
         # 되돌리는 표준적인 각도 EMA 방식(원형 평균, circular mean) 사용.
         cos_blend = (1 - a) * math.cos(self.yaw) + a * math.cos(obj.yaw)

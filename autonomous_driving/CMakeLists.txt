@@ -117,6 +117,10 @@ add_executable(lattice_planner src/planning/lattice_planner.cpp)
 add_dependencies(lattice_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(lattice_planner ${catkin_LIBRARIES})
 
+add_executable(frenet_planner src/planning/frenet_planner.cpp)
+add_dependencies(frenet_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(frenet_planner ${catkin_LIBRARIES})
+
 add_executable(behavior_fsm src/planning/behavior_fsm.cpp)
 add_dependencies(behavior_fsm ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
@@ -124,7 +128,15 @@ target_link_libraries(behavior_fsm ${catkin_LIBRARIES})
 add_executable(acc_planner src/planning/acc_planner.cpp)
 add_dependencies(acc_planner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(acc_planner ${catkin_LIBRARIES})
-
+# ---- planning: 보행자 충돌 판단 + 정지 속도 제한 ----
+add_executable(pedestrian_limit src/planning/pedestrian_limit.cpp)
+add_dependencies(pedestrian_limit
+  ${${PROJECT_NAME}_EXPORTED_TARGETS}
+  ${catkin_EXPORTED_TARGETS}
+)
+target_link_libraries(pedestrian_limit
+  ${catkin_LIBRARIES}
+)
 ## ---- planning 순수 로직 단위테스트 (catkin_make run_tests 로 실행) ----
 ## catkin_add_gtest 는 이 catkin 버전 기준 core gtest 만 링크하고 gtest_main
 ## (=main())은 빼므로, 테스트 파일에 main() 을 안 두는 우리 방식에선
@@ -147,4 +159,14 @@ endif()
 catkin_add_gtest(behavior_core_test src/planning/test/behavior_core_test.cpp)
 if(TARGET behavior_core_test)
   target_link_libraries(behavior_core_test ${catkin_LIBRARIES} gtest_main)
+endif()
+
+catkin_add_gtest(lane_merge_core_test src/planning/test/lane_merge_core_test.cpp)
+if(TARGET lane_merge_core_test)
+  target_link_libraries(lane_merge_core_test ${catkin_LIBRARIES} gtest_main)
+endif()
+
+catkin_add_gtest(frenet_core_test src/planning/test/frenet_core_test.cpp)
+if(TARGET frenet_core_test)
+  target_link_libraries(frenet_core_test ${catkin_LIBRARIES} gtest_main)
 endif()

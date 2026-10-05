@@ -141,9 +141,8 @@ roslaunch autonomous_driving autonomous_driving.launch
 
 | 노드 | 구독 | 발행 | 비고 |
 |---|---|---|---|
-| `localization_node` | `/gps`, `/imu`, `/ego_status`, `/sim_rate` | `/gps/fix`, `/imu/ekf`, `/odom/wheel_speed` | GPS/IMU/속도계 전처리 + 시뮬 배속(r) 보정 |
+| `localization_node` | `/gps`, `/imu`, `/ego_status` | `/gps/fix`, `/imu/ekf`, `/odom/wheel_speed` | GPS/IMU/속도계 전처리 |
 | `navsat_transform_node`, `ekf_localization_node` | 위 전처리 결과 | `/odom`, `/odometry/gps` | robot_localization 표준 노드 |
-| `sim_rate_estimator` | `/imu`, `/ego_status`, `/odometry/gps` | `/sim_rate` | MORAI 시뮬 배속(r) 추정 |
 | `lidar_node.py` | `/lidar/points`, `/imu` | `/lidar/clusters` | DBSCAN 클러스터링 + L-shape OBB |
 | `camera_detection_node.py` | `/camera1/image_jpeg/compressed` | `/camera1/detections` | YOLO 2D 탐지 |
 | `object_fusion_node.py` | 위 둘 | `/perception/recognized_objects` | 라이다+카메라 매칭 |

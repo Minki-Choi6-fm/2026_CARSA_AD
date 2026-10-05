@@ -23,8 +23,16 @@ class TrafficLightLimit:
     def __init__(self):
         self.lock = threading.RLock()
         path_csv = rospy.get_param('~waypoint_csv', global_path_csv(__file__))
+        # 전역경로 CSV 는 헤더가 없는 파일(path_smooth_closed.csv: x,y,z,yaw,...)과 있는 파일(x,y,z,yaw)이
+        # 둘 다 있다. DictReader 로 'x','y' 키를 가정하면 헤더 없는 파일에서 KeyError 로 노드가 죽고,
+        # 신호 노드가 없으면 정지 유지 로직이 차를 세운 채 둔다. 숫자 두 열(x,y)로 읽고 헤더/빈 줄은 건너뛴다.
+        self.path = []
         with open(path_csv) as stream:
-            self.path = [Point(float(r['x']), float(r['y'])) for r in csv.DictReader(stream)]
+            for row in csv.reader(stream):
+                try:
+                    self.path.append(Point(float(row[0]), float(row[1])))
+                except (ValueError, IndexError):
+                    continue
         if len(self.path) < 2:
             raise ValueError('Need at least two route points')
         self.cum = [0.0]

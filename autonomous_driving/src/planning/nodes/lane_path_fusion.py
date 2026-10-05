@@ -33,14 +33,18 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import rospy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import Point as GPoint, PoseStamped
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int32
+from visualization_msgs.msg import Marker, MarkerArray
 from morai_msgs.msg import LaneLineArray, LaneLine
 
-from lib.lane_fusion import select_mode, build_corrected_path
+from lib.lane_display_smooth import LineSmoother
+from lib.lane_fusion import select_mode, build_corrected_path, base_link_to_map, eval_poly
+from lib.lane_select import (LaneProfileTable, SelectParams, WidthEstimator, current_lane,
+                             lane_offset_for_path, pick_boundaries)
 from lib.path_manager import PathManager
-from lib.pkg_paths import global_path_csv
+from lib.pkg_paths import global_path_csv, package_root
 from lib.point import Point
 from lib.vehicle_state import VehicleState
 
@@ -56,6 +60,12 @@ LOCAL_PATH_SIZE = 140      # PathManager 생성자용 (path_tracker.py와 동일
 
 def _yaw_from_quat(q):
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+class _DispLine(object):
+    """표시용 선 (평활화한 계수/범위). _line_marker 가 .coeff/.x_min/.x_max 만 쓴다."""
+    def __init__(self, coeff, x_min, x_max):
+        self.coeff, self.x_min, self.x_max = coeff, x_min, x_max
 
 
 class LanePathFusion(object):
@@ -78,6 +88,33 @@ class LanePathFusion(object):
         self.odom_timeout = rospy.get_param('~odom_timeout', ODOM_TIMEOUT)
         self.min_gap = rospy.get_param('~stitch_min_gap', 1.0)
         self.near_extrapolate_m = rospy.get_param('~near_extrapolate_m', 5.0)
+        # 차선 중앙 구간과 전역경로를 이을 때 어긋남을 줄여가는 길이[m]. 0 이면 예전처럼 그냥 이음.
+        self.seam_blend_m = rospy.get_param('~seam_blend_m', 30.0)
+
+        # 2026-10-01: /lane_lines_all(검출 선 전부)에서 "기준경로 양옆" 선만 골라 쓴다.
+        # False 면 예전처럼 /lane_lines 의 (자차에 가장 가까운) 좌/우 1개씩.
+        self.use_all_lines = rospy.get_param('~use_all_lines', True)
+        self.sel = SelectParams()
+        self.sel.lane_width = rospy.get_param('~lane_width', self.sel.lane_width)
+        self.sel.tol = rospy.get_param('~lane_tol', self.sel.tol)
+        # ~lane_width 는 처음 값(측정이 쌓이기 전)일 뿐이다. 두 선이 다 보이면 실제 폭을 따라간다.
+        self.width_est = WidthEstimator(default=self.sel.lane_width)
+        # 고속도로 차로별 측량 중앙선. 없으면(파일 없음) 기준경로 = 전역경로.
+        self.profile = LaneProfileTable()
+        profile_csv = rospy.get_param(
+            '~lane_profile', os.path.join(package_root(__file__), 'map', 'lane_profile.csv'))
+        if self.profile.load(profile_csv):
+            rospy.loginfo('[lane_path_fusion] lane_profile: %s', profile_csv)
+        else:
+            rospy.logwarn('[lane_path_fusion] lane_profile 없음(%s) - 기준경로는 전역경로', profile_csv)
+        # lattice 와 같은 s 기준(lane_table 누적거리)으로 지금 차로를 알아낸다.
+        self._load_lane_table()
+        self.prev_lane = None
+        self.all_lines = []
+        self.disp_all = LineSmoother()
+        self.disp_chosen = LineSmoother(alpha=0.35)
+        self.target_lane = 0
+        self.target_stamp = None
 
         self.s_ego = None
         self.ego_x = self.ego_y = self.ego_yaw = 0.0
@@ -88,10 +125,16 @@ class LanePathFusion(object):
         self.left_line = None
         self.right_line = None
         self.lane_stamp = None
+        self.lane_all_stamp = None
 
         self.pub = rospy.Publisher('/local_path_corrected', Path, queue_size=1)
+        # RViz: 검출된 선 전부(보라) / 채택한 경계(청록, 가정한 선은 자홍) / 기준경로(흰색) / 상태 글자
+        # (노랑/주황/초록/빨강/회색은 다른 표시(객체, lattice 후보)가 이미 써서 피했다)
+        self.marker_pub = rospy.Publisher('/lane_fusion/markers', MarkerArray, queue_size=1)
         rospy.Subscriber('/odom', Odometry, self.odom_cb, queue_size=1)
         rospy.Subscriber('/lane_lines', LaneLineArray, self.lane_cb, queue_size=1)
+        rospy.Subscriber('/lane_lines_all', LaneLineArray, self.lane_all_cb, queue_size=1)
+        rospy.Subscriber('/lane_merge/target_lane', Int32, self.target_lane_cb, queue_size=1)
         rospy.Subscriber('/localization/gps_shadow', Bool, self.shadow_cb, queue_size=1)
         rospy.Subscriber('/local_path', Path, self.local_path_cb, queue_size=1)
 
@@ -107,6 +150,79 @@ class LanePathFusion(object):
             for row in reader:
                 points.append(Point(float(row[0]), float(row[1])))
         return points
+
+    def _load_lane_table(self):
+        self.lt_xy = []
+        self.lt_cum = []
+        path = os.path.join(package_root(__file__), 'map', 'lane_table.csv')
+        try:
+            with open(path) as f:
+                rows = list(csv.DictReader(f))
+            self.lt_xy = [(float(r['x']), float(r['y'])) for r in rows]
+            self.lt_cum = [0.0]
+            for i in range(1, len(self.lt_xy)):
+                self.lt_cum.append(self.lt_cum[-1] + math.hypot(
+                    self.lt_xy[i][0] - self.lt_xy[i - 1][0], self.lt_xy[i][1] - self.lt_xy[i - 1][1]))
+        except (IOError, OSError, KeyError, ValueError):
+            rospy.logwarn('[lane_path_fusion] lane_table 없음 - 고속도로 차로 기준 비활성')
+            self.lt_xy = []
+
+    def _s_and_d(self, x, y):
+        """lane_table 기준 (s, d[좌+]) 또는 None (전역경로에서 20m 넘게 떨어짐)."""
+        if not self.lt_xy:
+            return None
+        best, bd = 0, 1e18
+        for i, (px, py) in enumerate(self.lt_xy):
+            d2 = (px - x) ** 2 + (py - y) ** 2
+            if d2 < bd:
+                bd, best = d2, i
+        if bd > 400.0:
+            return None
+        a, b = max(0, best - 1), min(len(self.lt_xy) - 1, best + 1)
+        tx, ty = self.lt_xy[b][0] - self.lt_xy[a][0], self.lt_xy[b][1] - self.lt_xy[a][1]
+        tl = math.hypot(tx, ty) or 1.0
+        dx, dy = x - self.lt_xy[best][0], y - self.lt_xy[best][1]
+        return self.lt_cum[best], (tx / tl) * dy - (ty / tl) * dx
+
+    def _reference_path(self, local_points):
+        """기준경로 = 전역경로(local_path) + 지금 차로의 측량 중앙 오프셋(고속도로 안).
+        차로를 못 정하면 전역경로 그대로. 반환 (점들, 차로 또는 None)."""
+        sd = self._s_and_d(self.ego_x, self.ego_y)
+        if sd is None or not self.profile.curves:
+            self.prev_lane = None
+            return list(local_points), None
+        s_ego, d_ego = sd
+        lane = current_lane(self.profile, s_ego, d_ego, self.prev_lane)
+        self.prev_lane = lane
+        if lane is None:
+            return list(local_points), None
+        # 옆 차로로 넘어가는 중이면 그 옆 차로를 기준으로 삼는다(lattice 가 /lane_merge/target_lane 로 알려줌).
+        # 기준이 옆 차로 중앙이 되면 차선 선택이 그 차로의 양옆 선 - "내 차로의 왼쪽 선이 새 차로의
+        # 오른쪽 선" - 을 골라서 차선을 가운데 낀 채 가지 않고 새 차로 중앙으로 간다.
+        now = rospy.Time.now()
+        if (self.target_stamp is not None and (now - self.target_stamp).to_sec() <= 0.5
+                and self.target_lane in (1, 2, 3, 4) and abs(self.target_lane - lane) == 1
+                and self.profile.has(self.target_lane, s_ego)):
+            lane = self.target_lane
+        ref = []
+        s = s_ego
+        for i, (x, y) in enumerate(local_points):
+            if i > 0:
+                s += math.hypot(x - local_points[i - 1][0], y - local_points[i - 1][1])
+            a, b = max(0, i - 1), min(len(local_points) - 1, i + 1)
+            tx, ty = local_points[b][0] - local_points[a][0], local_points[b][1] - local_points[a][1]
+            tl = math.hypot(tx, ty) or 1.0
+            off = lane_offset_for_path(self.profile, lane, s)
+            ref.append((x - ty / tl * off, y + tx / tl * off))   # 왼쪽 법선 = (-ty, tx)
+        return ref, lane
+
+    def _map_to_base_link(self, pts):
+        c, sn = math.cos(self.ego_yaw), math.sin(self.ego_yaw)
+        out = []
+        for x, y in pts:
+            dx, dy = x - self.ego_x, y - self.ego_y
+            out.append((c * dx + sn * dy, -sn * dx + c * dy))
+        return out
 
     # ── 콜백 ──────────────────────────────────────────────────────────
     def odom_cb(self, msg):
@@ -136,6 +252,14 @@ class LanePathFusion(object):
         self.right_line = right
         self.lane_stamp = rospy.Time.now()
 
+    def target_lane_cb(self, msg):
+        self.target_lane = msg.data
+        self.target_stamp = rospy.Time.now()
+
+    def lane_all_cb(self, msg):
+        self.all_lines = list(msg.lines)
+        self.lane_all_stamp = rospy.Time.now()
+
     def shadow_cb(self, msg):
         self.gps_shadow = msg.data
 
@@ -155,19 +279,74 @@ class LanePathFusion(object):
 
         mode = select_mode(self.gps_shadow, self.s_ego, self.disable_zones)
 
+        ref_points, lane = self._reference_path(local_points)
+
         left = right = None
-        if self._fresh(self.lane_stamp, self.lane_timeout, now):
+        info = {}
+        if self.use_all_lines:
+            if self._fresh(self.lane_all_stamp, self.lane_timeout, now):
+                ref_bl = self._map_to_base_link(ref_points)
+                self.sel.lane_width = self.width_est.value
+                left, right, info = pick_boundaries(self.all_lines, ref_bl, self.sel)
+                self.width_est.update(info.get('width'))
+        elif self._fresh(self.lane_stamp, self.lane_timeout, now):
             left, right = self.left_line, self.right_line
 
+        # 차선을 못 쓰면 기준경로로 폴백한다 (고속도로 안이면 지금 차로의 측량 중앙선,
+        # 그 밖이면 전역경로 그대로).
         result = build_corrected_path(
-            mode, local_points, left, right, self.ego_x, self.ego_y, self.ego_yaw,
-            min_gap=self.min_gap, near_extrapolate_m=self.near_extrapolate_m)
+            mode, ref_points, left, right, self.ego_x, self.ego_y, self.ego_yaw,
+            min_gap=self.min_gap, near_extrapolate_m=self.near_extrapolate_m,
+            blend_m=self.seam_blend_m)
 
-        rospy.loginfo_throttle(
-            2.0, '[lane_path_fusion] mode=%s lane=%s points=%d',
-            mode, 'O' if (left and right) else 'x', len(result))
+        status = 'mode=%s lane=%s L=%s R=%s w=%.1f' % (
+            mode, lane, self._tag(left), self._tag(right), self.width_est.value)
+        rospy.loginfo_throttle(2.0, '[lane_path_fusion] %s offsets=%s points=%d',
+                               status, info.get('offsets'), len(result))
+        self._publish_markers(ref_points, left, right, status)
 
         self.pub.publish(self._to_path_msg(result))
+
+    @staticmethod
+    def _tag(line):
+        if line is None:
+            return 'x'
+        return 'assumed' if getattr(line, 'synthesized', False) else 'O'
+
+    def _line_marker(self, mid, ns, line, rgba, width):
+        m = Marker()
+        m.header.frame_id = 'map'
+        m.header.stamp = rospy.Time(0)
+        m.ns, m.id, m.type, m.action = ns, mid, Marker.LINE_STRIP, Marker.ADD
+        m.scale.x = width
+        m.color.r, m.color.g, m.color.b, m.color.a = rgba
+        m.pose.orientation.w = 1.0
+        m.lifetime = rospy.Duration(0.5)
+        x = max(0.0, line.x_min)
+        xs = []
+        while x <= line.x_max + 1e-9:
+            xs.append(x)
+            x += 2.0
+        pts_bl = [(x, eval_poly(line.coeff, x)) for x in xs]
+        for mx, my in base_link_to_map(pts_bl, self.ego_x, self.ego_y, self.ego_yaw):
+            m.points.append(GPoint(mx, my, 0.1))
+        return m
+
+    def _publish_markers(self, ref_points, left, right, status):
+        arr = MarkerArray()
+        # 표시 전용 평활화: 차가 피치/롤을 타면 선이 늘었다 줄었다 흔들려 보이므로
+        # 계수/범위를 시간 평균해서 그린다(제어에 쓰는 값은 건드리지 않는다).
+        now = rospy.get_time()
+        sm_all = self.disp_all.update(self.all_lines, now)
+        for i, (c, x0, x1) in enumerate(sm_all):
+            arr.markers.append(self._line_marker(i, 'all', _DispLine(c, x0, x1),
+                                                 (0.6, 0.4, 1.0, 0.7), 0.08))
+        chosen = [(mid, ln) for mid, ln in ((0, left), (1, right)) if ln is not None]
+        sm_ch = self.disp_chosen.update([ln for _, ln in chosen], now)
+        for (mid, ln), (c, x0, x1) in zip(chosen, sm_ch):
+            col = (1.0, 0.0, 1.0, 1.0) if getattr(ln, 'synthesized', False) else (0.0, 1.0, 1.0, 1.0)
+            arr.markers.append(self._line_marker(mid, 'chosen', _DispLine(c, x0, x1), col, 0.18))
+        self.marker_pub.publish(arr)
 
     def _to_path_msg(self, points):
         # path_tracker.py::_to_path_msg와 동일 포맷(map 프레임, position만 채움,

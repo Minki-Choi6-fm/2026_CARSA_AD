@@ -19,9 +19,11 @@ frequency: 40           # !!! CONFIRM 2026-08-08 실측 기반 조정 !!! 30->40
                         # 안정적으로 돌게 함.
 sensor_timeout: 0.2
 two_d_mode: true
-publish_tf: true           # navsat_transform_node가 GPS 안테나 오프셋 제거 함수
-                           # (getRobotOriginWorldPose) 내부에서 world_frame->base_link
-                           # tf를 찾아야 하는데, 이걸 발행해주는 게 바로 이 옵션임.
+publish_tf: false          # 2026-10-04: false. odom->base_link tf 는 localization_node(OdomBlender)가 최종 /odom 위치로
+                           # 낸다. (예전엔 이 옵션이 true 여야 navsat_transform_node 가 GPS 안테나 오프셋 제거 함수
+                           # (getRobotOriginWorldPose)에서 world_frame->base_link tf 를 찾을 수 있었다 - 지금은 OdomBlender 가
+                           # 시작 때 EKF 자세로, 이후엔 /odom 으로 같은 tf 를 낸다. EKF 와 둘이 내면 부모가 같은 프레임이
+                           # 두 번 갱신돼 튀므로 반드시 하나만 낼 것.)
 publish_acceleration: false
 
 # !!! CONFIRM 2026-09-02 추가 !!! udp_bridge가 GPS 타임스탬프를 "도착시각"이 아니라

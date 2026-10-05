@@ -8,6 +8,8 @@ from visualization_msgs.msg import Marker, MarkerArray
 from sklearn.cluster import DBSCAN
 from morai_msgs.msg import LidarCluster, LidarClusterArray
 
+import cluster_geometry
+
 # ---- ROI crop (라이다 좌표계 기준, m) ----
 # x=전방, y=좌측(+)/우측(-), z=위 (REP-103 오른손좌표계 표준, udp_bridge.py에서 2026-08-05
 # 이후 x,y스왑+y부호반전으로 이 관례 확정)
@@ -40,7 +42,7 @@ GROUND_MARGIN_M = 0.15  # 노이즈/미세 굴곡 여유
 GROUND_Z_THRESH = -LIDAR_HEIGHT_M + GROUND_MARGIN_M
 
 # ---- DBSCAN 클러스터링 ----
-DBSCAN_EPS_M = 0.5
+DBSCAN_EPS_M = 0.8
 DBSCAN_MIN_SAMPLES = 5
 
 # ---- 클러스터 후처리 필터 ----
@@ -48,16 +50,27 @@ DBSCAN_MIN_SAMPLES = 5
 # 사람/차량/신호등 기둥 등 실제 관심 물체는 이보다 훨씬 큼.
 MIN_CLUSTER_HEIGHT_M = 0.3
 
-# ---- OBB 방향(yaw) 추정: L-shape fitting ----
-# PCA는 물체 모서리(두 면이 섞인 L자 형태)가 찍히면 점이 더 많은 면 쪽으로 주축이 쏠려
-# yaw가 틀어짐(상대 차량이 직진 중인데 이쪽으로 튼 것처럼 보일 수 있음) - 그래서 각도를
-# 탐색해서 점들이 사각형 변에 제일 가깝게 붙는 각도를 찾는 "closeness criterion"
-# (Zhang et al. 2017)으로 교체. 사각형은 90도 대칭이라 0~90도만 탐색하면 충분.
-# area-minimization 기준도 먼저 시도했으나, 옆면(김)/앞면(짧음) 길이차가 큰 L자에서
-# 합성 데이터 30케이스 검증 결과 평균오차 24.9도로 PCA(12.97도)보다도 부정확해서 폐기 -
-# closeness 기준은 같은 검증에서 평균오차 0.34도 (2026-08-06).
-LSHAPE_ANGLE_STEP_DEG = 1.0
-LSHAPE_CLOSENESS_EPS_M = 0.05  # 거리 0 나눗셈 방지 + 노이즈 바닥 클립
+# OBB 방향(yaw) 추정(L-shape fitting)은 cluster_geometry.py로 분리됨 - object_fusion_node.py도
+# 같은 알고리즘을 재사용하기 때문(2026-09-24).
+
+# ---- 긴 클러스터 곡률 기반 분할 ----
+# 커브 구간 가드레일처럼 길게 이어진 구조물은 물리적으로 계속 연결되어 있어서 DBSCAN이
+# 전체를 하나의 클러스터로 묶어버림. 그 위에 OBB(사각형) 하나를 맞추면 휘어진 정도만큼
+# 폭이 실제보다 부풀려진 박스가 나와서 주행경로를 불필요하게 막는 문제가 실측 확인됨
+# (2026-09-24). 무조건 일정 길이로 자르지 않고, Ramer-Douglas-Peucker 방식으로 "양 끝을
+# 잇는 직선에서 가장 멀리 벗어난 점"을 찾아 그 벗어난 정도(≈곡률)가 기준을 넘을 때만
+# 재귀적으로 분할 - 곧은 구조물(똑바른 가드레일, 벽, 큰 차량 등)은 안 쪼개지고 그대로 유지됨.
+CURVATURE_SPLIT_MIN_LENGTH_M = 3.0   # 이보다 짧은 클러스터는 분할 검토 대상에서 제외(작은 물체 보호)
+CURVATURE_SPLIT_SAGITTA_M = 0.6      # 양끝 직선 대비 벗어난 거리가 이보다 크면 그 점에서 분할
+                                      # (2026-09-24: 0.3 -> 0.6 - 너무 민감해서 완화했다가, 5.0/1.0까지
+                                      # 널널하게 갔더니 이번엔 너무 안 쪼개져서 3.0/0.6으로 원복)
+
+# 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난 점"으로
+# 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - 분할 여부를 정하기 전에,
+# 기존 L-shape fitting으로 사각형 하나가 이 클러스터를 얼마나 잘 설명하는지부터 확인해서
+# 게이트로 씀. 위 SAGITTA_M(양끝 직선 기준)이랑은 측정 기준 자체가 달라 스케일이 다름 -
+# 실측: 차 모서리 최대편차 0.084m, 커브 가드레일 최대편차 0.330m로 명확히 구분됨.
+CURVATURE_SPLIT_RECT_RESIDUAL_M = 0.2  # 이 이하면 사각형으로 이미 잘 설명됨(=차 등 강체) -> 분할 안 함
 
 
 class LidarNode:
@@ -134,12 +147,14 @@ class LidarNode:
         for label in set(labels):
             if label == -1:
                 continue  # noise
-            cluster_points = obstacle_points[labels == label]
-            cluster = self._describe_cluster(cluster_points)
-            if cluster['height'] < self.min_cluster_height:
-                continue  # 연석 등 낮은 턱 걸러냄
-            clusters.append(cluster)
-            kept_points.append(cluster_points)
+            raw_cluster_points = obstacle_points[labels == label]
+            for cluster_points in self._split_curved_cluster(raw_cluster_points, self.dbscan_min_samples):
+                cluster = cluster_geometry.describe_cluster(cluster_points)
+                if cluster['height'] < self.min_cluster_height:
+                    continue  # 연석 등 낮은 턱 걸러냄
+                cluster['points'] = cluster_points  # object_fusion_node 정밀 병합용 원본 포인트
+                clusters.append(cluster)
+                kept_points.append(cluster_points)
 
         filtered_cloud = np.concatenate(kept_points, axis=0) if kept_points else obstacle_points[:0]
         self.filtered_pub.publish(pc2.create_cloud_xyz32(cloud_msg.header, filtered_cloud))
@@ -196,70 +211,69 @@ class LidarNode:
         return box
 
     @staticmethod
-    def _fit_rectangle_angle(centered):
-        """L-shape fitting (closeness criterion): 0~90도를 탐색해서, 각 점을 그 각도의
-        사각형 두 변 중 가까운 쪽까지의 거리 합(의 역수)이 최대가 되는(=점들이 변에 제일
-        바짝 붙는) 각도를 찾음. PCA와 달리 모서리(L자) 뷰에서도 물체의 실제 변 방향에
-        안정적으로 맞춰짐."""
-        angles = np.arange(0.0, 90.0, LSHAPE_ANGLE_STEP_DEG) * np.pi / 180.0
-        cos_a, sin_a = np.cos(angles), np.sin(angles)
-        p1 = centered[:, 0:1] * cos_a + centered[:, 1:2] * sin_a    # (N, A)
-        p2 = -centered[:, 0:1] * sin_a + centered[:, 1:2] * cos_a   # (N, A)
-        d1 = np.minimum(p1.max(axis=0, keepdims=True) - p1, p1 - p1.min(axis=0, keepdims=True))
-        d2 = np.minimum(p2.max(axis=0, keepdims=True) - p2, p2 - p2.min(axis=0, keepdims=True))
-        d = np.maximum(np.minimum(d1, d2), LSHAPE_CLOSENESS_EPS_M)
-        score = (1.0 / d).sum(axis=0)
-        return angles[np.argmax(score)]
+    def _rdp_split_ranges(points_xy, min_samples):
+        """주축 방향으로 정렬된 (N,2) 배열을 받아, RDP 방식으로 (start, end) 인덱스
+        슬라이스 목록으로 분할. 양 끝을 잇는 직선에서 가장 멀리 벗어난 점의 거리가
+        CURVATURE_SPLIT_SAGITTA_M을 넘으면 그 점에서 재귀적으로 둘로 나눔 - 안 넘으면
+        (직선에 가까우면) 분할 없이 통째로 반환."""
+        n = points_xy.shape[0]
+        if n < 2 * min_samples:
+            return [(0, n)]
+
+        p0, p1 = points_xy[0], points_xy[-1]
+        edge = p1 - p0
+        edge_len = np.linalg.norm(edge)
+        if edge_len < 1e-6:
+            return [(0, n)]
+
+        to_points = points_xy - p0
+        cross = to_points[:, 0] * edge[1] - to_points[:, 1] * edge[0]
+        dist = np.abs(cross) / edge_len
+
+        idx_max = int(np.argmax(dist))
+        # 2026-09-24: 분할 지점 한쪽이 min_samples보다 작아지면(사이드미러/안테나 등 돌출
+        # 노이즈 점 한두 개가 우연히 최대편차로 뽑힌 경우) 실측으로 1~2점짜리 쓰레기
+        # 클러스터가 따로 생기는 문제 확인 - 양쪽 다 최소 점 개수 이상일 때만 분할.
+        if (dist[idx_max] <= CURVATURE_SPLIT_SAGITTA_M or idx_max in (0, n - 1)
+                or idx_max + 1 < min_samples or n - idx_max < min_samples):
+            return [(0, n)]
+
+        left = LidarNode._rdp_split_ranges(points_xy[:idx_max + 1], min_samples)
+        right = [(s + idx_max, e + idx_max)
+                 for s, e in LidarNode._rdp_split_ranges(points_xy[idx_max:], min_samples)]
+        return left + right
 
     @staticmethod
-    def _describe_cluster(cluster_points):
-        """x/y 평면에서 L-shape fitting으로 주축을 찾아 OBB(회전된 박스)를 구성. z는 방향
-        계산에 안 쓰고 높이(두께)로만 사용 - 관심사는 수평 거리/크기지 z값 자체가 아니기 때문."""
+    def _split_curved_cluster(cluster_points, min_samples):
+        """길고 휘어진 클러스터(커브 구간 가드레일 등)를 곡률 기준으로 여러 조각으로
+        나눔. 짧은 클러스터, 이미 사각형 하나로 잘 설명되는 클러스터(차 모서리 등)는
+        그대로 1개짜리 리스트로 반환됨."""
         xy = cluster_points[:, :2]
-        z = cluster_points[:, 2]
+        extent = float(np.ptp(xy, axis=0).max())
+        if extent < CURVATURE_SPLIT_MIN_LENGTH_M:
+            return [cluster_points]
 
-        xy_centroid = xy.mean(axis=0)
-        centered = xy - xy_centroid
+        # 2026-09-24: 차가 모서리(L자)로 찍히면 그 꺾이는 지점이 "직선에서 크게 벗어난
+        # 점"으로 오인되어 커브와 똑같이 분할 대상이 되는 회귀 실측 확인 - L-shape
+        # fitting(기존 알고리즘)으로 이 클러스터가 사각형 하나에 이미 잘 들어맞으면
+        # (차 모서리처럼 두 곧은 변으로 설명 가능하면) 곡률 분할 자체를 건너뜀.
+        if cluster_geometry.rectangle_fit_max_deviation(xy) <= CURVATURE_SPLIT_RECT_RESIDUAL_M:
+            return [cluster_points]
 
-        if cluster_points.shape[0] >= 2 and not np.allclose(centered, 0):
-            theta = LidarNode._fit_rectangle_angle(centered)
-            axis1 = np.array([np.cos(theta), np.sin(theta)], dtype=np.float32)
-            axis2 = np.array([-np.sin(theta), np.cos(theta)], dtype=np.float32)
-            proj1, proj2 = centered @ axis1, centered @ axis2
-            extent1 = proj1.max() - proj1.min()
-            extent2 = proj2.max() - proj2.min()
-            major_axis, minor_axis = (axis1, axis2) if extent1 >= extent2 else (axis2, axis1)
-        else:
-            major_axis = np.array([1.0, 0.0])
-            minor_axis = np.array([0.0, 1.0])
+        centroid = xy.mean(axis=0)
+        centered = xy - centroid
+        cov = np.cov(centered.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        major_axis = eigvecs[:, np.argmax(eigvals)]
 
-        proj_major = centered @ major_axis
-        proj_minor = centered @ minor_axis
-        major_min, major_max = proj_major.min(), proj_major.max()
-        minor_min, minor_max = proj_minor.min(), proj_minor.max()
-        length = float(major_max - major_min)
-        width = float(minor_max - minor_min)
+        order = np.argsort(centered @ major_axis)
+        sorted_points = cluster_points[order]
+        sorted_xy = xy[order]
 
-        # 점들의 단순 평균이 아니라, 회전된 박스의 실제 중심으로 보정
-        center_offset = (major_min + major_max) / 2.0 * major_axis + (minor_min + minor_max) / 2.0 * minor_axis
-        center_xy = xy_centroid + center_offset
-        yaw = float(np.arctan2(major_axis[1], major_axis[0]))
-
-        z_min, z_max = float(z.min()), float(z.max())
-        height = z_max - z_min
-        center_z = (z_min + z_max) / 2.0
-
-        distance = float(np.linalg.norm(center_xy))
-
-        return {
-            'center': np.array([center_xy[0], center_xy[1], center_z]),
-            'length': length,   # 주축 방향 크기
-            'width': width,     # 부축 방향 크기
-            'height': height,
-            'yaw': yaw,         # 주축이 x축(라이다 전방축)과 이루는 각 [rad]
-            'distance': distance,
-            'num_points': cluster_points.shape[0],
-        }
+        ranges = LidarNode._rdp_split_ranges(sorted_xy, min_samples)
+        if len(ranges) <= 1:
+            return [cluster_points]
+        return [sorted_points[s:e] for s, e in ranges]
 
     def _publish_markers(self, header, clusters):
         markers = MarkerArray()
@@ -316,6 +330,7 @@ class LidarNode:
         msg.yaw = cluster['yaw']
         msg.distance = cluster['distance']
         msg.num_points = cluster['num_points']
+        msg.points_flat = cluster['points'].reshape(-1).astype(np.float32).tolist()
         return msg
 
     def _publish_clusters(self, header, clusters):

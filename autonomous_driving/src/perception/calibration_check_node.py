@@ -55,8 +55,11 @@ class CalibrationCheckNode:
         if frame is None:
             return
 
-        self._draw_camera_boxes(frame)
+        # 2026-09-24: 캘리브레이션/트래킹 정확도가 좋아지면서 두 박스가 거의 겹쳐서,
+        # 나중에 그려지는 쪽 테두리가 먼저 그려진 쪽을 덮어버리는 문제 실측 확인 -
+        # 카메라 박스(원본 확인용)를 항상 위에서 볼 수 있게 트래킹 박스보다 나중에 그림.
         self._draw_tracked_boxes(frame)
+        self._draw_camera_boxes(frame)
 
         ok, encoded = cv2.imencode('.jpg', frame)
         if not ok:
@@ -70,7 +73,7 @@ class CalibrationCheckNode:
     def _draw_camera_boxes(self, frame):
         for det in self.latest_detections:
             cv2.rectangle(frame, (det.bbox_x1, det.bbox_y1), (det.bbox_x2, det.bbox_y2), CAMERA_COLOR, 2)
-            label = "cam: {} {:.2f}".format(det.class_name, det.confidence)
+            label = "cam #{}: {} {:.2f}".format(det.track_id, det.class_name, det.confidence)
             cv2.putText(frame, label, (det.bbox_x1, max(det.bbox_y1 - 8, 0)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, CAMERA_COLOR, 2)
 

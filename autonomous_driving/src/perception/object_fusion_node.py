@@ -11,6 +11,7 @@ from morai_msgs.msg import (
 )
 
 import calibration
+import cluster_geometry
 
 CLUSTERS_TOPIC = '/lidar/clusters'
 DETECTIONS_TOPIC = '/camera1/detections'
@@ -57,10 +58,15 @@ class ObjectFusionNode:
         # 2026-08-21: 서로 다른 클러스터 여러 개가 같은 YOLO 박스 안에 투영되면 전부
         # 같은 클래스로 분류돼버림(예: 근접 시 DBSCAN이 범퍼/차체를 쪼갠 조각들이 전부
         # 같은 차의 YOLO 박스 안에 들어감) - 트래킹까지 들어가서 같은 차가 ID 두 개로
-        # 갈라지거나 계속 ID가 바뀌는 원인으로 실측 확인됨. 같은 detection에 여러 클러스터가
-        # 매칭되면 포인트 수 제일 많은 것(진짜 본체일 가능성 제일 큼)만 인정하고 나머지는
-        # unknown/정적장애물로 되돌림 - 정적장애물은 어차피 tracking_node.py 대상이 아니라
-        # 트래킹 부작용이 없음.
+        # 갈라지거나 계속 ID가 바뀌는 원인으로 실측 확인됨.
+        # 2026-09-24: 처음엔 포인트 수 제일 많은 클러스터("승자")만 남기고 나머지는 버렸는데,
+        # 그러면 승자 혼자 놓치는 부분(범퍼/사이드미러 등)만큼 박스가 실제보다 작게 나옴.
+        # 같은 카메라 박스(=같은 track_id, 카메라가 이미 확인해준 정체성)에 매칭됐다는 건
+        # 임의의 거리 추측이 아니라 검증된 사실이라 안전하게 합칠 수 있음 - 그래서 승자를
+        # 버리는 대신, 그룹 내 모든 클러스터의 원본 포인트를 합쳐서 L-shape fitting을 다시
+        # 돌려 정확한 통합 박스 하나를 만들고, 그 결과를 승자 객체에 반영함. 트래킹은 여전히
+        # ID당 객체 하나만 받는 구조(tracking_node.py)라 승자 하나만 유효 객체로 유지하고
+        # 나머지는 그대로 unknown/정적장애물로 되돌림(중복 트랙 방지, 부작용 없음).
         groups = {}
         for i, di in enumerate(matched_det_idx):
             if di is not None:
@@ -68,6 +74,16 @@ class ObjectFusionNode:
         for di, indices in groups.items():
             if len(indices) > 1:
                 winner = max(indices, key=lambda i: objs[i].num_points)
+                merged_points = np.concatenate(
+                    [np.array(cluster_msg.clusters[i].points_flat, dtype=np.float32).reshape(-1, 3)
+                     for i in indices], axis=0)
+                merged = cluster_geometry.describe_cluster(merged_points)
+                objs[winner].center = Point(x=float(merged['center'][0]), y=float(merged['center'][1]),
+                                             z=float(merged['center'][2]))
+                objs[winner].size = Vector3(x=merged['length'], y=merged['width'], z=merged['height'])
+                objs[winner].yaw = merged['yaw']
+                objs[winner].distance = merged['distance']
+                objs[winner].num_points = merged['num_points']
                 for i in indices:
                     if i != winner:
                         objs[i].class_name = UNKNOWN_CLASS

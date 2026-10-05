@@ -23,7 +23,9 @@ light_index_locator.py가 좌표 기반으로 자동 설정해주므로, 이제 
 'rosparam set /light_index N' 안 해도 됨 (직접 테스트 시에는 여전히 사용 가능).
 
 발행:
-  /traffic_light_decision  (std_msgs/String) - "STOP" / "GO_STRAIGHT" / "TURN_LEFT" / "WAIT"
+  /traffic_light_decision  (std_msgs/String) - "STOP" / "GO_STRAIGHT" / "TURN_LEFT" / "WAIT" / "NONE"
+  ("NONE" = 색이 하나도 안 잡힘. 신호등이 없는 것처럼 무시한다 - lib/traffic_light_limit.py
+   의 GO_DECISIONS 에 포함되어 있어 속도 제한이 걸리지 않는다.)
 """
 import rospy
 from std_msgs.msg import String
@@ -57,6 +59,11 @@ class TrafficLightDecision:
 
     @staticmethod
     def _decide(light_index, active):
+        # 색이 하나도 안 잡히면(NONE) 신호등 자체가 없는 것처럼 무시한다.
+        # light_index 가 뭐든 상관없이 여기서 먼저 끊는다.
+        if not active:
+            return "NONE"
+
         if light_index in (1, 2):
             return "GO_STRAIGHT" if "GREEN" in active else "STOP"
 

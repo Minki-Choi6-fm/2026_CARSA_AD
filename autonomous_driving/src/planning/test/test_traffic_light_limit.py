@@ -81,8 +81,8 @@ def main():
     # --- 모르는 판정 -----------------------------------------------------------
     ok &= check('모르는 문자열은 안전하게 정지 취급',
                 allowed_speed('WHAT_IS_THIS', 20.0, p) == allowed_speed('STOP', 20.0, p))
-    ok &= check('NONE 도 정지 취급',
-                allowed_speed('NONE', 20.0, p) == allowed_speed('STOP', 20.0, p))
+    ok &= check('NONE(색 인식 안 됨)은 신호등 없는 것처럼 무시 - 제한 없음',
+                allowed_speed('NONE', 20.0, p) == NO_LIMIT)
 
     # --- 정지선이 너무 멀면 아예 관심 밖 ----------------------------------------
     ok &= check('감지 범위 밖이면 제한 없음',
