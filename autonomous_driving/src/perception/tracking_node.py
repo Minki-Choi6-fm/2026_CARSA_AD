@@ -31,7 +31,9 @@ import math
 import numpy as np
 import rospy
 
-from morai_msgs.msg import RecognizedObject, RecognizedObjectArray
+from morai_msgs.msg import (
+    RecognizedObject, RecognizedObjectArray, PedestrianTrack, PedestrianTrackArray,
+)
 
 # ---- 칼만필터 튜닝값 ----
 # ObjectStatus.msg에 acceleration 필드가 있어서(Planning 스펙), 그냥 0으로 안 채우고
@@ -110,6 +112,12 @@ SIZE_YAW_EMA_ALPHA = 0.3  # 0~1, 클수록 최신 값 비중 큼(반응 빠름) 
 # 확 커지거나 작아지는 걸 방지함.
 MAX_SIZE_CHANGE_RATIO_PER_FRAME = 0.15  # 프레임당 크기 변화 상한 (현재 크기의 ±15%)
 
+# 2026-10-06: Planning이 "사람이 인지되면 그 즉시 감속"에 쓸 전용 경량 토픽
+# (/perception/pedestrians, PedestrianTrackArray) - 사람 클래스는 오검출이 거의 없어서
+# RecognizedObject의 박스/yaw 등 불필요한 필드 없이 위치/속도/반경만 추려서 넘김.
+TYPE_PEDESTRIAN = 0
+DEFAULT_PEDESTRIAN_RADIUS_M = 0.4  # L-shape fitting 크기를 못 믿을 때(또는 0일 때) 쓰는 기본 몸통 반경
+
 
 def _clamp_size_change(old, new):
     """new가 old 대비 MAX_SIZE_CHANGE_RATIO_PER_FRAME 이상 벗어나면 그 한도까지만 허용."""
@@ -152,6 +160,7 @@ class Track:
                            INIT_ACCEL_VAR, INIT_ACCEL_VAR])
 
         self.last_time = stamp
+        self.first_seen = stamp  # PedestrianTrack.age 계산용
         self.hits = 1
         self.misses = 0
         self.obj = obj  # 최근 매칭된 원본 객체(class/distance 등 통과용, size/yaw는 아래 스무딩값 사용)
@@ -222,6 +231,7 @@ class TrackingNode:
     def __init__(self):
         self.tracks = {}  # unique_id(카메라 track_id) -> Track
         self.pub = rospy.Publisher('/perception/tracked_objects', RecognizedObjectArray, queue_size=1)
+        self.pedestrian_pub = rospy.Publisher('/perception/pedestrians', PedestrianTrackArray, queue_size=1)
         rospy.Subscriber('/perception/recognized_objects_global', RecognizedObjectArray,
                           self._on_objects, queue_size=1)
 
@@ -261,6 +271,38 @@ class TrackingNode:
         self.tracks = {tid: tr for tid, tr in self.tracks.items() if tr.misses <= MAX_MISSES}
 
         self._publish(msg.header)
+        self._publish_pedestrians(msg.header, stamp)
+
+    def _publish_pedestrians(self, header, stamp):
+        out = PedestrianTrackArray()
+        out.header = header
+        out.header.frame_id = 'odom'
+        for tr in self.tracks.values():
+            if not tr.confirmed or tr.obj.type != TYPE_PEDESTRIAN:
+                continue
+            has_lidar = tr.obj.num_points > 0
+            has_camera = tr.obj.confidence > 0.0
+            if has_lidar and has_camera:
+                source = PedestrianTrack.SOURCE_FUSED
+            elif has_camera:
+                source = PedestrianTrack.SOURCE_CAMERA
+            else:
+                source = PedestrianTrack.SOURCE_LIDAR
+
+            radius = max(tr.size_x, tr.size_y) / 2.0
+            if radius <= 0.0:
+                radius = DEFAULT_PEDESTRIAN_RADIUS_M
+
+            pt = PedestrianTrack()
+            pt.id = tr.id
+            pt.x, pt.y = tr.x[0], tr.x[1]
+            pt.vx, pt.vy = tr.x[2], tr.x[3]
+            pt.radius = radius
+            pt.confidence = tr.obj.confidence
+            pt.source = source
+            pt.age = stamp - tr.first_seen
+            out.pedestrians.append(pt)
+        self.pedestrian_pub.publish(out)
 
     def _publish(self, header):
         out = RecognizedObjectArray()

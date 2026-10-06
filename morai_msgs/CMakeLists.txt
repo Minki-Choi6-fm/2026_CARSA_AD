@@ -110,6 +110,8 @@ find_package(catkin REQUIRED COMPONENTS
    LidarClusterArray.msg    # lidar_node -> 카메라 융합 노드 인터페이스
    RecognizedObject.msg     # object_fusion_node 최종 결과 하나 (라이다+카메라 매칭)
    RecognizedObjectArray.msg
+   PedestrianTrack.msg      # tracking_node -> Planning 전용 경량 보행자 트랙 하나 (2026-10-06)
+   PedestrianTrackArray.msg
    # ---- 차선인지 파이프라인 (yeonsoo 브랜치에서 이식) ----
    # 원래 autonomous_driving/msg/ 에 있었다. 위와 같은 이유로 여기로 옮겨서 추가.
    LanePixels.msg           # lane_binarize -> lane_lines_publisher 픽셀 좌표 인터페이스
