@@ -34,9 +34,29 @@ class ConflictParams(object):
         self.a_brake = 3.0          # [m/s^2] 감속 가정 (이보다 급한 감속이 필요하면 불가능으로 본다)
         self.v_cap = 16.7           # [m/s] 속도 후보 상한
         self.v_step = 1.5           # [m/s] 속도 후보 간격
-        self.hist_s = 1.0           # [s] 회전율 추정에 쓰는 기록 길이
+        self.hist_s = 1.5           # [s] 회전율 추정에 쓰는 기록 길이
         self.turn_min_speed = 2.0   # [m/s] 이보다 느리면 회전율을 추정하지 않는다
         self.max_turn = 1.0         # [rad/s]
+        # --- 헤딩/회전율 안정화 (2026-10-04) ---
+        # 예전엔 기록 양 끝 속도 방향의 차이로 회전율을 구했다. 고속(27m/s)에서는 헤딩이 0.4도만 흔들려도
+        # 회전율 0.03 rad/s 가 나오고, 4초 예측에서 옆으로 6m 이상 휘어 옆 차선 차가 내 차선을 침범하는 것으로
+        # 계산됐다(합성 시험: 속도 노이즈 0.2m/s 에서도 평가의 15% 가 오탐, 실주행 고속도로 오탐과 같은 증상).
+        self.min_samples = 4        # 회전율을 구하는 데 필요한 최소 샘플 수
+        self.min_span = 0.6         # [s] 기록이 이만큼은 모여야 회전율을 구한다
+        self.turn_deadband_deg = 8.0  # [deg] 기록 구간 동안 헤딩 변화가 이보다 작으면 직진으로 본다
+        self.a_lat_low = 5.0        # [m/s^2] v <= v_low 일 때 허용 횡가속도 (회전교차로 속도대)
+        self.a_lat_high = 1.0       # [m/s^2] v >= v_high 일 때 허용 횡가속도 (고속 직선 - 차선 변경 정도)
+        self.v_low = 10.0           # [m/s]
+        self.v_high = 20.0          # [m/s]
+        self.omega_alpha = 0.3      # 회전율 저역통과 계수 (작을수록 느리게 따라간다)
+        self.smooth_s = 0.6         # [s] 예측에 쓰는 속도(방향/크기)를 이 시간 평균으로 부드럽게 한다
+        self.straight_min_span = 1.0  # [s] 직진으로 보고 방향을 긴 평균으로 잡으려면 기록이 이만큼은 있어야 한다
+        # 평행 주행 규칙: 내 경로와 거의 나란히(경로에 수직인 속도 성분이 작게) 달리는 차는 평행으로 본다.
+        # 센서 노이즈로 횡속도가 한쪽으로 0.2~0.4m/s 쏠리면 4초 뒤 1m 가까이 어긋나 옆 차선 차(여유 약 0.85m)가
+        # 내 차선에 들어오는 것으로 계산된다. 연속 5틱 필터로는 이런 쏠림을 못 거른다.
+        # 차선 변경은 약 1.2m/s, 가로지르는 차는 수 m/s 라 이 값에 안 걸린다.
+        self.perp_deadband = 0.6      # [m/s]
+        self.parallel_lat_max = 12.0  # [m] 경로에서 이 안에 있는 차에만 적용(옆 차선 정도)
         self.obj_min_len = 3.0      # [m] 트래킹 상자 크기 하한 (노이즈로 작게 나올 때)
         self.obj_min_wid = 1.6
         self.min_speed_moving = 0.5 # [m/s] 이보다 느리면 정지한 차
@@ -50,27 +70,236 @@ def wrap(a):
     return a
 
 
+def max_omega(speed, p):
+    """속도 speed 에서 물리적으로 가능한 회전율 상한 [rad/s] = 허용 횡가속도 / 속도."""
+    if speed <= p.v_low:
+        a = p.a_lat_low
+    elif speed >= p.v_high:
+        a = p.a_lat_high
+    else:
+        f = (speed - p.v_low) / (p.v_high - p.v_low)
+        a = p.a_lat_low + f * (p.a_lat_high - p.a_lat_low)
+    return min(p.max_turn, a / max(speed, 1e-6))
+
+
 class Track(object):
-    """물체 하나의 최근 속도 기록 -> 회전율."""
+    """물체 하나의 최근 속도 기록 -> 회전율, 부드러운 속도.
+
+    회전율: 최근 hist_s 초 속도 방향(헤딩)에 직선을 최소제곱으로 맞춘 기울기. 기록 구간 동안의 헤딩 변화가
+    turn_deadband_deg 보다 작으면 직진(0), 크면 그 기울기를 속도별 횡가속도 상한(max_omega)으로 자른 뒤 저역통과.
+    예측용 속도: 최근 smooth_s 초 속도의 평균(직진) 또는 직선 맞춤 헤딩(회전 중) + 평균 속력.
+    """
     def __init__(self):
         self.hist = deque()     # (t, vx, vy)
+        self.pos = deque()      # (t, x, y) - 위치 평활용
         self.omega = 0.0
+        self.smooth = None      # (vx_s, vy_s)
+        self.smooth_pos = None  # (x_s, y_s) 지금 시각 기준
+        self.straight = False   # 최근 기록이 직진(헤딩 변화 데드밴드 안)이면 True - 방향을 긴 평균으로 잡는다
+        self.raw = (0.0, 0.0)
 
-    def update(self, t, vx, vy, p):
+    def update(self, t, vx, vy, p, x=None, y=None):
+        self.raw = (vx, vy)
         self.hist.append((t, vx, vy))
         while self.hist and t - self.hist[0][0] > p.hist_s:
             self.hist.popleft()
-        speed = math.hypot(vx, vy)
-        if len(self.hist) >= 2 and speed >= p.turn_min_speed:
-            t0, vx0, vy0 = self.hist[0]
-            dt = t - t0
-            if dt >= 0.3 and math.hypot(vx0, vy0) >= p.turn_min_speed:
-                w = wrap(math.atan2(vy, vx) - math.atan2(vy0, vx0)) / dt
-                w = max(-p.max_turn, min(p.max_turn, w))
-                self.omega = 0.5 * self.omega + 0.5 * w
+        if x is not None and y is not None:
+            self.pos.append((t, x, y))
+            while self.pos and t - self.pos[0][0] > p.smooth_s:
+                self.pos.popleft()
+        speeds = [math.hypot(h[1], h[2]) for h in self.hist]
+        target = None
+        if len(self.hist) >= p.min_samples and min(speeds) >= p.turn_min_speed:
+            ts = [h[0] for h in self.hist]
+            span = ts[-1] - ts[0]
+            if span >= p.min_span:
+                ths = []
+                prev = None
+                for h in self.hist:
+                    th = math.atan2(h[2], h[1])
+                    if prev is not None:
+                        th = prev + wrap(th - prev)       # 연속(unwrap)
+                    ths.append(th)
+                    prev = th
+                n = float(len(ts))
+                mt = sum(ts) / n
+                mth = sum(ths) / n
+                var = sum((x - mt) ** 2 for x in ts)
+                slope = sum((x - mt) * (y - mth) for x, y in zip(ts, ths)) / var if var > 1e-9 else 0.0
+                if abs(slope * span) < math.radians(p.turn_deadband_deg):
+                    target = 0.0
+                    self.straight = span >= p.straight_min_span
+                else:
+                    self.straight = False
+                    vm = sum(speeds) / n
+                    lim = max_omega(vm, p)
+                    target = max(-lim, min(lim, slope))
+        if target is None:
+            self.straight = False
+            self.omega *= 0.5                              # 기록이 모자라거나 너무 느림
         else:
-            self.omega *= 0.5
+            self.omega += p.omega_alpha * (target - self.omega)
+        self._update_smooth(t, p)
+        self._update_smooth_pos(t)
         return self.omega
+
+    def _update_smooth(self, t, p):
+        recent = [h for h in self.hist if t - h[0] <= p.smooth_s]
+        if len(recent) < 2:
+            self.smooth = None
+            return
+        speed = sum(math.hypot(h[1], h[2]) for h in recent) / len(recent)
+        if speed < 1e-6:
+            self.smooth = (0.0, 0.0)
+            return
+        # 방향: 속도 벡터 합의 방향(속도가 작을 때 방향이 튀지 않게 큰 속도에 가중).
+        # 직진이면 기록 전체(hist_s)를 평균한다 - 예측이 4초 앞까지 가서 횡속도 오차가 0.3m/s 만 남아도 끝에서 1.2m 어긋나
+        # 옆 차선 차와의 여유(약 0.85m)를 넘기 때문이다. 회전 중이면 짧은 창(smooth_s)을 쓴다.
+        src = self.hist if self.straight else recent
+        sx = sum(h[1] for h in src)
+        sy = sum(h[2] for h in src)
+        th = math.atan2(sy, sx)
+        self.smooth = (speed * math.cos(th), speed * math.sin(th))
+
+    def _update_smooth_pos(self, t):
+        """최근 smooth_s 초 위치를 부드러운 속도로 지금 시각까지 밀어서 평균한다(위치 노이즈 완화)."""
+        if len(self.pos) < 2 or self.smooth is None:
+            self.smooth_pos = None
+            return
+        vx, vy = self.smooth
+        n = float(len(self.pos))
+        self.smooth_pos = (sum(x + vx * (t - ti) for ti, x, _ in self.pos) / n,
+                           sum(y + vy * (t - ti) for ti, _, y in self.pos) / n)
+
+    def mature(self, p):
+        """속도 방향을 믿을 만큼 기록이 쌓였나 (min_samples 개 이상, min_span 초 이상)."""
+        return len(self.hist) >= p.min_samples and (self.hist[-1][0] - self.hist[0][0]) >= p.min_span
+
+    def smoothed_pos(self, fallback):
+        """부드러운 위치 (x, y). 위치 기록이 모자라면 fallback."""
+        return self.smooth_pos if self.smooth_pos is not None else fallback
+
+    def smoothed(self, p=None):
+        """예측에 쓰는 부드러운 속도 (vx, vy). 기록이 모자라면 원래 속도."""
+        return self.smooth if self.smooth is not None else self.raw
+
+
+class ClusterMotionTracker(object):
+    """카메라가 사람으로 못 알아본 작은 라이다 클러스터가 "움직이면" 보행자로 승격한다.
+
+    실주행 기록(ped_stages.bag): 정지선에서 라이다는 앞 26m 에 점 5~6개짜리 작은 클러스터(0.39x0.17x0.93m)를 계속 봤지만
+    카메라 사람 인식은 23m 가 되어서야 나왔다. 서 있는 동안은 가로등/콘과 구분이 안 되지만 뛰기 시작하면 움직임으로 구분된다.
+    가로등/콘은 안 움직이므로 오탐이 없다. 클러스터는 전역 좌표 (x, y) 로 받는다.
+
+    승격 조건: 최근 기록(1초) 안에서 샘플 4개 이상, 0.4초 이상, 순이동 0.5m 이상, 속도 0.9~4.5 m/s, 직선성(순이동/경로길이) 0.7 이상.
+    전체 클러스터의 공통 움직임(내 위치 추정이 흔들리면 모든 정지 물체가 같이 움직인다)은 중앙값으로 빼 준다.
+    """
+    def __init__(self, gate=1.0, ttl=0.6, hist_s=1.0, min_samples=4, min_span=0.4, min_disp=0.5,
+                 min_speed=0.9, max_speed=4.5, min_straight=0.7):
+        self.gate, self.ttl, self.hist_s = gate, ttl, hist_s
+        self.min_samples, self.min_span, self.min_disp = min_samples, min_span, min_disp
+        self.min_speed, self.max_speed, self.min_straight = min_speed, max_speed, min_straight
+        self.tracks = {}      # id -> {'h': deque[(t,x,y)], 'seen': t, 'size': (sx, sy, sz)}
+        self.next_id = 1
+
+    @staticmethod
+    def _fit(h):
+        n = float(len(h))
+        mt = sum(p[0] for p in h) / n
+        mx = sum(p[1] for p in h) / n
+        my = sum(p[2] for p in h) / n
+        var = sum((p[0] - mt) ** 2 for p in h)
+        if var < 1e-9:
+            return 0.0, 0.0
+        return (sum((p[0] - mt) * (p[1] - mx) for p in h) / var,
+                sum((p[0] - mt) * (p[2] - my) for p in h) / var)
+
+    def update(self, t, clusters):
+        """clusters: [(x, y, sx, sy, sz)]. 반환: 승격된 보행자 Obj 목록 (id 는 100000 + 트랙 번호)."""
+        used = set()
+        for tid, tr in self.tracks.items():
+            lx, ly = tr['h'][-1][1], tr['h'][-1][2]
+            best, bd = None, self.gate
+            for i, c in enumerate(clusters):
+                if i in used:
+                    continue
+                d = math.hypot(c[0] - lx, c[1] - ly)
+                if d < bd:
+                    best, bd = i, d
+            if best is not None:
+                used.add(best)
+                c = clusters[best]
+                tr['h'].append((t, c[0], c[1]))
+                tr['seen'] = t
+                tr['size'] = (c[2], c[3], c[4])
+                while tr['h'] and t - tr['h'][0][0] > self.hist_s:
+                    tr['h'].popleft()
+        for i, c in enumerate(clusters):
+            if i not in used:
+                self.tracks[self.next_id] = {'h': deque([(t, c[0], c[1])]), 'seen': t, 'size': (c[2], c[3], c[4])}
+                self.next_id += 1
+        for tid in [k for k, v in self.tracks.items() if t - v['seen'] > self.ttl]:
+            del self.tracks[tid]
+        # 공통 움직임 제거: 충분히 기록이 쌓인 트랙들의 속도 중앙값
+        vels = {}
+        for tid, tr in self.tracks.items():
+            h = tr['h']
+            if len(h) >= self.min_samples and h[-1][0] - h[0][0] >= self.min_span:
+                vels[tid] = self._fit(h)
+        cm = (0.0, 0.0)
+        if len(vels) >= 5:
+            xs = sorted(v[0] for v in vels.values())
+            ys = sorted(v[1] for v in vels.values())
+            cm = (xs[len(xs) // 2], ys[len(ys) // 2])
+        out = []
+        for tid, (vx, vy) in vels.items():
+            tr = self.tracks[tid]
+            if t - tr['seen'] > 1e-6:
+                continue                                    # 이번 프레임에 안 보인 트랙은 승격하지 않는다
+            h = tr['h']
+            vx, vy = vx - cm[0], vy - cm[1]
+            speed = math.hypot(vx, vy)
+            disp = math.hypot(h[-1][1] - h[0][1], h[-1][2] - h[0][2])
+            path = sum(math.hypot(h[k][1] - h[k - 1][1], h[k][2] - h[k - 1][2]) for k in range(1, len(h)))
+            if (self.min_speed <= speed <= self.max_speed and disp >= self.min_disp
+                    and path > 1e-6 and disp / path >= self.min_straight):
+                sx, sy, sz = tr['size']
+                o = Obj(100000 + tid, h[-1][1], h[-1][2], vx, vy, max(sx, 0.6), max(sy, 0.6), 0.0, 0.0)
+                o.raw_vx, o.raw_vy = vx, vy
+                o.cluster = True
+                out.append(o)
+        return out
+
+
+def align_parallel(objs, path, p):
+    """경로와 거의 나란히 달리는 물체의 속도를 경로 방향으로 정렬한다(횡 성분 데드밴드). objs 를 제자리 수정."""
+    if len(path.pts) < 2:
+        return objs
+    for o in objs:
+        speed = math.hypot(o.vx, o.vy)
+        if abs(o.omega) > 1e-3 or speed < p.min_speed_moving:
+            continue
+        best = None
+        for i in range(len(path.pts) - 1):
+            ax, ay = path.pts[i]
+            bx, by = path.pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((o.x - ax) * dx + (o.y - ay) * dy) / l2))
+            d = math.hypot(o.x - (ax + t * dx), o.y - (ay + t * dy))
+            if best is None or d < best[0]:
+                l = math.sqrt(l2)
+                best = (d, dx / l, dy / l)
+        if best is None or best[0] > p.parallel_lat_max:
+            continue
+        _, tx, ty = best
+        v_par = o.vx * tx + o.vy * ty
+        v_perp = -o.vx * ty + o.vy * tx
+        if abs(v_perp) < p.perp_deadband and abs(v_par) >= p.min_speed_moving:
+            o.vx, o.vy = v_par * tx, v_par * ty
+    return objs
 
 
 def predict(x, y, vx, vy, omega, t):
@@ -91,6 +320,7 @@ class Obj(object):
     def __init__(self, oid, x, y, vx, vy, length, width, yaw=0.0, omega=0.0):
         self.id, self.x, self.y, self.vx, self.vy = oid, x, y, vx, vy
         self.length, self.width, self.yaw, self.omega = length, width, yaw, omega
+        self.raw_vx, self.raw_vy = vx, vy      # 표시용 (센서가 준 원래 속도)
 
 
 class EgoPath(object):
@@ -102,6 +332,28 @@ class EgoPath(object):
             self.cum.append(self.cum[-1] + math.hypot(self.pts[i][0] - self.pts[i - 1][0],
                                                       self.pts[i][1] - self.pts[i - 1][1]))
         self.length = self.cum[-1] if self.pts else 0.0
+
+    def project(self, x, y):
+        """(점의 경로상 위치 s, 경로에서 옆으로 부호 있는 거리 d(왼쪽 +), 접선 단위벡터 tx, ty). 가장 가까운 선분 기준."""
+        best = None
+        for i in range(len(self.pts) - 1):
+            ax, ay = self.pts[i]
+            bx, by = self.pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / l2))
+            qx, qy = ax + t * dx, ay + t * dy
+            dist = math.hypot(x - qx, y - qy)
+            if best is None or dist < best[0]:
+                l = math.sqrt(l2)
+                tx, ty = dx / l, dy / l
+                side = (x - qx) * (-ty) + (y - qy) * tx          # 왼쪽 +
+                best = (dist, self.cum[i] + t * l, math.copysign(dist, side), tx, ty)
+        if best is None:
+            return 0.0, float('inf'), 1.0, 0.0
+        return best[1], best[2], best[3], best[4]
 
     def at(self, s):
         """(x, y, heading). 끝을 넘으면 마지막 방향으로 직선 연장."""

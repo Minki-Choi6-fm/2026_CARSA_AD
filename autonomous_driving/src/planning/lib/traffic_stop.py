@@ -117,7 +117,8 @@ class TrafficStop:
             self.reset_observation()
         self.distance = (self.stops[self.target][0] - self.s + self.loop / 2) % self.loop - self.loop / 2
         index = self.stops[self.target][2]
-        # 4번은 신호등 소실 전에 통과 확정. 다른 인덱스는 기존 기준 유지.
+        # 4번은 정지선 1m 앞에서 통과 확정(신호등 소실 대비). 다른 인덱스는 정지선을 넘을 때 확정.
+        # 단 첫 GO 가 확인되면 아래에서 모든 신호가 즉시 확정된다.
         commit_distance = 1.0 if index == 4 else 0.0
         crossed = self.distance <= commit_distance if index == 4 else self.distance < 0.0
         if crossed and self.state == 'GO':
@@ -129,8 +130,10 @@ class TrafficStop:
         go = fresh and self.go_since is not None
         if not fresh:
             self.go_since, self.go_samples = None, 0
-        # 1m 이내에서 처음 GO가 확인된 경우도 같은 tick에서 확정한다.
-        if index == 4 and go:
+        # 처음 GO가 확인되면 같은 tick에서 통과를 확정한다(2026-10-04: 4번만이던 것을 모든 신호로 넓힘).
+        # 확정 전에는 출발 후 몇 m 가서 신호등이 시야에서 사라지면 빈 관측이 와서 통행 허용이 취소되고,
+        # 정지선 stop_margin 안이라 다시 HOLD 로 돌아가 신호를 못 본 채 영구 정지한다(2번 신호에서 재현).
+        if go:
             self.committed = True
             self.holding = False
         if self.committed:

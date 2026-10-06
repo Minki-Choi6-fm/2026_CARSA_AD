@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, first_conflict,
+from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, align_parallel, first_conflict,
                                predict, safe_speed)
 
 
@@ -80,6 +80,50 @@ def main():
     on_us = Obj(7, 1.0, 0.0, 0.0, 0.0, 4.4, 1.9)
     v, b = safe_speed(path, 3.0, [on_us], p)
     ok &= check('이미 겹쳐 있으면 0', v == 0.0)
+
+    # --- 2026-10-04: 헤딩/회전율 안정화 ---
+    import random
+    rnd = random.Random(7)
+    # 고속 직진 차: 속도 방향이 노이즈로 흔들려도 회전율은 0, 부드러운 횡속도는 원래 노이즈(0.8)보다 훨씬 작다
+    rms = 0.0
+    omega_max = 0.0
+    for seed in range(30):
+        rr = random.Random(seed)
+        tr = Track()
+        for k in range(25):
+            tr.update(k * 0.1, 27.0 + rr.gauss(0, 0.4), rr.gauss(0, 0.8), p, 10 + 2.7 * k, 3.6 + rr.gauss(0, 0.3))
+        rms += tr.smoothed(p)[1] ** 2
+        omega_max = max(omega_max, abs(tr.omega))
+    rms = math.sqrt(rms / 30)
+    ok &= check('고속 직진 + 속도 노이즈 0.8m/s: 회전율 0 (최대 %.3f)' % omega_max, omega_max < 1e-6)
+    ok &= check('부드러운 횡속도 RMS %.2f m/s (원래 노이즈 0.8, 이론 0.8/sqrt(15)=0.21)' % rms, rms < 0.35)
+    # 진짜 회전은 따라간다 (회전교차로 반지름 18m, 7m/s -> 0.39 rad/s)
+    tr = Track()
+    for k in range(25):
+        th = (7.0 / 18.0) * k * 0.1
+        tr.update(k * 0.1, 7 * math.cos(th) + rnd.gauss(0, 0.3), 7 * math.sin(th) + rnd.gauss(0, 0.3), p)
+    ok &= check('진짜 회전(0.39 rad/s)은 추정한다 (%.2f)' % tr.omega, 0.25 < tr.omega < 0.5)
+    # 회전율 상한: 고속에서는 차선 변경 정도(a_lat 1 m/s^2)까지만
+    from lib.path_conflict import max_omega
+    ok &= check('회전율 상한: 7m/s 에서 0.7 이상, 27m/s 에서 0.04 이하 (%.2f, %.3f)' % (max_omega(7, p), max_omega(27, p)),
+                max_omega(7, p) > 0.7 and max_omega(27, p) < 0.04)
+    # 평행 주행 규칙
+    path2 = EgoPath([(float(x), 0.0) for x in range(0, 401, 2)])
+    side2 = Obj(10, 30.0, 3.6, 27.0, 0.4, 4.4, 1.9)             # 옆 차선, 횡속도 0.4 (노이즈)
+    align_parallel([side2], path2, p)
+    ok &= check('옆 차선 차의 횡속도 0.4m/s 는 평행으로 정렬된다', abs(side2.vy) < 1e-9 and abs(side2.vx - 27.0) < 0.1)
+    lc = Obj(11, 30.0, 3.6, 27.0, -1.2, 4.4, 1.9)                # 내 차선 쪽으로 차선 변경 (1.2m/s)
+    align_parallel([lc], path2, p)
+    ok &= check('차선 변경(횡속도 1.2m/s)은 그대로 둔다', abs(lc.vy + 1.2) < 1e-9)
+    cr = Obj(12, 60.0, 20.0, 0.0, -8.0, 4.4, 1.9)               # 가로지르는 차
+    align_parallel([cr], path2, p)
+    ok &= check('가로지르는 차는 그대로 둔다', abs(cr.vy + 8.0) < 1e-9)
+    far = Obj(13, 30.0, 40.0, 27.0, 0.4, 4.4, 1.9)               # 경로에서 12m 넘게 떨어진 차
+    align_parallel([far], path2, p)
+    ok &= check('경로에서 멀리 떨어진 차는 건드리지 않는다', abs(far.vy - 0.4) < 1e-9)
+    # 평행 정렬한 옆 차선 차는 노이즈 속도로도 방해 안 함
+    v, b = safe_speed(path2, 25.0, [side2], p)
+    ok &= check('정렬된 옆 차선 차는 방해 안 함', b is None)
 
     print('\n전부 통과' if ok else '\n실패 있음')
     return 0 if ok else 1
