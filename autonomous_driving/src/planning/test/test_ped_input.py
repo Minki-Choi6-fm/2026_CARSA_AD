@@ -1,0 +1,64 @@
+# -*- coding: utf-8 -*-
+"""lib/ped_input 테스트 (roscore 불필요).
+
+실행: python3 test/test_ped_input.py   (planning/ 에서)
+"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from lib.path_conflict import EgoPath  # noqa: E402
+from lib.ped_input import measurements  # noqa: E402
+from lib.ped_model import NO_LIMIT, PedBank, PedParams, ped_speed_limit, stop_speed  # noqa: E402
+
+P = PedParams()
+PATH = EgoPath([(float(x), 0.0) for x in range(0, 201, 2)])
+POSE = (0.0, 0.0, 0.0, 10.0)   # 원점, +x 방향, 10 m/s
+
+
+class Ped(object):
+    def __init__(self, x, y, source=3, pid=1):
+        self.id, self.x, self.y, self.vx, self.vy = pid, x, y, 0.0, 0.0
+        self.radius, self.confidence, self.source, self.age = 0.4, 0.9, source, 1.0
+
+
+def check(name, cond):
+    print('  %s  %s' % ('PASS' if cond else 'FAIL', name))
+    return bool(cond)
+
+
+def run(peds, frames=10, v0=10.0):
+    bank = PedBank(P)
+    for k in range(frames):
+        bank.update(k * 0.1, measurements(peds, POSE, P))
+    return ped_speed_limit(PATH, v0, bank.estimates(), P)[0]
+
+
+def main():
+    ok = True
+    (_, r_lidar, _, _), = measurements([Ped(30.0, 0.0, source=2)], POSE, P)
+    (_, r_cam, _, _), = measurements([Ped(30.0, 0.0, source=1)], POSE, P)
+    ok &= check('카메라만 본 사람은 라이다보다 전방 오차가 크다', r_cam[0, 0] > r_lidar[0, 0])
+    ok &= check('카메라 오차는 전방(깊이)이 옆보다 크다', r_cam[0, 0] > r_cam[1, 1])
+    ok &= check('사람이 없으면 제한 없음', run([]) >= NO_LIMIT * 0.5)
+
+    far, mid, near = run([Ped(40.0, 0.0)]), run([Ped(25.0, 0.0)]), run([Ped(10.0, 0.0)])
+    ok &= check('경로 위 사람은 가까울수록 느리게 (40m %.1f > 25m %.1f > 10m %.1f m/s)' % (far, mid, near),
+                far > mid > near)
+    expect = stop_speed(25.0 - P.ego_half_len - P.stop_margin, P)
+    ok &= check('경로 위 25m -> 사람 앞 %.0fm 에서 설 수 있는 속도 (%.1f m/s)' % (P.stop_margin, expect),
+                abs(mid - expect) < 0.5)
+    ok &= check('경로 위 4m -> 정지', run([Ped(4.0, 0.0)]) < 0.5)
+
+    side = run([Ped(30.0, 6.0)])
+    ok &= check('옆 6m 에 서 있는 사람 -> 위험 허용 속도 이상 (%.1f m/s)' % side, side >= P.risk_speed - 1e-6)
+    ok &= check('뒤에 있는 사람은 무시', run([Ped(-10.0, 0.0)]) >= NO_LIMIT * 0.5)
+
+    print('PASS' if ok else 'FAIL')
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

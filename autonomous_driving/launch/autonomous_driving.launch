@@ -2,8 +2,8 @@
 <launch>
   <!-- ============================================================
        autonomous_driving.launch
-         자율주행 스택 전체를 이 파일 하나로 켰다 껐다 한다 (2026-09-05,
-         sim_rate 패키지 통합). roscore + udp_bridge(별도 터미널, MORAI ↔ ROS)
+         자율주행 스택 전체를 이 파일 하나로 켰다 껐다 한다 
+         roscore + udp_bridge(별도 터미널, MORAI ↔ ROS)
          가 이미 떠 있는 상태에서 이 launch 하나만 실행하면:
 
            위치추정(센서 전처리 + navsat_transform + EKF + tf)
@@ -12,54 +12,13 @@
 
          가 전부 뜨고, Ctrl+C 한 번으로 전부 내려간다.
 
-         구성: 위치추정/tf 부터 planning/perception/제어/RViz 까지 전부 이
-         파일 하나가 직접 갖고 있다 (2026-09-06, 예전엔 launch/sim.launch 를
-         include 하는 구조였는데, "파일 하나만 열면 전체를 알 수 있게" 통폐합함
-         - controller internal/external, perception mock/실제 전환 로직도
-         전부 여기 안에 그대로 있다).
-
-         예전에는 이 스택을 `roslaunch sim_rate localization.launch` +
-         `roslaunch autonomous_driving sim.launch ...` 두 번에 나눠 띄웠다.
-         sim_rate 패키지는 이 파일에 흡수되고 삭제됨:
-           - map->odom / base_link->gps / base_link->lidar 정적 tf 3개는
-             sim_rate 쪽에만 있었다. 이 파일엔 원래 없어서, sim_rate 없이
-             이 파일만 쓰면 perception(global_transform_node)이 tf를 못
-             찾아 조용히 멈췄다 - 지금은 여기로 옮겨왔다.
-           - ekf.yaml/navsat_transform.yaml 도 sim_rate 쪽이 실측으로 더
-             다듬은 값(history_length, imu 가속도 미융합, 속도계 vy 미융합)
-             이었다. 그 값들을 이 패키지 config 로 그대로 가져왔다(각 근거는
-             config/ekf.yaml 안 주석 참고).
-           - sim_rate/scripts/wheel_speed_scaler.py 는 옮기지 않는다.
-             ⚠️ 실제로 이중 스케일링 버그였다: localization_node.cpp 가
-             2026-09-01 부터 이미 자체적으로 /odom/wheel_speed 를 배속(r)
-             보정해서 내는데, sim_rate/launch/localization.launch 는 그
-             갱신 이전 구성이라 이 스케일러를 한 번 더 얹어 r 을 두 번
-             곱하고 있었다(ekf.yaml 의 odom1: /odom/wheel_speed_scaled).
-             이 파일은 항상 /odom/wheel_speed(이미 보정 완료)를 그대로 쓴다.
-           - sim_rate/scripts/sim_rate_estimator.py(python)도 옮기지 않는다.
-             같은 역할을 하는 C++ 버전(src/localization/sim_rate_estimator.cpp)
-             이 이미 autonomous_driving 패키지 안에 있다(아래 sim_rate_estimator
-             노드).
-
-       [2026-10-03] sim_rate(시뮬 배속 r 보정)를 완전히 삭제했다 - 팀 방침(승연 브랜치 2026-09-22).
-         sim_rate_estimator 노드와 소스, localization_node.cpp 의 배속 보정 블록, speed/sim_rate_* 파라미터,
-         `sim_rate` launch 인자가 모두 없어졌다. planning 은 /ego_status(시뮬 기준), control 은 /odom
-         twist(r 곱해진 벽시계 기준)를 봐서 시간 기준이 어긋났기 때문이다(r=0.7 에서 55 명령이 78.6km/h).
-         ※ 대가: 시뮬이 느리면(r<1) GPS 음영(터널) 추측항법의 종방향이 1/r 배 과전진한다.
-
        사용법:
          roslaunch autonomous_driving autonomous_driving.launch
-
-         인자 없이 실행하면 지금 실주행/대회에서 쓰는 조합
-         (controller:=external, perception:=true) 이 기본값이다.
 
          개발/디버깅용 조합 예:
            controller:=internal 로 path_tracker 자체 제어 써보기
            perception:=false 로 mock_obstacle_pub(가짜 장애물)만 쓰기
            acc:=false 로 ACC/behavior_fsm 끄고 path_tracker 자체 속도로
-
-         waypoint_csv 기본값이 실제 경로 파일(path_smooth_closed.csv)을
-         가리키므로 생략해도 되지만, 다른 경로 쓸 거면 인자로 덮어쓸 것.
 
   ============================================================ -->
 
@@ -223,14 +182,7 @@
 
        controller:=external (기본값)
          팀 vehicle_control 이 제어를 맡는다. path_tracker 의 /ctrl_cmd 는
-         발행 자체를 끈다(경로 공급 역할만 유지).
-
-       ⚠️ path_tracker 를 "끄면" 안 된다. 이 노드는 제어기이기 전에 경로 공급원이다
-          (/local_path -> lattice_planner). 끄면 회피가 통째로 멈춘다.
-          그래서 노드는 살리고 /ctrl_cmd 만 조건부로 끈다.
-
-       ⚠️ 둘 다 /ctrl_cmd 를 내면 서로 덮어쓰는데 양쪽 로그는 정상으로 보인다.
-          그래서 스위치 하나로 묶어 동시에 뜰 수 없게 했다. -->
+         발행 자체를 끈다(경로 공급 역할만 유지). -->
   <node if="$(eval arg('controller') == 'internal')"
         pkg="autonomous_driving" type="path_tracker.py" name="path_tracker" output="screen"/>
 
@@ -252,7 +204,7 @@
     <param name="require_target_velocity" value="$(arg traffic_light)"/>
   </node>
 
-  <!-- 장애물 공급원 전환 (2026-08-27 추가. docs/24-perception_integration_design.md)
+  <!-- 장애물 공급원 전환 
 
        perception:=false
          mock_obstacle_pub 이 시나리오 좌표를 20Hz 로 발행한다.
@@ -321,14 +273,8 @@
     <param name="max_speed_kmh"    value="$(arg top_speed_kph)"/>
   </node>
 
-  <!-- Pedestrian: Pedestrian -> STOP -> /speed_limit/pedestrian (민준 브랜치에서 가져옴) -->
-  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit"
-        name="pedestrian_limit" output="screen">
-    <param name="pedestrian_lookahead" value="40.0"/>
-    <param name="car_half_width"       value="0.95"/>
-    <param name="safety_margin"        value="0.5"/>
-    <param name="lattice_timeout"      value="0.2"/>
-  </node>
+  <!-- 보행자: /perception/pedestrians -> /speed_limit/pedestrian -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit.py" name="pedestrian_limit" output="screen"/>
 
   <!-- 구간별 속도 제한: 고속도로 안 무제한, 밖은 default_limit_kph. 끊기면 behavior_fsm 이
        일반 제한으로 보수 주행한다(zone_stale_kph). -->
@@ -344,9 +290,7 @@
     <param name="require_traffic_light" value="$(arg traffic_light)"/>
   </node>
 
-  <!-- 신호등 (2026-09-07 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
-
-       roslaunch autonomous_driving autonomous_driving.launch traffic_light:=true
+  <!-- 신호등 
 
        체인:
          camera1 -> traffic_light_yolo   -> /traffic_light_active   (켜진 색)
@@ -357,12 +301,6 @@
                  -> traffic_light_limit -> /speed_limit/traffic_light (m/s)
                                             -> behavior_fsm 이 min() 에 넣는다
 
-       ⚠️ traffic_light_yolo 는 래퍼로 띄운다. ultralytics/torch 가 시스템 파이썬
-          3.8 에 없어서 /opt/yolo39 로 돌려야 한다 (camera_detection_node 와 같은 이유).
-
-       ⚠️ light_index_locator 는 rosparam 으로 값을 넘긴다. rosparam 은 노드가
-          죽어도 마스터에 남으므로, 다시 띄우기 전에 지우는 편이 안전하다:
-            rosparam delete /light_index
   -->
   <group if="$(arg traffic_light)">
     <node pkg="autonomous_driving" type="run_traffic_light_yolo.sh"
@@ -379,10 +317,8 @@
     </node>
   </group>
 
-  <!-- 교차로 접근 서행 (2026-09-09 추가. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
-
-       roslaunch autonomous_driving autonomous_driving.launch intersection:=true
-
+  <!-- 교차로 접근 서행 
+       
        신호등 체인(traffic_light)과 달리 카메라/YOLO 가 필요 없다 - odom 만으로
        config/stopline_table.csv 의 교차로 5개(우회전 전용인 550.6m 포함) 접근을
        감지해서 서행 상한을 건다. 신호 색과 무관하게 항상 동작하므로 traffic_light
@@ -396,9 +332,7 @@
           name="intersection_limit" output="screen"/>
   </group>
 
-  <!-- 차선중앙 추종 (2026-09-15 연동. 기본 꺼둠 - 시뮬에서 아직 검증 전이다)
-
-       roslaunch autonomous_driving autonomous_driving.launch lane_centering:=true
+  <!-- 차선중앙 추종 
 
        체인:
          camera1 -> clrernet_lane_node -> /lane_lines          (base_link 좌표)
@@ -430,9 +364,7 @@
   <!-- 회전교차로 전용 노드(roundabout_limit)는 2026-10-04 에 삭제했다. 회전교차로를 포함한 모든 끼어들기는 아래
        interrupt_limit 하나가 맡는다(시뮬 확인: 정지선 쪽에서 25 -> 7 km/h 로 줄여 약 6초에 통과). -->
 
-  <!-- 경로 끼어들기 예측 (2026-10-01 추가, 2026-10-04 기본 켜짐)
-
-       roslaunch autonomous_driving autonomous_driving.launch interrupt:=true
+  <!-- 경로 끼어들기 예측 
 
        상대 차(트래킹)의 예측 궤적이 내 경로(lattice_path)와 같은 시간에 겹치면, 겹치지 않는
        가장 빠른 속도로 상한을 건다. 회전교차로/고속도로/교차로 구분 없이 같은 규칙이다.
@@ -442,7 +374,9 @@
        ⚠️ perception:=true (트래킹 노드가 떠 있어야) 의미가 있다. 보행자는 안 본다. -->
   <group if="$(arg interrupt)">
     <node pkg="autonomous_driving" type="interrupt_limit.py"
-          name="interrupt_limit" output="screen"/>
+          name="interrupt_limit" output="screen">
+      <param name="pedestrians" value="false"/>
+    </node>
   </group>
 
   <!-- 속도 제약 진단 기록 (2026-10-01): 팬텀 브레이킹 때 어느 제약이 이겼는지 주행 뒤에 본다. -->
