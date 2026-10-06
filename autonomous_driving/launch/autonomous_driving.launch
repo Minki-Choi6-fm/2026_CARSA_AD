@@ -274,7 +274,13 @@
   </node>
 
   <!-- 보행자: /perception/pedestrians -> /speed_limit/pedestrian -->
-  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit.py" name="pedestrian_limit" output="screen"/>
+  <!-- <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit.py" name="pedestrian_limit" output="screen"/> -->
+  <node if="$(arg acc)" pkg="autonomous_driving" type="pedestrian_limit.py" name="pedestrian_limit" output="screen">
+    <param name="a_brake"     value="4.0"/>
+    <param name="react_s"     value="0.5"/>
+    <param name="stop_margin" value="3.0"/>
+  </node>
+
 
   <!-- 구간별 속도 제한: 고속도로 안 무제한, 밖은 default_limit_kph. 끊기면 behavior_fsm 이
        일반 제한으로 보수 주행한다(zone_stale_kph). -->
