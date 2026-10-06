@@ -3,20 +3,6 @@
 """
 diag_udp_dump : MORAI 가 보내는 UDP 패킷을 파싱하지 않고 원시 그대로 뜯어본다.
 
-왜 필요한가
-  우리는 "규정 포트 9109(Competition Vehicle Status)는 position 을 안 준다" 고 믿고
-  개발해왔다. 근거는 "9109 로 바꿨더니 position 이 0,0,0 이었다" 는 관찰 하나뿐이다.
-
-  그런데 브릿지는 9111 용 **고정 오프셋**(pos = raw[77:89])으로 파싱한다. 9109 가 다른
-  구조의 패킷이면 그 자리는 엉뚱한 바이트고, 그게 0 으로 보일 수 있다.
-  즉 "안 준다" 가 아니라 "우리가 못 읽는다" 일 가능성이 있다.
-
-  그리고 morai_msgs 에 EgoNoisyStatus(noisy_position / noisy_velocity)가 있다.
-  대회 규정의 "GPS/IMU 노이즈 인가됨" 과 맞물린다.
-
-  이 스크립트는 **아무 가정도 하지 않는다.** 길이와 헤더와 바이트를 그대로 보여준다.
-
-ROS 가 필요 없다. 컨테이너 안이든 호스트든 그냥 python3 로 돌면 된다.
 
 사용법
   python3 diag_udp_dump.py --port 9109
