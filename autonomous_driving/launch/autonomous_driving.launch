@@ -91,6 +91,7 @@
   <arg name="limit_log"         default="true"/>   <!-- 어느 속도 제약이 이겼는지 logs/speed_limits.csv 에 기록(진단) -->
   <arg name="frenet_mission"    default="true"/>  <!-- 정적장애물 미션을 Frenet 의 정해진 기동으로 처리(true) / 기존 lattice 에 맡김(false). planner:=frenet 일 때만 의미 -->
   <arg name="planner"           default="frenet"/>  <!-- frenet(기본, 2026-10-02) | lattice: frenet 이면 일반 도로는 Frenet 비용 기반 플래너가, 고속도로/미션 구간은 기존 lattice 가 /lattice_path 를 낸다(path_mux). lattice 는 예전 동작 그대로 -->
+  <arg name="highway_planner"   default="lattice"/>  <!-- lattice(기존) | fot: 고속도로 안을 FOT 추월(fot_planner)이 운전. planner:=frenet 일 때만 의미. docs/27-fot_highway_overtake.md -->
   <arg name="frenet_shadow"     default="false"/>  <!-- 새 Frenet 비용 기반 플래너를 그림자로 같이 띄운다(/frenet_path, 제어는 안 씀). logs/frenet_shadow.csv 에 lattice 와 비교 기록 -->
   <arg name="interrupt"         default="true"/>  <!-- 내 경로에 끼어들 차 예측(구간 구분 없음). 기본 true (2026-10-04) -->
   <arg name="merge_lat_accel"   default="6.5"/>  <!-- 차로 합류 곡선 횡가속 예산 [m/s^2]. 클수록 옆 차로에 빨리 들어간다(예전 일반 회피 예산 2.94) -->
@@ -308,6 +309,12 @@
   <node if="$(eval arg('planner') == 'frenet')" pkg="autonomous_driving" type="path_mux.py" name="path_mux" output="screen">
     <!-- frenet_mission:=true 면 미션 반경도 Frenet 이 운전한다(반경 0). false 면 55m 는 lattice -->
     <param name="lattice_zone_r" value="$(eval 0.0 if arg('frenet_mission') else 55.0)"/>
+    <param name="highway_src" value="$(arg highway_planner)"/>
+  </node>
+  <!-- 고속도로 추월 FOT: /fot_path + /speed_limit/avoid_fot -> path_mux. 못 내면 path_mux 가 lattice 로 넘어간다 -->
+  <node if="$(eval arg('planner') == 'frenet' and arg('highway_planner') == 'fot')" pkg="autonomous_driving"
+        type="fot_planner.py" name="fot_planner" output="screen">
+    <param name="cruise_speed_kmh" value="$(arg top_speed_kph)"/>
   </node>
 
   <!-- ACC + behavior_fsm: 종방향. acc:=false 로 끄면 둘 다 꺼지고 path_tracker 가
