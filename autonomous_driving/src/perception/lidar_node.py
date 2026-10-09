@@ -48,7 +48,15 @@ LIDAR_HEIGHT_M = LIDAR_MOUNT_Z - VEHICLE_Z_GROUND_OFFSET  # 지면 기준 실제
 # 평평한 여유값으로는 가까운 거리에 맞추면 먼 거리에서 지면이 못 걸러지고, 먼 거리에
 # 맞추면 가까운 거리의 저고도 장애물(연석/콘 등)이 잘려나간다. 그래서
 # "기본 여유 + 거리 * tan(안전각도)" 형태의 거리비례 여유로 바꿔 양쪽을 동시에 만족.
-GROUND_MARGIN_BASE_M = 0.15     # 거리 0 부근 여유(기존 평평한 값과 동일 - 노이즈/미세굴곡용)
+# 2026-10-10: 0.15 -> 0.08. 19m 거리 박스에서 위 한 줄(z=-0.34)은 문턱을 넘었는데 바로
+# 아래 줄(z=-1.03~-1.07)이 0.03~0.07m 차이로 못 넘어서 따로 떨어져 있었다(DBSCAN은
+# x,y만 보고 묶으므로, 같은 x,y에 z만 다른 두 줄은 둘 다 obstacle_points 에 들어오기만
+# 하면 보통 하나로 묶인다 - 아래 줄이 애초에 obstacle_points 에서 빠져서 묶일 점이 없었던
+# 것). 이 상수는 거리비례(GROUND_MARGIN_ANGLE_DEG, 건드리면 안 되는 쪽 - 2026-10-09
+# 실측으로 확인됨)가 아니라 거리 0 부근 고정 여유라 먼 거리 유령 클러스터 위험과는 무관.
+# 대가: 가까운 거리 지면 노이즈/미세굴곡을 거르는 여유가 그만큼 줄어든다 - 가까운 거리에서
+# 가짜 클러스터가 늘면 이 값을 다시 올릴 것.
+GROUND_MARGIN_BASE_M = 0.08      # 거리 0 부근 여유(노이즈/미세굴곡용)
 GROUND_MARGIN_ANGLE_DEG = 1.0   # 가정하는 잔차 피치오차 (2026-10-04: 1.5 -> 1.0, 터널은 좋아졌으나
                                 # 전방 장애물 원거리 인지가 가까워져야 되는 회귀 발견 - 터널 벽은
                                 # 보통 근거리에서 붙는 문제라 각도를 낮춰도 터널 개선은 거의 유지되면서
@@ -71,6 +79,16 @@ DBSCAN_MIN_SAMPLES = 5
 # 사람/차량/신호등 기둥 등 실제 관심 물체는 이보다 훨씬 큼.
 MIN_CLUSTER_HEIGHT_M = 0.3
 
+# 2026-10-10: 위 MIN_CLUSTER_HEIGHT_M은 "클러스터 안의 점들이 z로 얼마나 퍼져있나"만
+# 본다. 근데 먼 거리에서는 VLP-16 수직 빔이 성겨서, 진짜 1m짜리 박스도 지면문턱을
+# 넘긴 뒤 딱 한 줄(=점들이 거의 같은 높이)만 남는 경우가 있다 - 실측 확인됨(19m 거리
+# 박스, 문턱 통과한 점 19개가 전부 z 차이 0.003m 이내, 그래서 height<0.3 에 걸려
+# 통째로 버려짐). 한 줄만 남았다고 "연석처럼 납작하다"는 게 아니라 "라이다가 그 높이만
+# 때렸다"는 것뿐이라, 폭(height)만으로 연석과 구분이 안 된다.
+#   연석은 지면 바로 위에만 있을 수 있다는 물리적 사실을 대신 쓴다: 클러스터의 가장 높은
+#   점이 지면문턱보다 이만큼 이상 떠 있으면, 내부 폭이 좁아도 연석일 수 없으니 통과시킨다.
+MIN_ELEVATION_ABOVE_GROUND_M = 0.3
+
 # OBB 방향(yaw) 추정(L-shape fitting)은 cluster_geometry.py로 분리됨 - object_fusion_node.py도
 # 같은 알고리즘을 재사용하기 때문(2026-09-24).
 
@@ -81,11 +99,19 @@ MIN_CLUSTER_HEIGHT_M = 0.3
 # 뜻)을 찾아 그 자리에서 분할 - 참고 자료(세종대 AIV 기술보고서)의 "PCA 주축 최대 간극
 # 기준 분할"과 같은 원리(2026-10-04).
 GAP_SPLIT_MIN_LENGTH_M = 2.0  # 이보다 짧은 클러스터는 분할 검토 대상에서 제외(작은 물체 보호)
-# ⚠️ 이 값은 반드시 DBSCAN_EPS_M(0.5)보다 작아야 함 - DBSCAN이 체인으로 연결한 두 점
+# ⚠️ 이 값은 반드시 DBSCAN_EPS_M(0.8)보다 작아야 함 - DBSCAN이 체인으로 연결한 두 점
 # 사이 실제 거리는 정의상 항상 eps 이하라서, 기준을 eps보다 높게 잡으면 애초에 분할이
 # 하나도 안 걸림(2026-10-04 실측으로 확인된 설계 실수 - 첫 시도 때 0.6으로 뒀다가
 # 전혀 안 쪼개져서 eps보다 작은 값으로 재조정).
-GAP_SPLIT_THRESHOLD_M = 0.35  # 주축 정렬 후 인접 점 사이 간격이 이보다 크면 그 지점에서 분할
+#
+# 2026-10-10: 0.35 -> 0.20. GROUND_MARGIN_BASE_M 을 0.15->0.08로 낮추면서(박스 장애물
+# 살리려고) 가드레일/연석 근처 점이 더 촘촘하게 살아남게 됐고, 그 결과 간극이 좁아져서
+# 0.35 문턱을 넘는 후보가 거의 안 생기거나(실측: 9.93m/560점짜리 가드레일 클러스터가
+# 하나도 안 쪼개짐 - 유일한 후보 간극이 0.353m로 문턱을 간신히 넘었지만 한쪽 끝에 몰려
+# 있어 min_samples 조건에 걸려 기각됨) 후보가 하나뿐이라 분할이 실패하기 쉬웠다. 같은
+# 클러스터의 실제 간격 분포(0.35,0.33,0.25,0.22,0.21,0.21,0.20...)를 보면 0.20 부근에
+# 후보가 여러 개 더 있어서, 문턱을 낮추면 분할 성공 확률이 올라간다.
+GAP_SPLIT_THRESHOLD_M = 0.20  # 주축 정렬 후 인접 점 사이 간격이 이보다 크면 그 지점에서 분할
 
 
 class LidarNode:
@@ -109,6 +135,8 @@ class LidarNode:
         self.dbscan_eps = rospy.get_param('~dbscan_eps', DBSCAN_EPS_M)
         self.dbscan_min_samples = rospy.get_param('~dbscan_min_samples', DBSCAN_MIN_SAMPLES)
         self.min_cluster_height = rospy.get_param('~min_cluster_height', MIN_CLUSTER_HEIGHT_M)
+        self.min_elevation_above_ground = rospy.get_param(
+            '~min_elevation_above_ground', MIN_ELEVATION_ABOVE_GROUND_M)
         self.tunnel_ground_margin_angle_rad = np.radians(
             rospy.get_param('~tunnel_ground_margin_angle_deg', TUNNEL_GROUND_MARGIN_ANGLE_DEG))
         self.tunnel_min_cluster_height = rospy.get_param('~tunnel_min_cluster_height', TUNNEL_MIN_CLUSTER_HEIGHT_M)
@@ -189,7 +217,14 @@ class LidarNode:
             for cluster_points in self._split_by_gap(raw_cluster_points, self.dbscan_min_samples):
                 cluster = cluster_geometry.describe_cluster(cluster_points)
                 if cluster['height'] < min_height:
-                    continue  # 연석 등 낮은 턱 걸러냄
+                    # 폭(z퍼짐)만으론 "진짜 납작한 연석"이랑 "라이다가 한 줄만 때린 먼 장애물"을
+                    # 못 가린다 - 지면에서 확실히 떠 있으면(연석은 물리적으로 못 그럴 높이) 살려준다.
+                    cluster_grav_z = (cluster_points @ self.gravity_rotation.T)[:, 2]
+                    cluster_horiz = np.linalg.norm(cluster_points[:, :2], axis=1)
+                    cluster_ground = -LIDAR_HEIGHT_M + self.ground_margin_base + cluster_horiz * np.tan(angle_rad)
+                    elevation = float((cluster_grav_z - cluster_ground).max())
+                    if elevation < self.min_elevation_above_ground:
+                        continue  # 연석 등 낮은 턱 걸러냄
                 cluster['points'] = cluster_points  # object_fusion_node 정밀 병합용 원본 포인트
                 clusters.append(cluster)
                 kept_points.append(cluster_points)
