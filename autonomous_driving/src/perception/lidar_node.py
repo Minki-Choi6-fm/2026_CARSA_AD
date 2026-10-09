@@ -3,6 +3,7 @@ import numpy as np
 import rospy
 import sensor_msgs.point_cloud2 as pc2
 from sensor_msgs.msg import PointCloud2, Imu
+from std_msgs.msg import Bool
 from geometry_msgs.msg import Point, Vector3
 from visualization_msgs.msg import Marker, MarkerArray
 from sklearn.cluster import DBSCAN
@@ -53,6 +54,14 @@ GROUND_MARGIN_ANGLE_DEG = 1.0   # 가정하는 잔차 피치오차 (2026-10-04: 
                                 # 보통 근거리에서 붙는 문제라 각도를 낮춰도 터널 개선은 거의 유지되면서
                                 # 원거리(60m)에서 커지는 여유값만 줄여 원거리 인지 저하를 완화)
 
+# 2026-10-07: 터널 안(GPS 음영구간) 전용 값. 터널 노면은 평평하고 연석이 없는데, 위의 거리비례 문턱 때문에 낮은 장애물(높이
+# 0.5~0.9m 블록)이 약 19m 안에서야 잡히고 깜빡였다(58km/h 에서 충돌 1.2초 전 - 정지에 약 22m 필요, tunnel_obstacle.bag).
+# 높이 h 인 물체가 보이는 최대 거리 = (h - base - min_height) / tan(angle): 0.7m 블록 기준 일반 약 14m -> 터널 약 41m.
+# 대가: 피치 잔차가 남아 있으면 먼 거리 노면이 문턱을 넘어 가짜 클러스터가 될 수 있다(터널에서 확인 필요). 되돌리려면 launch/파라미터에서
+# tunnel_ground_margin_angle_deg, tunnel_min_cluster_height 를 일반값(1.0, 0.3)으로 둔다.
+TUNNEL_GROUND_MARGIN_ANGLE_DEG = 0.5
+TUNNEL_MIN_CLUSTER_HEIGHT_M = 0.2
+
 # ---- DBSCAN 클러스터링 ----
 DBSCAN_EPS_M = 0.8
 DBSCAN_MIN_SAMPLES = 5
@@ -100,6 +109,10 @@ class LidarNode:
         self.dbscan_eps = rospy.get_param('~dbscan_eps', DBSCAN_EPS_M)
         self.dbscan_min_samples = rospy.get_param('~dbscan_min_samples', DBSCAN_MIN_SAMPLES)
         self.min_cluster_height = rospy.get_param('~min_cluster_height', MIN_CLUSTER_HEIGHT_M)
+        self.tunnel_ground_margin_angle_rad = np.radians(
+            rospy.get_param('~tunnel_ground_margin_angle_deg', TUNNEL_GROUND_MARGIN_ANGLE_DEG))
+        self.tunnel_min_cluster_height = rospy.get_param('~tunnel_min_cluster_height', TUNNEL_MIN_CLUSTER_HEIGHT_M)
+        self.in_tunnel = False
 
         self.filtered_pub = rospy.Publisher('/lidar/filtered_points', PointCloud2, queue_size=1)
         self.marker_pub = rospy.Publisher('/lidar/cluster_markers', MarkerArray, queue_size=1)
@@ -109,6 +122,15 @@ class LidarNode:
         # 동일한 이유로 buff_size를 키워둠 (지연 누적 방지).
         rospy.Subscriber('/lidar/points', PointCloud2, self._on_cloud, queue_size=1, buff_size=2**24)
         rospy.Subscriber('/imu', Imu, self._on_imu, queue_size=1)
+        rospy.Subscriber('/localization/gps_shadow', Bool, self._on_shadow, queue_size=1)
+
+    def _on_shadow(self, msg):
+        if msg.data != self.in_tunnel:
+            rospy.loginfo('[lidar] 터널(GPS 음영) %s -> 지면 문턱 %.1f도/최소 높이 %.2fm 적용',
+                          '진입' if msg.data else '이탈',
+                          np.degrees(self.tunnel_ground_margin_angle_rad if msg.data else self.ground_margin_angle_rad),
+                          self.tunnel_min_cluster_height if msg.data else self.min_cluster_height)
+        self.in_tunnel = msg.data
 
     def _on_imu(self, imu_msg):
         q = imu_msg.orientation
@@ -143,8 +165,10 @@ class LidarNode:
         # IMU-라이다 타임스탬프 비동기로 남는 잔차 피치오차가 거리에 비례해 높이오차를
         # 키우므로(위 GROUND_MARGIN_* 주석 참고), 문턱도 각 점의 수평거리에 비례해 키운다.
         horiz_range = np.linalg.norm(roi_points[:, :2], axis=1)
+        angle_rad = self.tunnel_ground_margin_angle_rad if self.in_tunnel else self.ground_margin_angle_rad
+        min_height = self.tunnel_min_cluster_height if self.in_tunnel else self.min_cluster_height
         dynamic_ground_thresh = (-LIDAR_HEIGHT_M + self.ground_margin_base
-                                  + horiz_range * np.tan(self.ground_margin_angle_rad))
+                                  + horiz_range * np.tan(angle_rad))
         obstacle_points = roi_points[gravity_z > dynamic_ground_thresh]
 
         if obstacle_points.shape[0] < self.dbscan_min_samples:
@@ -164,7 +188,7 @@ class LidarNode:
             raw_cluster_points = obstacle_points[labels == label]
             for cluster_points in self._split_by_gap(raw_cluster_points, self.dbscan_min_samples):
                 cluster = cluster_geometry.describe_cluster(cluster_points)
-                if cluster['height'] < self.min_cluster_height:
+                if cluster['height'] < min_height:
                     continue  # 연석 등 낮은 턱 걸러냄
                 cluster['points'] = cluster_points  # object_fusion_node 정밀 병합용 원본 포인트
                 clusters.append(cluster)

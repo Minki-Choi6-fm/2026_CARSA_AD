@@ -41,7 +41,7 @@ def permitted(index, colors):
 
 class TrafficStop:
     def __init__(self, stops, loop_length, params=None, timeout=0.5,
-                 go_confirm=0.5, pass_margin=5.0, max_position_step=10.0):
+                 go_confirm=0.5, pass_margin=5.0, max_position_step=10.0, jump_recover_s=1.0):
         self.params = params or LimitParams()
         values = (loop_length, self.params.brake_accel, self.params.stop_margin,
                   self.params.lookahead, timeout, go_confirm, pass_margin,
@@ -55,6 +55,10 @@ class TrafficStop:
         self.stops, self.loop = stops, loop_length
         self.timeout, self.go_confirm = timeout, go_confirm
         self.pass_margin, self.max_position_step = pass_margin, max_position_step
+        # 위치가 순간이동(POSITION_JUMP)해도 영구 정지하지 않는다: 새 위치가 jump_recover_s 동안 연속으로 이어지면 새 위치로 다시 시작한다
+        # (터널 안에서 /odom 이 점프하자 신호등과 무관한 곳에서 영구 정지했다 - tunnel_obstacle.bag, 2026-10-07).
+        self.jump_recover_s = jump_recover_s
+        self.jump_since = None
         self.target = None
         self.s = self.position_stamp = self.observation_stamp = None
         self.go_since = None
@@ -63,6 +67,13 @@ class TrafficStop:
         self.fault = None
         self.state = 'WAIT_ODOM'
         self.distance = None
+
+    def clear_fault(self):
+        """위치가 다시 믿을 만해졌을 때(유효한 위치, 경로 근처) 위치 관련 고장을 풀고 현재 위치에서 처음부터 다시 판단한다."""
+        self.fault, self.jump_since = None, None
+        self.target = None
+        self.committed = self.holding = False
+        self.reset_observation()
 
     def reset_observation(self):
         self.go_since = self.observation_stamp = None
@@ -80,7 +91,15 @@ class TrafficStop:
             step = (s - self.s + self.loop / 2) % self.loop - self.loop / 2
             if abs(step) > self.max_position_step:
                 self.fault = 'POSITION_JUMP'
+                self.jump_since = stamp
+                self.s, self.position_stamp = s, stamp      # 새 위치를 기준으로 계속 따라간다(이전엔 옛 위치에 묶여 영영 복구 안 됐다)
                 return
+            if (self.fault == 'POSITION_JUMP' and self.jump_since is not None
+                    and stamp - self.jump_since >= self.jump_recover_s):
+                self.fault, self.jump_since = None, None
+                self.target = None
+                self.committed = self.holding = False
+                self.reset_observation()
         self.s, self.position_stamp = s, stamp
 
     def observe(self, colors, stamp, now):
@@ -101,6 +120,11 @@ class TrafficStop:
         self.go_samples += 1
 
     def tick(self, now):
+        if self.fault == 'POSITION_JUMP' and self.s is not None:
+            # 점프 직후 복구 대기 중: 정지선이 가까울 때만 선다(위치를 못 믿으니 신호를 놓칠 수 있다). 멀면 그대로 달린다.
+            _, near = next_stop_line(self.s, [r[0] for r in self.stops], self.loop)
+            self.state = self.fault
+            return 0.0 if near <= self.params.lookahead else NO_LIMIT
         if self.fault:
             self.state = self.fault
             return 0.0

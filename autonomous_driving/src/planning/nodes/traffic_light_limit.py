@@ -79,6 +79,9 @@ class TrafficLightLimit:
                 self.core.fault = 'OFF_ROUTE'
                 return
             self.manager.current_waypoint = index
+            if self.core.fault in ('INVALID_POSITION', 'OFF_ROUTE'):
+                rospy.logwarn('[tl_stop] 위치가 다시 유효하다 - %s 해제', self.core.fault)
+                self.core.clear_fault()       # 이 둘은 일시적일 수 있다. 래치하면 신호등과 무관한 곳에서 영구 정지한다
             self.core.update_position(self.cum[index], msg.header.stamp.to_sec())
 
     def tick(self, _event):

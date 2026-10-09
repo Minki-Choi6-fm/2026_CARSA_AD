@@ -605,6 +605,9 @@ public:
         pnh.param("far_open", far_open_, 27.0);        // m, 라이다 시야(30m) 근처 - 이만큼 보이면 "벽이 계속된다"
         pnh.param("anchor_tau", anchor_tau_, 0.3);     // s
         pnh.param("use_anchor", use_anchor_, true);
+        pnh.param("anchor_r_lo", anchor_r_lo_, 0.6);       // 진짜 진행 / 추측항법 진행 의 하한(시뮬 배속 r 의 하한)
+        pnh.param("anchor_r_hi", anchor_r_hi_, 1.1);       // 상한
+        pnh.param("anchor_slack", anchor_slack_, 5.0);     // m
         // 시뮬 속도 r 모델 (2026-10-04): 속도는 시뮬 시간, dt 는 벽시계라 시뮬이 느려지면 음영 거리 적분이 1/r 배 앞서간다.
         // 별도 추정 노드/토픽 없이, /ego_status 수신율(Hz)에서 r 을 구한다. 한 PC 의 GT 녹화 4개(123개 창) 실측:
         // 40Hz 이상 r=1.00, 25Hz r~0.83, 20Hz r~0.71, 17Hz r~0.67, 잔차 표준편차 0.04 -> r = a + b*Hz (1 상한).
@@ -895,8 +898,20 @@ private:
                         if (wall_far_ >= far_open_) {
                             along_track_ = std::min(along_track_, portal_along - far_open_);   // 상한
                         } else {
-                            const double k_a = 1.0 - std::exp(-dt / anchor_tau_);
-                            along_track_ += k_a * ((portal_along - wall_far_) - along_track_);  // 출구 위치에 맞춤
+                            // 벽 끝이 짧아졌다고 항상 출구 근처는 아니다: 급회피로 차 방향이 크게 틀어지거나 큰 차량이 시야를 가리면 벽 끝(far)이
+                            // 짧아진다(tunnel_obstacle.bag: 트럭 회피 중 far=26.8m 에서 /odom 이 16.7m 순간이동 -> 신호등 정지 래치로 정차).
+                            // 출구 앵커가 가리키는 진행거리(implied)는 추측항법 진행거리와 물리적으로 가능한 범위 안에서만 받는다:
+                            // 진짜 진행 = r x (추측항법 진행), r 은 시뮬 배속(실측 0.65~1.05, 터널 안에서 속도계가 시뮬 시간 기준이라 추측항법이 앞선다).
+                            const double implied = portal_along - wall_far_;
+                            if (implied >= anchor_r_lo_ * along_track_ - anchor_slack_
+                                && implied <= anchor_r_hi_ * along_track_ + anchor_slack_) {
+                                const double k_a = 1.0 - std::exp(-dt / anchor_tau_);
+                                along_track_ += k_a * (implied - along_track_);  // 출구 위치에 맞춤
+                            } else {
+                                ROS_WARN_THROTTLE(1.0, "[localization/odom_blender] 출구 앵커 무시: 벽 끝 %.0fm 이 가리키는 진행 %.0fm 이 "
+                                                  "추측항법 진행 %.0fm 과 물리적으로 안 맞는다(가림/급회피 의심)",
+                                                  wall_far_, implied, along_track_);
+                            }
                         }
                     }
 
@@ -1007,6 +1022,7 @@ private:
     double wall_far_ = std::nan("");
     double portal_after_straight_ = 20.0, far_open_ = 27.0, anchor_tau_ = 0.3;
     bool use_anchor_ = true;
+    double anchor_r_lo_ = 0.6, anchor_r_hi_ = 1.1, anchor_slack_ = 5.0;
     bool use_rate_model_ = true;
     double rate_a_ = 0.401, rate_b_ = 0.01605, rate_min_ = 0.45;
     std::deque<double> ego_rx_times_;     // /ego_status 도착 시각(최근 1초)

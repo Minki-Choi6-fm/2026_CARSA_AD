@@ -41,6 +41,37 @@ class Drive(object):
 
 
 class TrafficStopTest(unittest.TestCase):
+    def test_position_jump_far_from_stop_line_does_not_stop_and_recovers(self):
+        d = Drive(make(2))
+        s = 1000.0
+        for _ in range(20):
+            d.step(s, None)
+            s += 0.8
+        s += 40.0                                    # /odom 점프
+        d.step(s, None)
+        self.assertEqual(d.ts.fault, 'POSITION_JUMP')
+        self.assertGreaterEqual(d.limit, NO_LIMIT)   # 정지선이 멀면 서지 않는다
+        for _ in range(30):                          # 이후 연속으로 이어지는 위치
+            s += 0.8
+            d.step(s, None)
+        self.assertIsNone(d.ts.fault)                # 자동 복구
+        self.assertGreaterEqual(d.limit, NO_LIMIT)
+
+    def test_position_jump_near_stop_line_stops_until_recovered(self):
+        d = Drive(make(2))
+        s = 260.0
+        for _ in range(10):
+            d.step(s, ['RED'])
+            s += 0.8
+        d.step(s + 30.0, ['RED'])                    # 정지선(315.9) 18m 앞으로 점프
+        self.assertEqual(d.limit, 0.0)
+        s += 30.0
+        for _ in range(30):
+            s += 0.1
+            d.step(s, ['RED'])
+        self.assertIsNone(d.ts.fault)                # 복구돼도 빨간불이면 정상 로직대로 선다
+        self.assertLess(d.limit, NO_LIMIT)
+
     def approach_and_stop(self, d):
         s = 300.0
         for _ in range(40):

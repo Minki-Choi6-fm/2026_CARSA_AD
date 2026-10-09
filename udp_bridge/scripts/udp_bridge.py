@@ -76,7 +76,7 @@ from std_msgs.msg import Float64MultiArray, Header, String
 #   그냥 실행해도) 아래 소스 IP 필터가 자동으로 이 주소 기준으로 켜진다.
 #   구성이 바뀌면(예: 다른 대회장 IP 대역) rosrun/launch에서
 #   _dest_ip:=<시뮬 PC 주소> 로 덮어쓸 것 - 그 값 기준으로 필터도 같이 바뀐다.
-DEST_IP_DEFAULT = "192.168.10.1"
+DEST_IP_DEFAULT = "127.0.0.1"
 
 CTRL_CMD_PORT = 9093  # MORAI Network Settings 의 Host PORT 와 일치해야 함
 
