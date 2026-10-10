@@ -38,6 +38,81 @@ RANSAC_ITERS = 60
 MAX_SLOPE_DIFF = 0.04        # 두 벽 기울기 차 (rad 근사)
 WIDTH_MIN, WIDTH_MAX = 3.0, 14.0
 
+# 관측 게이팅 (2026-10-10) - fit_walls()는 매 틱 처음부터 다시 RANSAC을 돌리기 때문에,
+# 장애물이 우연히 벽 쪽 점에 섞여 들어가거나 라이다 노이즈로 한 틱만 기울기가 틀어지면
+# e_c/dpsi가 그대로 튀어 OdomBlender(localization_node.cpp)의 /odom 횡위치가 같이 튄다.
+# "직전에 받아들인 관측과 이번 관측이 이 이상 다르면 일단 의심한다" 는 예측-게이팅을 추가한다.
+GATE_E_C_M = 0.8              # [m] 직전 e_c와 이 이상 벌어지면 1차로 의심
+GATE_DPSI_DEG = 5.0            # [deg] 직전 dpsi와 이 이상 벌어지면 1차로 의심
+GATE_REINIT_N = 3              # 연속으로 이만큼 벌어지면 "진짜 바뀐 것"으로 보고 재초기화
+CONF_HISTORY = 8               # 신뢰도(분산) 판단에 쓰는 최근 채택 관측 개수
+CONF_STD_MAX_M = 0.15          # [m] 최근 e_c 표준편차가 이 밑이어야 "안정적"
+
+
+class WallGate(object):
+    """fit_walls() 결과를 틱 간 예측-게이팅한다. 노드 쪽에서 틱마다 update() 호출.
+
+    왜 별 클래스로 뺐나: fit_walls() 자체는 순수 함수(입력->출력)로 테스트하기 쉬운 채로
+    남겨두고, "이전 틱을 기억한다"는 상태(테스트하려면 여러 틱을 순서대로 넣어봐야 하는
+    종류)만 여기 모은다 - 테스트 파일에서 둘을 독립적으로 검증할 수 있게.
+    """
+
+    def __init__(self):
+        self.last = None          # {'e_c','dpsi'} 직전에 "채택"한 관측
+        self.mismatch_count = 0
+        self.history = []         # 최근 채택된 e_c (분산 판단용)
+
+    def reset(self):
+        self.__init__()
+
+    def update(self, r):
+        """r: fit_walls() 반환 dict. 반환: r을 복사해 'gated'(이번 틱 관측을 버리고 직전값으로
+        대체했는가)와 'confident'(회피 등 중요한 판단에 써도 되는 신뢰도)를 덧붙인 dict.
+        r['valid']가 False면(벽을 아예 못 찾음) 게이팅 상태는 그대로 두고 통과시킨다 - "관측이
+        없다"와 "관측이 의심스럽다"는 다르게 다뤄야 한다."""
+        out = dict(r)
+        out['gated'] = False
+        out['confident'] = False
+        if not r['valid']:
+            out['confident'] = False
+            return out
+
+        if self.last is None:
+            self._accept(r)
+            out['confident'] = False   # 첫 관측은 비교 대상이 없어 아직 불확실로 둔다
+            return out
+
+        d_e = abs(r['e_c'] - self.last['e_c'])
+        d_dpsi = math.degrees(abs(math.atan2(math.sin(r['dpsi'] - self.last['dpsi']),
+                                             math.cos(r['dpsi'] - self.last['dpsi']))))
+        if d_e > GATE_E_C_M or d_dpsi > GATE_DPSI_DEG:
+            self.mismatch_count += 1
+            if self.mismatch_count >= GATE_REINIT_N:
+                self._accept(r)        # 연속으로 계속 벌어짐 - 노이즈가 아니라 실제 변화
+            else:
+                out['e_c'] = self.last['e_c']
+                out['dpsi'] = self.last['dpsi']
+                out['gated'] = True
+                out['confident'] = self._is_stable()
+                return out
+        else:
+            self._accept(r)
+
+        out['confident'] = self._is_stable()
+        return out
+
+    def _accept(self, r):
+        self.last = {'e_c': r['e_c'], 'dpsi': r['dpsi']}
+        self.mismatch_count = 0
+        self.history.append(r['e_c'])
+        if len(self.history) > CONF_HISTORY:
+            self.history.pop(0)
+
+    def _is_stable(self):
+        if len(self.history) < CONF_HISTORY:
+            return False
+        return float(np.std(self.history)) < CONF_STD_MAX_M
+
 
 def to_car_frame(points_lidar):
     """lidar 프레임 Nx3 -> 뒷차축 기준 차 프레임 (x 만 평행이동)."""

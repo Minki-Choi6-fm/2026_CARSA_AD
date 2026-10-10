@@ -127,6 +127,17 @@ class LanePathFusion(object):
         self.lane_stamp = None
         self.lane_all_stamp = None
 
+        # 2026-10-10: 차선 중앙보정 디바운스. pick_boundaries()는 틱마다 다시 고르다보니
+        # (히스테리시스 없음) 양쪽 선이 한 틱만 안 보여도 그 즉시 전역경로로 꺼지고, 다음
+        # 틱에 다시 보이면 차선중앙으로 돌아오는 식으로 매 틱 번갈아 - 터널 출구 등에서
+        # 실측(2026-10-10 tunnel_exit_behavior.bag)으로 확인: /local_path_corrected 헤딩이
+        # -140~-167도 사이를 틱마다 오가며 조향이 요동침. 최근 hold_duration 안에 유효하게
+        # 찾은 left/right가 있으면 이번 틱에 못 찾아도 그걸 그대로 재사용해 짧은 끊김을 덮는다.
+        self.lane_hold_duration = rospy.get_param('~lane_hold_duration', 0.5)
+        self._held_left = None
+        self._held_right = None
+        self._held_stamp = None
+
         self.pub = rospy.Publisher('/local_path_corrected', Path, queue_size=1)
         # RViz: 검출된 선 전부(보라) / 채택한 경계(청록, 가정한 선은 자홍) / 기준경로(흰색) / 상태 글자
         # (노랑/주황/초록/빨강/회색은 다른 표시(객체, lattice 후보)가 이미 써서 피했다)
@@ -291,6 +302,12 @@ class LanePathFusion(object):
                 self.width_est.update(info.get('width'))
         elif self._fresh(self.lane_stamp, self.lane_timeout, now):
             left, right = self.left_line, self.right_line
+
+        if left is not None and right is not None:
+            self._held_left, self._held_right = left, right
+            self._held_stamp = now
+        elif self._fresh(self._held_stamp, self.lane_hold_duration, now):
+            left, right = self._held_left, self._held_right
 
         # 차선을 못 쓰면 기준경로로 폴백한다 (고속도로 안이면 지금 차로의 측량 중앙선,
         # 그 밖이면 전역경로 그대로).

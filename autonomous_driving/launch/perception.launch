@@ -76,7 +76,7 @@
          ※ best.pt 는 repo 안에 있으므로 인터넷 의존이 없다. -->
   <node if="$(arg camera)" pkg="autonomous_driving" type="run_camera_detection_39.sh"
         name="camera_detection_node" output="screen">
-    <param name="model_path"     value="$(find autonomous_driving)/src/perception/weights/best4.pt"/>
+    <param name="model_path"     value="$(find autonomous_driving)/src/perception/weights/best5.pt"/>
     <param name="img_size"       value="640"/>
     <param name="conf_threshold" value="0.4"/>
   </node>
