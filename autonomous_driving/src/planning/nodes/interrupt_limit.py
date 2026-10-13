@@ -24,7 +24,7 @@ import numpy as np
 import rospy
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import ColorRGBA, Float64
+from std_msgs.msg import Bool, ColorRGBA, Float64
 from visualization_msgs.msg import Marker, MarkerArray
 from morai_msgs.msg import Detection2DArray, RecognizedObjectArray
 
@@ -68,6 +68,11 @@ class InterruptLimit(object):
         self.objs_msg = None
         self.objs_stamp = None
         self.tracks = {}       # id -> (Track, last_seen)
+        # 고속도로 무제한 구간(speed_zone_limit.py)에서는 차선변경이 없어 항상 직진이므로
+        # 회전율 추정을 끄고 직진 예측만 쓴다 (lib/path_conflict.py Track.update 참고).
+        # 교차로/회전교차로(zone 밖)는 기존 회전율 모델 그대로.
+        self.in_free_zone = False
+        rospy.Subscriber('/zone/unlimited', Bool, self.free_zone_cb, queue_size=1)
         self.pm = PedParams()                 # 보행자 모델 파라미터(lib/ped_model.py 에 출처 정리)
         self.pm.risk_speed = rospy.get_param('~ped_risk_speed', self.pm.risk_speed)
         self.pm.stop_margin = rospy.get_param('~ped_stop_margin', self.pm.stop_margin)
@@ -109,6 +114,9 @@ class InterruptLimit(object):
     def local_cb(self, msg):
         self.local, self.local_stamp = msg, rospy.Time.now()
 
+    def free_zone_cb(self, msg):
+        self.in_free_zone = msg.data
+
     def camera_cb(self, msg):
         self.cam_msg, self.cam_stamp = msg, rospy.Time.now()
         self._feed(self._camera_measurements)
@@ -148,7 +156,8 @@ class InterruptLimit(object):
                 if o.type != TYPE_NPC:
                     continue
                 tr, _ = self.tracks.get(o.unique_id, (Track(), t))
-                omega = tr.update(t, o.velocity.x, o.velocity.y, self.p, o.center.x, o.center.y)
+                omega = tr.update(t, o.velocity.x, o.velocity.y, self.p, o.center.x, o.center.y,
+                                  straight_only=self.in_free_zone)
                 self.tracks[o.unique_id] = (tr, t)
                 # 예측에는 부드럽게 한 속도/위치를 쓴다(헤딩이 좌우로 흔들려 옆 차선 차가 내 차선으로 휘어 보이던 오탐 방지).
                 if tr.mature(self.p):

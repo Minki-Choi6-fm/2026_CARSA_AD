@@ -98,7 +98,10 @@ class Track(object):
         self.straight = False   # 최근 기록이 직진(헤딩 변화 데드밴드 안)이면 True - 방향을 긴 평균으로 잡는다
         self.raw = (0.0, 0.0)
 
-    def update(self, t, vx, vy, p, x=None, y=None):
+    def update(self, t, vx, vy, p, x=None, y=None, straight_only=False):
+        """straight_only=True면 회전율 추정을 아예 안 하고 0으로 고정한다(고속도로 무제한
+        구간 - /zone/unlimited. 차선 변경이 없어 항상 직진이라 회전율 추정은 노이즈만
+        만든다. 교차로/회전교차로에서는 False로 둬서 기존 회전율 모델을 그대로 쓴다)."""
         self.raw = (vx, vy)
         self.hist.append((t, vx, vy))
         while self.hist and t - self.hist[0][0] > p.hist_s:
@@ -107,6 +110,12 @@ class Track(object):
             self.pos.append((t, x, y))
             while self.pos and t - self.pos[0][0] > p.smooth_s:
                 self.pos.popleft()
+        if straight_only:
+            self.omega = 0.0
+            self.straight = True
+            self._update_smooth(t, p)
+            self._update_smooth_pos(t)
+            return self.omega
         speeds = [math.hypot(h[1], h[2]) for h in self.hist]
         target = None
         if len(self.hist) >= p.min_samples and min(speeds) >= p.turn_min_speed:
