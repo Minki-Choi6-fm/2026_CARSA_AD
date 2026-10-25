@@ -25,6 +25,8 @@
 #include "planning/acc_core.hpp"   // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
 #include "planning/road_core.hpp"  // 옆 차로 유무 - 도로 밖 후보를 거른다
 #include "planning/lane_merge_core.hpp"  // 알려진 차로감소 구간 선제 합류
+#include "planning/npc_speed_filter.hpp" // 타 차량 속도를 위치 기록으로 다시 구하고 신뢰도를 판정 (합류 판단 입력)
+#include <unordered_map>
 #include "object_adapter.hpp"   // /Object_topic -> PlanningObject (민준 Decision Layer)
 #include "decision_core.hpp"    // 객체 분류: Follow/Avoid/Stop/Boundary
 #include <ros/package.h>
@@ -65,6 +67,10 @@ public:
     //    모를 때 안 나가면 ACC 가 속도를 줄인다. 두 실패의 무게가 다르다.
     std::string lane_csv;
     pnh.param<double>("merge_lat_accel", merge_lat_accel_, merge_lat_accel_);
+    // 합류 판단에 쓰는 타 차량 속도를 위치 기록으로 다시 구해 안정화한다 (false 면 /Object_topic 보고 속도를 그대로 쓴다).
+    pnh.param<bool>("npc_speed_filter", use_npc_filter_, true);
+    pnh.param<double>("merge_commit_s", merge_params_.commit_s, merge_params_.commit_s);
+    pnh.param<double>("merge_ahead_margin", merge_params_.ahead_margin, merge_params_.ahead_margin);
     // 반응형 회피가 켜질 때 그 순간 상황을 CSV 로 남긴다(오작동 원인 추적용). 꺼도 주행에는 영향 없다.
     pnh.param<bool>("avoid_log", avoid_log_on_, true);
     {
@@ -343,7 +349,27 @@ private:
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
   //   바꿔놓은 값이라 실제 주행속도가 아니다. 속도는 계속 /ego_status 에서 받는다.
   void odomCb(const nav_msgs::Odometry::ConstPtr& m) { odom_ = *m; has_odom_ = true; }
-  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m) { objs_ = *m; has_obj_ = true; }
+  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m)
+  {
+    objs_ = *m;
+    has_obj_ = true;
+    // 합류용 타 차량 속도 추정 갱신 (도착 시각 기준). 인지가 보내는 값은 0.2초마다만 바뀌고 박스가 커지며 튀므로
+    // 반복 프레임을 걸러 최근 1.2초 위치로 다시 구한다 (planning/npc_speed_filter.hpp).
+    const double now = ros::Time::now().toSec();
+    for (const auto& n : objs_.npc_list) {
+      npc_speed::Obs o;
+      o.x = n.position.x;  o.y = n.position.y;
+      o.len = std::max(n.size.x, n.size.y);  o.wid = std::min(n.size.x, n.size.y);
+      o.heading_deg = n.heading;
+      npc_est_[n.unique_id] = npc_filter_.update(n.unique_id, now, o);
+    }
+    npc_filter_.prune(now);
+    for (auto it = npc_est_.begin(); it != npc_est_.end();) {
+      bool present = false;
+      for (const auto& n : objs_.npc_list) if (n.unique_id == it->first) { present = true; break; }
+      if (present) ++it; else it = npc_est_.erase(it);
+    }
+  }
 
   // 장애물 하나 = 위치 + 반경(size 반영)
   // 물체 하나. r 은 예전 원 근사(크기를 모를 때 폴백), len/wid/yaw 가 방향 있는 상자.
@@ -357,6 +383,12 @@ private:
   road::LaneTable lane_table_;
   lane_merge::LaneProfile merge_profile_;   // 실측 차로별 (s, 오프셋) 표
   lane_merge::MergeParams merge_params_;
+  bool use_npc_filter_ = true;                      // 타 차량 속도 안정화 사용 여부 (param npc_speed_filter)
+  npc_speed::NpcSpeedFilter npc_filter_;
+  std::unordered_map<int, npc_speed::Estimate> npc_est_;   // id -> 최신 속도 추정
+  // "뒤로 들어가기"로 정한 결정은 merge_params_.commit_s 동안 "앞으로 들어가기"로 번복하지 않는다.
+  ros::Time behind_commit_until_;
+  lane_merge::YieldPlan behind_plan_;
   ros::Publisher pub_target_lane_;                 // 지금 향하는 차로 (차선 융합이 그 차로를 기준으로 삼는다)
   int merge_latched_lane_ = 0;                      // 합류가 가능해져 향하기 시작한 차로 (도착/중단까지 유지)
   ros::Time latch_blocked_since_;
@@ -1369,6 +1401,7 @@ private:
       if (!in_range) {
         merge_tracker_.reset();   // 범위 밖이면 4차로부터 다시(다음 진입/다음 바퀴)
         yield_hist_.clear();
+        behind_commit_until_ = ros::Time();   // 결정 유지도 새로 시작
         merge_latched_lane_ = 0;
         { std_msgs::Int32 tl; tl.data = 0; pub_target_lane_.publish(tl); }
       } else {
@@ -1422,8 +1455,28 @@ private:
             st.half_w = std::max(0.5, 0.5 * std::min(n.size.x, n.size.y));
             st.speed_known = speed_known;
             if (speed_known) {
-              const double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
-              st.v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
+              double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
+              if (use_npc_filter_) {
+                // 보고 속도는 1~73km/h 로 뒤집힌다(2026-10-25 bag). 위치 기록으로 다시 구한 속도를 쓰고,
+                // 믿을 수 없으면(기록 부족/잔차 큼/박스가 커지는 중/헤딩이 흔들림) "속도 모름"으로 보수적으로 다룬다.
+                const auto it = npc_est_.find(n.unique_id);
+                if (it != npc_est_.end() && it->second.reliable) {
+                  vx_mps = it->second.vx;
+                  vy_mps = it->second.vy;
+                } else {
+                  st.speed_known = false;
+                  if (it != npc_est_.end() && it->second.has_rough) {
+                    // 믿지는 못하지만 위치 기록으로 구한 대략의 속도가 있다: 그 값을 중심으로 큰 오차를 두고 판단한다.
+                    st.rough = true;
+                    st.v_sigma = it->second.rsigma;
+                    st.v_s = std::cos(yaw_n) * it->second.rvx + std::sin(yaw_n) * it->second.rvy;
+                  }
+                  ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: id%d speed unreliable (%s) -> %s",
+                                    n.unique_id, it != npc_est_.end() ? it->second.why : "no-estimate",
+                                    st.rough ? "rough speed with wide margin" : "treated as unknown");
+                }
+              }
+              if (st.speed_known) st.v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
             }
             npcs.push_back(st);
           };
@@ -1439,8 +1492,25 @@ private:
 
           // 양보 계획: 지금 붙을지, 줄여서 기다렸다가 뒤로 붙을지, 속도 그대로 앞으로 붙을지.
           // (d_ego 는 전역경로 기준이라 local 프레임으로 환산해서 npcs 와 같은 기준으로 맞춘다.)
-          const lane_merge::YieldPlan plan = lane_merge::yieldPlan(
-              d_ego - d_path, next_off - d_path, s_ego_local, v_ego, npcs, merge_params_);
+          // 4차로 끝까지 남은 거리를 넘겨서, 끝 전에 합류가 끝나는 계획을 먼저 고르게 한다.
+          const double dist_to_deadline =
+              prof.curve(cur_lane).endS() - s_g - merge_params_.deadline_margin;
+          lane_merge::YieldPlan plan = lane_merge::yieldPlan(
+              d_ego - d_path, next_off - d_path, s_ego_local, v_ego, npcs, merge_params_, dist_to_deadline);
+          // 결정 유지 (2026-10-25): "뒤로 들어가기(속도를 줄여 보냄)"로 정했으면 commit_s 동안은 "앞으로 들어가기"로
+          // 번복하지 않는다. 상대 속도 추정이 한 번 흔들렸다고 갑자기 가속해서 옆으로 붙으면 나란히 되기 쉽다.
+          // 목표 차로가 비면(clear) 바로 합류해도 된다.
+          if (plan.found && !plan.clear) {
+            const ros::Time tnow = ros::Time::now();
+            if (!plan.ahead) {
+              behind_plan_ = plan;
+              behind_commit_until_ = tnow + ros::Duration(merge_params_.commit_s);
+            } else if (!behind_commit_until_.isZero() && tnow < behind_commit_until_) {
+              ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: keep 'behind' decision (ahead plan ignored, %.1fs left)",
+                                (behind_commit_until_ - tnow).toSec());
+              plan = behind_plan_;
+            }
+          }
           if (plan.found) {
             if (plan.wait <= 1e-9 && plan.v >= merge_params_.min_move_speed) {
               move_off = next_off;

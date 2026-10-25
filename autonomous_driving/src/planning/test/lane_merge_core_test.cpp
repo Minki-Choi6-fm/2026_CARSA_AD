@@ -3,6 +3,7 @@
 #include <fstream>
 #include <string>
 #include "planning/lane_merge_core.hpp"
+#include "planning/npc_speed_filter.hpp"
 
 using namespace lane_merge;
 
@@ -220,9 +221,10 @@ TEST(YieldPlan, NpcInOtherLaneIgnored) {
 }
 
 TEST(YieldPlan, SlowCarBehindUsFasterWeMergeAheadNowAtSpeed) {
-  // 목표 차로 10m 뒤에 느린 차(15m/s). 우리는 22m/s 라 속도 줄일 필요 없이 바로 앞으로 들어간다.
+  // 목표 차로 25m 뒤에 느린 차(15m/s). 우리는 22m/s 라 속도 줄일 필요 없이 바로 앞으로 들어간다.
+  // (2026-10-25: 앞으로 들어갈 때는 필요 간격에 5m 를 더 둔다. 예전 10m 뒤 차는 이제 조금 기다린다.)
   MergeParams p;
-  std::vector<NpcState> npcs = {{90.0, 3.5, 15.0}};
+  std::vector<NpcState> npcs = {{75.0, 3.5, 15.0}};
   YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 22.0, npcs, p);
   EXPECT_NEAR(r.wait, 0.0, 1e-9);
   EXPECT_GT(r.v, 21.0);
@@ -269,4 +271,300 @@ TEST(DeadlineSpeedLimit, EmergencyEnvelopeOnlyBindsNearTheEnd) {
   // 비상 제동용이라 차로 끝 50m 전에서는 22m/s(80km/h) 를 안 막는다.
   MergeParams p;
   EXPECT_GT(deadlineSpeedLimit(false, 60.0, p), 22.0);
+}
+
+
+// ============================================================================
+// 2026-10-25 고속도로 합류 개선 (lap_light.bag 분석 기반)
+// ============================================================================
+
+namespace {
+NpcState npcAt(double s, double v, bool known = true) {
+  NpcState n; n.s = s; n.d = 3.5; n.v_s = v; n.speed_known = known; return n;
+}
+}  // namespace
+
+TEST(YieldPlanAhead, PassingSlowCarAheadThenMergingAheadIsFlaggedAhead) {
+  // 18m 앞 옆 차로에서 14m/s 로 가는 차. 우리는 26m/s 로 먼저 지나간 뒤(기다림) 속도 유지한 채 앞으로 합류한다.
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(118.0, 14.0)}, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_TRUE(r.ahead);
+  EXPECT_GT(r.wait, 0.0);
+  EXPECT_GT(r.v, 25.0);
+}
+
+TEST(YieldPlanAhead, CarAheadThatWeCannotPassFirstMakesUsYieldBehind) {
+  // 18m 앞에서 22m/s: 접근 4m/s 라 먼저 지나가기 어렵다 -> 속도를 줄여 뒤로 합류(ahead=false).
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(118.0, 22.0)}, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_FALSE(r.ahead);
+  EXPECT_LT(r.v, 26.0);
+}
+
+TEST(YieldPlanAhead, ClearTargetLaneIsFlaggedClear) {
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {}, p);
+  EXPECT_TRUE(r.clear);
+  EXPECT_TRUE(r.ahead);
+  EXPECT_NEAR(r.wait, 0.0, 1e-9);
+}
+
+TEST(YieldPlanAhead, AheadMarginMakesTightMergeWaitLonger) {
+  // 10m 뒤에서 17.5m/s 로 오는 차 앞으로 들어가기: 여유(ahead_margin)를 빼면 더 일찍 들어가도 된다.
+  MergeParams a, b;
+  b.ahead_margin = 0.0; b.known_v_sigma = 0.0;
+  YieldPlan with = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(90.0, 17.5)}, a);
+  YieldPlan without = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(90.0, 17.5)}, b);
+  ASSERT_TRUE(with.found); ASSERT_TRUE(without.found);
+  EXPECT_GE(with.wait, without.wait);
+}
+
+TEST(YieldPlanWait, SearchReachesPastThreeSeconds) {
+  // 30m 앞, 14m/s: 먼저 지나가려면 3.5초를 기다려야 한다. 예전(1초 단위, 최대 3초)에는 이 계획을 못 찾았다.
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(130.0, 14.0)}, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_GT(r.wait, 3.0);
+  EXPECT_TRUE(r.ahead);
+  EXPECT_LE(r.wait, p.wait_max + 1e-9);
+}
+
+TEST(YieldPlanUnknown, CarAheadOfUsIsNotAssumedToMatchOurSpeed) {
+  // 18m 앞 속도 모르는 차: 예전에는 "우리와 같은 속도"로 보고 바로 합류(뒤에서 18m)했다.
+  // 실제로 느린 차면 나란히 되므로, 이제는 기다리거나 줄인다.
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(118.0, 0.0, false)}, p);
+  EXPECT_TRUE(r.found);
+  EXPECT_FALSE(r.wait == 0.0 && r.v >= 26.0);
+}
+
+TEST(YieldPlanUnknown, FarAheadOrFarBehindDoesNotForceBigSlowdown) {
+  MergeParams p;
+  YieldPlan far_ahead = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(150.0, 0.0, false)}, p);
+  EXPECT_NEAR(far_ahead.wait, 0.0, 1e-9);
+  EXPECT_GT(far_ahead.v, 22.0);
+  YieldPlan far_behind = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(60.0, 0.0, false)}, p);
+  EXPECT_NEAR(far_behind.wait, 0.0, 1e-9);
+  EXPECT_GT(far_behind.v, 26.0);
+}
+
+TEST(YieldPlanDeadline, InfiniteOrUnreachableDeadlineMatchesLegacyChoice) {
+  MergeParams p;
+  std::vector<NpcState> npcs = {npcAt(100.0, 26.0)};   // 바로 옆, 같은 속도
+  YieldPlan base = yieldPlan(0.0, 3.5, 100.0, 26.0, npcs, p);
+  YieldPlan inf = yieldPlan(0.0, 3.5, 100.0, 26.0, npcs, p, std::numeric_limits<double>::infinity());
+  YieldPlan tiny = yieldPlan(0.0, 3.5, 100.0, 26.0, npcs, p, 1.0);   // 마감을 지킬 계획이 없으면 예전 선택으로 돌아간다
+  EXPECT_NEAR(inf.v, base.v, 1e-9);   EXPECT_NEAR(inf.wait, base.wait, 1e-9);
+  EXPECT_NEAR(tiny.v, base.v, 1e-9);  EXPECT_NEAR(tiny.wait, base.wait, 1e-9);
+}
+
+TEST(YieldPlanDeadline, NeverPicksFasterWaitingPlanThanLegacyWhenDeadlineIsTight) {
+  // 마감이 가까우면 기다리는 동안 덜 가는(느린) 계획을 먼저 고른다.
+  MergeParams p;
+  std::vector<NpcState> npcs = {npcAt(100.0, 26.0)};
+  YieldPlan legacy = yieldPlan(0.0, 3.5, 100.0, 26.0, npcs, p);
+  YieldPlan tight = yieldPlan(0.0, 3.5, 100.0, 26.0, npcs, p, 120.0);
+  ASSERT_TRUE(legacy.found); ASSERT_TRUE(tight.found);
+  EXPECT_LE(tight.v, legacy.v + 1e-9);
+}
+
+// --- NpcSpeedFilter ---
+
+namespace {
+// 20Hz 메시지, 값은 0.2초마다만 바뀌는 계단 입력(인지 출력과 같은 형태). 직진 vx[m/s].
+npc_speed::Estimate feedStair(npc_speed::NpcSpeedFilter& f, double t_end, double vx, double len = 4.5,
+                              double wid = 1.8, double heading = 0.0, double noise = 0.0) {
+  npc_speed::Estimate e;
+  for (double t = 0.0; t <= t_end + 1e-9; t += 0.05) {
+    const double t_upd = std::floor(t / 0.2 + 1e-9) * 0.2;
+    npc_speed::Obs o;
+    o.x = 100.0 + vx * t_upd + ((static_cast<int>(t_upd / 0.2) % 2) ? noise : -noise);
+    o.y = 5.0;
+    o.len = len; o.wid = wid; o.heading_deg = heading;
+    e = f.update(7, t, o);
+  }
+  return e;
+}
+}  // namespace
+
+TEST(NpcSpeedFilter, StairInputWithConstantSpeedGivesAccurateReliableEstimate) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e = feedStair(f, 2.0, 12.0);
+  EXPECT_TRUE(e.reliable) << e.why;
+  EXPECT_NEAR(e.vx, 12.0, 0.8);
+  EXPECT_NEAR(e.vy, 0.0, 0.3);
+}
+
+TEST(NpcSpeedFilter, TooFewSamplesIsUnreliable) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e = feedStair(f, 0.35, 12.0);
+  EXPECT_FALSE(e.reliable);
+}
+
+TEST(NpcSpeedFilter, RepeatedIdenticalFramesDoNotCountAsSamples) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e;
+  for (int i = 0; i < 30; ++i) {   // 1.5초 동안 같은 값만 온다
+    npc_speed::Obs o; o.x = 100.0; o.y = 5.0; o.len = 4.5; o.wid = 1.8;
+    e = f.update(3, i * 0.05, o);
+  }
+  EXPECT_FALSE(e.reliable);
+}
+
+TEST(NpcSpeedFilter, FrozenValuesAfterMovingBecomeUnreliable) {
+  npc_speed::NpcSpeedFilter f;
+  EXPECT_TRUE(feedStair(f, 1.6, 12.0).reliable);
+  npc_speed::Estimate e;
+  for (double t = 1.65; t <= 2.6; t += 0.05) {   // 값이 멈춘 채 반복
+    npc_speed::Obs o; o.x = 100.0 + 12.0 * 1.6; o.y = 5.0; o.len = 4.5; o.wid = 1.8;
+    e = f.update(7, t, o);
+  }
+  EXPECT_FALSE(e.reliable);
+}
+
+TEST(NpcSpeedFilter, BoxGrowingWhileSeenPartiallyIsUnreliable) {
+  // id256 처럼 길이 1.9 -> 4.7m, 폭 0.2 -> 0.7m 로 커지는 중
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e;
+  for (double t = 0.0; t <= 1.8; t += 0.05) {
+    const double t_upd = std::floor(t / 0.2 + 1e-9) * 0.2;
+    npc_speed::Obs o;
+    o.x = 100.0 + 12.0 * t_upd; o.y = 5.0;
+    o.len = 1.9 + 1.5 * t_upd; o.wid = 0.2 + 0.28 * t_upd; o.heading_deg = -91.0;
+    e = f.update(5, t, o);
+  }
+  EXPECT_FALSE(e.reliable);
+  EXPECT_STREQ(e.why, "box");
+}
+
+TEST(NpcSpeedFilter, HeadingJumpsAreUnreliable) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e;
+  const double heads[] = {-91.0, -54.0, -76.0, -67.0, -95.0, -60.0};
+  for (double t = 0.0; t <= 1.2; t += 0.05) {
+    const int k = static_cast<int>(std::floor(t / 0.2 + 1e-9));
+    const double t_upd = k * 0.2;
+    npc_speed::Obs o; o.x = 100.0 + 12.0 * t_upd; o.y = 5.0; o.len = 4.5; o.wid = 1.8;
+    o.heading_deg = heads[k % 6];
+    e = f.update(9, t, o);
+  }
+  EXPECT_FALSE(e.reliable);
+  EXPECT_STREQ(e.why, "heading");
+}
+
+TEST(NpcSpeedFilter, JitteryPositionsAreUnreliable) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e = feedStair(f, 2.0, 12.0, 4.5, 1.8, 0.0, 1.3);   // 번갈아 +-1.3m 튐 (이동 2.4m/갱신과 상쇄돼 같은 값이 되지 않는 크기)
+  EXPECT_FALSE(e.reliable);
+  EXPECT_STREQ(e.why, "resid");
+}
+
+TEST(NpcSpeedFilter, HeadingWrapAroundIsNotAJump) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e = feedStair(f, 2.0, 12.0, 4.5, 1.8, 179.0);
+  EXPECT_TRUE(e.reliable) << e.why;
+  npc_speed::Estimate e2;
+  for (double t = 2.05; t <= 2.6; t += 0.05) {   // 179 -> -179 도 (2도 차이)
+    const double t_upd = std::floor(t / 0.2 + 1e-9) * 0.2;
+    npc_speed::Obs o; o.x = 100.0 + 12.0 * t_upd; o.y = 5.0; o.len = 4.5; o.wid = 1.8; o.heading_deg = -179.0;
+    e2 = f.update(7, t, o);
+  }
+  EXPECT_TRUE(e2.reliable) << e2.why;
+}
+
+TEST(NpcSpeedFilter, PruneDropsTracksNotSeenForAWhile) {
+  npc_speed::NpcSpeedFilter f;
+  feedStair(f, 1.0, 12.0);
+  EXPECT_EQ(f.size(), 1u);
+  f.prune(1.0 + 0.5);
+  EXPECT_EQ(f.size(), 1u);
+  f.prune(1.0 + 2.0);
+  EXPECT_EQ(f.size(), 0u);
+}
+
+TEST(NpcSpeedFilter, ReliabilityNeedsToHoldForConfirmTimeBeforeBeingTrusted) {
+  npc_speed::NpcSpeedFilter f;
+  // 샘플 4개(0.6초)가 모이는 순간부터 조건은 만족하지만, confirm_s(0.4초) 동안 유지된 뒤에야 신뢰한다.
+  npc_speed::Estimate early = feedStair(f, 0.7, 12.0);
+  EXPECT_FALSE(early.reliable);
+  EXPECT_STREQ(early.why, "confirm");
+  npc_speed::Estimate later = feedStair(f, 1.3, 12.0);
+  EXPECT_TRUE(later.reliable) << later.why;
+}
+
+TEST(NpcSpeedFilter, LosingReliabilityIsImmediateAndNeedsConfirmAgain) {
+  npc_speed::NpcSpeedFilter f;
+  ASSERT_TRUE(feedStair(f, 1.6, 12.0).reliable);
+  // 한 번 박스가 튀면 바로 불신
+  npc_speed::Obs o; o.x = 100.0 + 12.0 * 1.6 + 5.0; o.y = 5.0; o.len = 4.5; o.wid = 1.8;
+  npc_speed::Estimate e = f.update(7, 1.8, o);
+  EXPECT_FALSE(e.reliable);
+}
+
+// ============================================================================
+// 2차 보완 (2026-10-25, lap_merge_2.bag: 입구에서 v=1.8m/s 계획, 판단 뒤집힘)
+// ============================================================================
+
+TEST(NpcSpeedFilterRough, RoughSpeedIsAvailableWhileBoxIsGrowing) {
+  npc_speed::NpcSpeedFilter f;
+  npc_speed::Estimate e;
+  for (double t = 0.0; t <= 1.8; t += 0.05) {
+    const double t_upd = std::floor(t / 0.2 + 1e-9) * 0.2;
+    npc_speed::Obs o;
+    o.x = 100.0 + 12.0 * t_upd; o.y = 5.0;
+    o.len = 1.9 + 1.5 * t_upd; o.wid = 0.2 + 0.28 * t_upd; o.heading_deg = -91.0;
+    e = f.update(5, t, o);
+  }
+  EXPECT_FALSE(e.reliable);
+  ASSERT_TRUE(e.has_rough);
+  EXPECT_NEAR(e.rvx, 12.0, 2.5);   // 믿지는 못해도 대략의 크기는 맞다
+  EXPECT_GE(e.rsigma, 4.0);
+}
+
+TEST(NpcSpeedFilterRough, NeedsThreeSamples) {
+  npc_speed::NpcSpeedFilter f1;
+  EXPECT_FALSE(feedStair(f1, 0.25, 12.0).has_rough);   // 기록 2개
+  npc_speed::NpcSpeedFilter f2;
+  EXPECT_TRUE(feedStair(f2, 0.45, 12.0).has_rough);    // 기록 3개 (0.4초 간격)
+}
+
+TEST(NpcSpeedFilterRough, FrozenValuesGiveNoRoughSpeed) {
+  npc_speed::NpcSpeedFilter f;
+  feedStair(f, 1.6, 12.0);
+  npc_speed::Estimate e;
+  for (double t = 1.65; t <= 2.6; t += 0.05) {
+    npc_speed::Obs o; o.x = 100.0 + 12.0 * 1.6; o.y = 5.0; o.len = 4.5; o.wid = 1.8;
+    e = f.update(7, t, o);
+  }
+  EXPECT_FALSE(e.has_rough);
+}
+
+TEST(YieldPlanRough, RoughSpeedWithMarginAvoidsExtremeSlowdown) {
+  // 18m 앞, 대략 10m/s(오차 5m/s)의 차. 완전히 모르는 차(0.7~1.3배)보다 훨씬 덜 줄여도 된다.
+  MergeParams p;
+  NpcState n = npcAt(118.0, 10.0, false);
+  n.rough = true; n.v_sigma = 5.0;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {n}, p);
+  ASSERT_TRUE(r.found);
+  EXPECT_GE(r.v, 0.5 * 26.0 - 1e-9);
+}
+
+TEST(YieldPlanFloor, NeverPlansBelowHalfOfOurSpeed) {
+  MergeParams p;
+  // 바로 옆에서 같은 속도로 가는 속도 모르는 차: 안전하려면 많이 줄여야 하지만 하한 아래로는 내려가지 않는다.
+  for (double gap : {-10.0, 0.0, 10.0, 18.0}) {
+    YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(100.0 + gap, 0.0, false)}, p);
+    if (r.found) EXPECT_GE(r.v, 0.5 * 26.0 - 1e-9) << "gap " << gap;
+  }
+}
+
+TEST(YieldPlanLoss, PrefersLongerWaitAtFullSpeedOverShortWaitAtCrawl) {
+  // 30m 앞에서 14m/s: 3.5초 기다렸다 속도 유지로 앞에 합류하는 계획이 있다.
+  // 대기가 짧더라도 크게 줄이는 계획(예전 방식이 먼저 골랐을 수 있는)보다 이쪽이 낫다.
+  MergeParams p;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(130.0, 14.0)}, p);
+  ASSERT_TRUE(r.found);
+  EXPECT_GT(r.v, 25.0);
 }
