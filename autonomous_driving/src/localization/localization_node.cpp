@@ -619,6 +619,9 @@ public:
         pnh.param("wall_timeout", wall_timeout_, 0.3);   // s - 이보다 오래된 벽 관측은 안 쓴다
         pnh.param("wall_tau", wall_tau_, 0.3);           // s - 벽 관측으로 끌어당기는 시정수
         pnh.param("wall_init_samples", wall_init_samples_, 5);
+        double wall_max_yaw_off_deg = 6.0;   // deg - 벽이 요구하는 yaw 보정이 이보다 크면 벽 관측을 버린다(EKF yaw 편향은 ~1~3도)
+        pnh.param("wall_max_yaw_off_deg", wall_max_yaw_off_deg, wall_max_yaw_off_deg);
+        wall_max_yaw_off_ = wall_max_yaw_off_deg * M_PI / 180.0;
         pnh.param("gps_outlier_speed_thresh", gps_outlier_speed_thresh_, 55.0);
 
         pub_ = nh.advertise<nav_msgs::Odometry>("/odom", 1);
@@ -915,11 +918,24 @@ private:
                         }
                     }
 
+                    // !!! 2026-10-24 !!! 벽 관측이 EKF yaw 와 크게 어긋나면 그 틱의 벽 관측(횡위치/yaw 둘 다)을 버린다.
+                    // EKF yaw(IMU)의 편향은 실측 ~1~3도라, 벽이 말하는 yaw 보정량(yaw_off 목표)이 wall_max_yaw_off 를 넘으면
+                    // 벽 쪽이 틀린 것이다. 터널 안 장애물 회피로 차가 축에서 20도 넘게 틀어지면 벽이 한쪽만 보여 dpsi 가
+                    // 작게/반대 부호로 나와(lane_fusion_1024_1756.bag: 실제 +18~+34도, 벽 -5~-11도) /odom yaw 가 24~46도 틀어졌고,
+                    // 제어가 그걸 따라 조향 -40도로 포화해 벽에 박았다. EKF yaw 는 같은 구간에서 실제와 0.3도 안쪽이었다.
                     if (axis_ready_ && wall_fresh) {
-                        const double k = 1.0 - std::exp(-dt / wall_tau_);
-                        cross_track_ += k * ((wall_e_c_ - wall_ec0_) - cross_track_);
-                        // 차 방향 = 축 방향 - dpsi. EKF yaw 와의 차이를 같은 시정수로 따라간다.
-                        yaw_off_ += k * (wrapPi(shadow_bearing_ - wall_dpsi_ - yaw_w) - yaw_off_);
+                        const double yaw_off_target = wrapPi(shadow_bearing_ - wall_dpsi_ - yaw_w);
+                        if (std::fabs(yaw_off_target) <= wall_max_yaw_off_) {
+                            const double k = 1.0 - std::exp(-dt / wall_tau_);
+                            cross_track_ += k * ((wall_e_c_ - wall_ec0_) - cross_track_);
+                            // 차 방향 = 축 방향 - dpsi. EKF yaw 와의 차이를 같은 시정수로 따라간다.
+                            yaw_off_ += k * (yaw_off_target - yaw_off_);
+                        } else {
+                            ROS_WARN_THROTTLE(1.0, "[localization/odom_blender] 벽 관측 무시: EKF 대비 yaw 보정 목표 %.1f도 > 한도 %.1f도 "
+                                              "(벽 dpsi %.1f도) - EKF yaw 를 유지한다",
+                                              yaw_off_target * 180.0 / M_PI, wall_max_yaw_off_ * 180.0 / M_PI,
+                                              wall_dpsi_ * 180.0 / M_PI);
+                        }
                     }
 
                     dr_x_ = last_gps_x_ + along_track_ * std::cos(shadow_bearing_)
@@ -1031,6 +1047,7 @@ private:
     int wall_init_samples_ = 5;
     bool wall_valid_ = false;
     double wall_e_c_ = 0.0, wall_dpsi_ = 0.0;
+    double wall_max_yaw_off_ = 6.0 * M_PI / 180.0;
     ros::Time wall_rx_time_;
     bool axis_ready_ = false;
     int wall_init_n_ = 0;

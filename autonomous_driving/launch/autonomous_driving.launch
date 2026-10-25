@@ -41,7 +41,7 @@
   <arg name="acc"               default="true"/>   <!-- false면 path_tracker 자체 속도(20km/h 고정)로 주행 -->
   <arg name="cruise_speed_kmh"  default="$(arg top_speed_kph)"/>
   <arg name="lookahead"         default="60.0"/>
-  <arg name="accel_rate_limit"  default="3.0"/>  <!-- 목표속도 상승률 [m/s^2]. 예전 1.0 은 0->100km/h 에 28초 -->
+  <arg name="accel_rate_limit"  default="5.0"/>  <!-- 목표속도 상승률 [m/s^2]. 예전 1.0 은 0->100km/h 에 28초. 3.0 -> 5.0 (2026-10-25): 고속도로 진입 가속(59->96km/h)에서 3.0 이 실제로 걸려 있었다(speed_limits.csv, active=acc+ramp). 목표가 실제 속도를 2m/s 이상 앞서지는 못하므로(rate_limit_windup) 실제 가속은 차량 성능이 정한다 -->
   <arg name="use_curvature_profile" default="false"/>  <!-- vehicle_control 의 원래경로 정지 곡률 프로파일. 랩타임 우선이라 끔(FSM 끊기면 폴백) -->
   <arg name="lat_accel_limit"   default="4.0"/>  <!-- acc_planner 곡률 제한 횡가속 [m/s^2] (예전 2.94). 고속도로 안은 곡률 제한 없음 -->
   <arg name="profile_max_accel" default="3.0"/>  <!-- vehicle_control 경로 속도프로파일 전방 가속 한계 [m/s^2] (예전 1.5) -->
@@ -150,6 +150,8 @@
     <param name="odom/shadow_growth_var_per_s2"    value="0.09"/>
     <!-- 음영구간 횡방향 클램프(cross_track_clamp)는 2026-10-03 삭제 - 횡방향은 라이다 벽 관측으로 잡는다 -->
     <param name="odom/gps_outlier_speed_thresh"    value="55.0"/>  <!-- 이보다 빠른 GPS 점프는 이상치로 거부[m/s] -->
+    <param name="odom/portal_after_straight"       value="12.0"/>  <!-- 터널 직선 끝 -> 출구[m]. 기본 20 (이 터널 실측 약 5) -->
+
 
     <!-- 이 노드 자체의 경로추종(/localization/state)은 이제 vehicle_control이
          자체적으로 경로를 읽어서 하므로 안 씀 - 존재하지 않는 경로로 둬서
@@ -364,6 +366,10 @@
            lib/lane_fusion.py::lane_center_points 참고. 관측된 차선 시작점보다
            최대 이만큼[m] 차 쪽으로 당겨서(기존 피팅을 짧게 외삽) 시작함. -->
       <param name="near_extrapolate_m" value="5.0"/>
+      <!-- 2026-10-16: 회전교차로(s≈872~930m)는 차선이 없거나 끊겨서 차선 중앙이 전역경로 반대로
+           틀어지며 조향이 +21도~-40도로 요동쳤다(lane_fusion_1016_1905.bag 실측). 이 s구간[m]에선
+           차선인지를 끄고 전역경로만 따른다. 값은 bag의 /odom 최근접 s에 여유를 붙인 후보. -->
+      <rosparam param="disable_zones">[[855.0, 945.0]]</rosparam>
     </node>
   </group>
 

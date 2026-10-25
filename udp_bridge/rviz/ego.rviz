@@ -5,7 +5,7 @@ Panels:
     Property Tree Widget:
       Expanded: ~
       Splitter Ratio: 0.5
-    Tree Height: 533
+    Tree Height: 250
   - Class: rviz/Views
     Expanded:
       - /Current View1
@@ -94,11 +94,11 @@ Visualization Manager:
       Class: rviz/Path
       Color: 0; 200; 255
       Enabled: true
-      Head Diameter: 0.3
-      Head Length: 0.2
-      Length: 0.3
+      Head Diameter: 0.30000001192092896
+      Head Length: 0.20000000298023224
+      Length: 0.30000001192092896
       Line Style: Lines
-      Line Width: 0.03
+      Line Width: 0.029999999329447746
       Name: OdomPath
       Offset:
         X: 0
@@ -107,9 +107,9 @@ Visualization Manager:
       Pose Color: 255; 85; 255
       Pose Style: None
       Queue Size: 10
-      Radius: 0.03
-      Shaft Diameter: 0.1
-      Shaft Length: 0.1
+      Radius: 0.029999999329447746
+      Shaft Diameter: 0.10000000149011612
+      Shaft Length: 0.10000000149011612
       Topic: /odom_path
       Unreliable: false
       Value: true
@@ -198,7 +198,7 @@ Visualization Manager:
       Marker Topic: /lattice_candidates
       Name: LatticeCandidates
       Namespaces:
-        lattice: true
+        {}
       Queue Size: 100
       Value: true
     - Alpha: 1
@@ -238,7 +238,8 @@ Visualization Manager:
       Marker Topic: /lane_fusion/markers
       Name: LaneFusion
       Namespaces:
-        {}
+        all: true
+        chosen: true
       Queue Size: 100
       Value: true
     - Class: rviz/MarkerArray
@@ -246,7 +247,7 @@ Visualization Manager:
       Marker Topic: /interrupt/markers
       Name: Interrupt
       Namespaces:
-        {}
+        ego_path: true
       Queue Size: 100
       Value: true
     - Class: rviz/Image
@@ -300,14 +301,14 @@ Visualization Manager:
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 1728
+  Height: 1009
   Hide Left Dock: false
   Hide Right Dock: false
   Image:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000002180000062efc0200000002fb000000100044006900730070006c0061007900730100000069000003030000017800fffffffc000003780000031f0000012300fffffffa000000010100000002fb0000000a0049006d006100670065020000075e000003df000005ca00000473fb0000000a005600690065007700730100000000000002180000014f00ffffff000007e20000062e00000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd00000001000000000000021800000397fc0200000002fb000000100044006900730070006c006100790073010000003d000001c1000000c900fffffffc00000204000001d0000000a400fffffffa000000010100000002fb0000000a0049006d00610067006502000004360000012d00000280000001e0fb0000000a005600690065007700730100000000000002180000010000ffffff000003750000039700000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Views:
     collapsed: false
-  Width: 2566
-  X: 139
-  Y: 109
+  Width: 1427
+  X: 654
+  Y: 186

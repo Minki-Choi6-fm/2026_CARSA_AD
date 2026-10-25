@@ -14,6 +14,7 @@
 #include <geometry_msgs/PoseStamped.h>
 #include <std_msgs/Float64.h>
 #include <std_msgs/Int32.h>
+#include <std_msgs/Bool.h>
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <morai_msgs/ObjectStatusList.h>
 #include <morai_msgs/ObjectStatus.h>
@@ -113,6 +114,10 @@ public:
     sub_ego_  = nh.subscribe("/ego_status", 1, &LatticePlanner::egoCb, this);
     sub_odom_ = nh.subscribe("/odom", 1, &LatticePlanner::odomCb, this);
     sub_obj_  = nh.subscribe("/Object_topic", 1, &LatticePlanner::objCb, this);
+    // 터널(GPS 음영) 안 회피 감속 상한용 (2026-10-24). 아래 run() 의 tunnel_limit 참고.
+    sub_shadow_ = nh.subscribe("/localization/gps_shadow", 1, &LatticePlanner::shadowCb, this);
+    pnh.param("tunnel_avoid_cap", tunnel_avoid_cap_, true);
+    pnh.param("tunnel_avoid_min_kph", tunnel_avoid_min_kph_, 25.0);
     pub_path_ = nh.advertise<nav_msgs::Path>("/lattice_path", 1);
     pub_cand_ = nh.advertise<visualization_msgs::MarkerArray>("/lattice_candidates", 1);
     pub_target_lane_ = nh.advertise<std_msgs::Int32>("/lane_merge/target_lane", 1);
@@ -307,6 +312,11 @@ private:
   nav_msgs::Odometry odom_;
   bool has_odom_ = false;
   ros::Subscriber sub_odom_;
+  ros::Subscriber sub_shadow_;
+  bool in_shadow_ = false;            // GPS 음영(터널) 안인가
+  double ret_need_ = 0.0, ret_limit_ = 2.94;   // 복귀 곡선이 요구하는 횡가속 / 예산 [m/s^2]
+  bool tunnel_avoid_cap_ = true;      // 터널 안 회피 감속 상한 사용 여부
+  double tunnel_avoid_min_kph_ = 25.0;  // 이 상한이 속도를 이보다 더 낮추지는 않는다
   bool cand_shown_ = false;   // RViz 에 후보 마커가 떠 있는 상태인가
   // 후보별 요구 횡가속도 [m/s^2]. generateCandidates 가 채우고 run 이 고른 것만 본다.
   std::vector<double> cand_accel_;
@@ -327,6 +337,7 @@ private:
   // 속도만 쓴다. 위치는 odomCb 에서 받는다 - 대회 규정 채널(9109)은 position 을
   // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
   void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
+  void shadowCb(const std_msgs::Bool::ConstPtr& m) { in_shadow_ = m->data; }
 
   // 위치는 /odom(GPS+IMU 융합)에서 받는다.
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
@@ -1113,6 +1124,7 @@ private:
   // 좌표 프레임은 generateCandidates 와 같은 방식으로 기준경로 시작점에 잡는다.
   bool buildReturnPath(nav_msgs::Path& out)
   {
+    ret_need_ = 0.0;   // 이번 틱 복귀 곡선의 요구 횡가속. 터널 감속 상한이 읽는다(아래 run)
     const int n = static_cast<int>(local_path_.poses.size());
     if (n < 3) return false;
 
@@ -1190,6 +1202,8 @@ private:
     // 요구 횡가속도(최대 곡률 6|D|/xf^2). 예산을 넘으면 차가 못 따라가 오버슈트가
     // 남는다. 조용히 넘어가지 않도록 경고한다 - 회피 쪽 cand_accel_ 과 같은 취지다.
     const double need = 6.0 * std::fabs(D) / (xf * xf) * v_mps * v_mps;
+    ret_need_ = need;
+    ret_limit_ = a_ret;
     if (need > a_ret)
       ROS_WARN_THROTTLE(1.0,
           "[lattice] return needs %.2f m/s^2 (limit %.2f, span %.1fm) - overshoot likely",
@@ -1512,13 +1526,25 @@ private:
     // 과보정해 CTE 가 0.2~0.5m 진동하지만(속도 비례), 차로 여유 0.809m 안이다.
     if ((trigger_obs.empty() || !sp.valid) && !merge_active) {
       nav_msgs::Path ret;
-      if (buildReturnPath(ret)) pub_path_.publish(ret);
-      else                      pub_path_.publish(local_path_);
+      const bool have_ret = buildReturnPath(ret);
+      if (have_ret) pub_path_.publish(ret);
+      else          pub_path_.publish(local_path_);
+      // 터널 안 복귀 감속 (2026-10-24). 회피 상한(tunnel_limit)은 회피 중에만 걸려서, 회피가 끝나 복귀로 넘어가면 상한이 풀리고
+      // 차가 24 -> 45km/h 로 가속하는 동안 복귀 곡선(L 16m)의 요구 횡가속이 예산을 넘어 벽 쪽으로 오버슈트했다
+      // (lane_fusion_1024_2228.bag 341~342초: 풀스로틀로 가속하며 조향 -18 -> +39도, 속도 41 -> 4km/h 충돌).
+      // 복귀 중에도 같은 식으로 예산 안으로 들어오는 속도까지만 허용한다.
+      double ret_limit_v = behavior::kNoLimit;
+      if (have_ret && tunnel_avoid_cap_ && in_shadow_ && ret_need_ > ret_limit_) {
+        const double v_now = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+        ret_limit_v = std::max(tunnel_avoid_min_kph_ / 3.6, v_now * std::sqrt(ret_limit_ / ret_need_));
+        ROS_WARN_THROTTLE(1.0, "[lattice] tunnel return cap %.1f km/h (now %.1f km/h, needs %.2f m/s^2 > %.2f)",
+                          ret_limit_v * 3.6, v_now * 3.6, ret_need_, ret_limit_);
+      }
       // merge_deadline_limit: gap 을 못 찾아 merge_active=false 인 채로 여기로
       // 빠진 경우에도(= 대기 중) 마감 감속은 계속 걸려야 한다 - 아니면
       // "빈 틈 날 때까지 기다리기만 하고 속도는 안 줄이는" 원래 문제로 되돌아간다.
       // 그 외엔 behavior::kNoLimit 과 같은 값이라 평소엔 그대로 무제한.
-      publishAvoidLimit(merge_deadline_limit);
+      publishAvoidLimit(std::min(merge_deadline_limit, ret_limit_v));
       clearCandidates();
       return;
     }
@@ -1604,9 +1630,23 @@ private:
     //
     // 미션 구간에서만 낸다. 고주로 등에서 같은 처리를 하면 고속 주행 중에 24km/h
     // 상한이 걸려 훨씬 위험하다.
-    publishAvoidLimit(std::min(
+    // 터널(GPS 음영) 안 회피 감속 (2026-10-24). 고른 후보가 요구하는 횡가속이 예산을 넘으면("too late") 예산 안으로
+    // 들어오는 속도까지 낮추라고 요청한다. 횡가속 ~ v^2 이라 v_cap = v_now * sqrt(예산 / 요구). 미션 장애물과 고속도로 안
+    // (lane_merge 는 merge_deadline_limit 이 따로 있다)에는 걸지 않는다. 터널은 일반 도로라서 정지 후 회피까지 허용한다.
+    // 속도가 줄면 요구 횡가속도 같이 줄어 같은 값으로 수렴하므로(떨림 없음) 히스테리시스는 두지 않는다.
+    // (lane_fusion_1024_2206.bag: 터널 장애물에 대해 354초부터 "too late" 인데 속도는 358초까지 58km/h 그대로)
+    double tunnel_limit = behavior::kNoLimit;
+    if (tunnel_avoid_cap_ && in_shadow_ && !mission && !merge_active
+        && best < static_cast<int>(cand_accel_.size()) && cand_accel_[best] > chosen_limit) {
+      const double v_now = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+      tunnel_limit = std::max(tunnel_avoid_min_kph_ / 3.6,
+                              v_now * std::sqrt(chosen_limit / cand_accel_[best]));
+      ROS_WARN_THROTTLE(1.0, "[lattice] tunnel avoid cap %.1f km/h (now %.1f km/h, needs %.2f m/s^2 > %.2f)",
+                        tunnel_limit * 3.6, v_now * 3.6, cand_accel_[best], chosen_limit);
+    }
+    publishAvoidLimit(std::min({
         mission ? missionSpeedLimit(sp, LANE_OFFSET[best]) : behavior::kNoLimit,
-        merge_deadline_limit));
+        merge_deadline_limit, tunnel_limit}));
 
     pub_path_.publish(cands[best]);          // 선택 경로 -> 제어
     publishCandidates(cands, best, blocked); // 후보 전체 -> RViz
