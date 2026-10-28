@@ -14,6 +14,7 @@
 #include <geometry_msgs/PoseStamped.h>
 #include <std_msgs/Float64.h>
 #include <std_msgs/Int32.h>
+#include <std_msgs/Bool.h>
 #include <morai_msgs/EgoVehicleStatus.h>
 #include <morai_msgs/ObjectStatusList.h>
 #include <morai_msgs/ObjectStatus.h>
@@ -24,6 +25,8 @@
 #include "planning/acc_core.hpp"   // lateralHalfExtent - ACC 와 같은 판정식을 쓰기 위해
 #include "planning/road_core.hpp"  // 옆 차로 유무 - 도로 밖 후보를 거른다
 #include "planning/lane_merge_core.hpp"  // 알려진 차로감소 구간 선제 합류
+#include "planning/npc_speed_filter.hpp" // 타 차량 속도를 위치 기록으로 다시 구하고 신뢰도를 판정 (합류 판단 입력)
+#include <unordered_map>
 #include "object_adapter.hpp"   // /Object_topic -> PlanningObject (민준 Decision Layer)
 #include "decision_core.hpp"    // 객체 분류: Follow/Avoid/Stop/Boundary
 #include <ros/package.h>
@@ -64,6 +67,16 @@ public:
     //    모를 때 안 나가면 ACC 가 속도를 줄인다. 두 실패의 무게가 다르다.
     std::string lane_csv;
     pnh.param<double>("merge_lat_accel", merge_lat_accel_, merge_lat_accel_);
+    // 합류 판단에 쓰는 타 차량 속도를 위치 기록으로 다시 구해 안정화한다 (false 면 /Object_topic 보고 속도를 그대로 쓴다).
+    pnh.param<bool>("npc_speed_filter", use_npc_filter_, true);
+    pnh.param<double>("merge_commit_s", merge_params_.commit_s, merge_params_.commit_s);
+    // 고속도로 입구(차로표 시작부터 merge_entry_len[m]): 서 있다 출발하는 차 모델 / 합류 시작 후 번복 금지 (2026-10-26)
+    pnh.param<bool>("merge_starter", use_starter_, true);
+    pnh.param<bool>("merge_entry_no_abort", entry_no_abort_, true);
+    pnh.param<double>("merge_entry_len", merge_params_.entry_len, merge_params_.entry_len);
+    pnh.param<double>("merge_starter_accel", merge_params_.starter_accel, merge_params_.starter_accel);
+    pnh.param<double>("merge_npc_speed_cap", merge_params_.npc_speed_cap, merge_params_.npc_speed_cap);
+    pnh.param<double>("merge_ahead_margin", merge_params_.ahead_margin, merge_params_.ahead_margin);
     // 반응형 회피가 켜질 때 그 순간 상황을 CSV 로 남긴다(오작동 원인 추적용). 꺼도 주행에는 영향 없다.
     pnh.param<bool>("avoid_log", avoid_log_on_, true);
     {
@@ -113,6 +126,14 @@ public:
     sub_ego_  = nh.subscribe("/ego_status", 1, &LatticePlanner::egoCb, this);
     sub_odom_ = nh.subscribe("/odom", 1, &LatticePlanner::odomCb, this);
     sub_obj_  = nh.subscribe("/Object_topic", 1, &LatticePlanner::objCb, this);
+    // 터널(GPS 음영) 안 회피 감속 상한용 (2026-10-24). 아래 run() 의 tunnel_limit 참고.
+    sub_shadow_ = nh.subscribe("/localization/gps_shadow", 1, &LatticePlanner::shadowCb, this);
+    pnh.param("tunnel_avoid_cap", tunnel_avoid_cap_, true);
+    pnh.param("tunnel_avoid_min_kph", tunnel_avoid_min_kph_, 25.0);
+    // 터널 안에서 서 있는 차는 정적 장애물처럼 피한다 (2026-10-27). 평소 차량은 '추종' 대상이라 서 있는 차 뒤에서 그대로 멈춰 섰다.
+    pnh.param("tunnel_avoid_stopped", tunnel_avoid_stopped_, true);
+    pnh.param("tunnel_stopped_speed_kph", tunnel_stopped_kph_, 5.0);   // 이 속도 미만이면 서 있다고 본다
+    pnh.param("tunnel_stopped_hold_s", tunnel_stopped_hold_s_, 1.0);   // 이 시간 이상 계속 서 있어야 회피 대상으로 바꾼다(앞차가 잠깐 선 경우 제외)
     pub_path_ = nh.advertise<nav_msgs::Path>("/lattice_path", 1);
     pub_cand_ = nh.advertise<visualization_msgs::MarkerArray>("/lattice_candidates", 1);
     pub_target_lane_ = nh.advertise<std_msgs::Int32>("/lane_merge/target_lane", 1);
@@ -307,6 +328,14 @@ private:
   nav_msgs::Odometry odom_;
   bool has_odom_ = false;
   ros::Subscriber sub_odom_;
+  ros::Subscriber sub_shadow_;
+  bool in_shadow_ = false;            // GPS 음영(터널) 안인가
+  double ret_need_ = 0.0, ret_limit_ = 2.94;   // 복귀 곡선이 요구하는 횡가속 / 예산 [m/s^2]
+  bool tunnel_avoid_cap_ = true;      // 터널 안 회피 감속 상한 사용 여부
+  bool tunnel_avoid_stopped_ = true;  // 터널 안 정지 차량을 회피 대상으로 취급할지
+  double tunnel_stopped_kph_ = 5.0, tunnel_stopped_hold_s_ = 1.0;
+  mutable std::unordered_map<int, double> stopped_since_;   // id -> 서 있기 시작한 시각(터널 안 정지 차량 판정용)
+  double tunnel_avoid_min_kph_ = 25.0;  // 이 상한이 속도를 이보다 더 낮추지는 않는다
   bool cand_shown_ = false;   // RViz 에 후보 마커가 떠 있는 상태인가
   // 후보별 요구 횡가속도 [m/s^2]. generateCandidates 가 채우고 run 이 고른 것만 본다.
   std::vector<double> cand_accel_;
@@ -327,12 +356,33 @@ private:
   // 속도만 쓴다. 위치는 odomCb 에서 받는다 - 대회 규정 채널(9109)은 position 을
   // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
   void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
+  void shadowCb(const std_msgs::Bool::ConstPtr& m) { in_shadow_ = m->data; }
 
   // 위치는 /odom(GPS+IMU 융합)에서 받는다.
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
   //   바꿔놓은 값이라 실제 주행속도가 아니다. 속도는 계속 /ego_status 에서 받는다.
   void odomCb(const nav_msgs::Odometry::ConstPtr& m) { odom_ = *m; has_odom_ = true; }
-  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m) { objs_ = *m; has_obj_ = true; }
+  void objCb(const morai_msgs::ObjectStatusList::ConstPtr& m)
+  {
+    objs_ = *m;
+    has_obj_ = true;
+    // 합류용 타 차량 속도 추정 갱신 (도착 시각 기준). 인지가 보내는 값은 0.2초마다만 바뀌고 박스가 커지며 튀므로
+    // 반복 프레임을 걸러 최근 1.2초 위치로 다시 구한다 (planning/npc_speed_filter.hpp).
+    const double now = ros::Time::now().toSec();
+    for (const auto& n : objs_.npc_list) {
+      npc_speed::Obs o;
+      o.x = n.position.x;  o.y = n.position.y;
+      o.len = std::max(n.size.x, n.size.y);  o.wid = std::min(n.size.x, n.size.y);
+      o.heading_deg = n.heading;
+      npc_est_[n.unique_id] = npc_filter_.update(n.unique_id, now, o);
+    }
+    npc_filter_.prune(now);
+    for (auto it = npc_est_.begin(); it != npc_est_.end();) {
+      bool present = false;
+      for (const auto& n : objs_.npc_list) if (n.unique_id == it->first) { present = true; break; }
+      if (present) ++it; else it = npc_est_.erase(it);
+    }
+  }
 
   // 장애물 하나 = 위치 + 반경(size 반영)
   // 물체 하나. r 은 예전 원 근사(크기를 모를 때 폴백), len/wid/yaw 가 방향 있는 상자.
@@ -346,6 +396,14 @@ private:
   road::LaneTable lane_table_;
   lane_merge::LaneProfile merge_profile_;   // 실측 차로별 (s, 오프셋) 표
   lane_merge::MergeParams merge_params_;
+  bool use_npc_filter_ = true;                      // 타 차량 속도 안정화 사용 여부 (param npc_speed_filter)
+  bool use_starter_ = true;                         // 입구에서 서 있다 출발하는 차 모델 사용 여부 (param merge_starter)
+  bool entry_no_abort_ = true;                      // 합류 시작 후 번복 금지, 합류 구간 전체 (param merge_entry_no_abort)
+  npc_speed::NpcSpeedFilter npc_filter_;
+  std::unordered_map<int, npc_speed::Estimate> npc_est_;   // id -> 최신 속도 추정
+  // "뒤로 들어가기"로 정한 결정은 merge_params_.commit_s 동안 "앞으로 들어가기"로 번복하지 않는다.
+  ros::Time behind_commit_until_;
+  lane_merge::YieldPlan behind_plan_;
   ros::Publisher pub_target_lane_;                 // 지금 향하는 차로 (차선 융합이 그 차로를 기준으로 삼는다)
   int merge_latched_lane_ = 0;                      // 합류가 가능해져 향하기 시작한 차로 (도착/중단까지 유지)
   ros::Time latch_blocked_since_;
@@ -451,9 +509,36 @@ private:
           planning::computePathRelation(obj, ego_x, ego_y, path, params);
       const planning::DecisionAction action =
           planning::decideObject(obj, relation, params);
-      if (action == planning::DecisionAction::Avoid) result.push_back(obj);
+      if (action == planning::DecisionAction::Avoid) { result.push_back(obj); continue; }
+      // 터널 안에서 서 있는 차량은 '추종'이 아니라 '회피'로 본다(정적 장애물처럼).
+      if (tunnel_avoid_stopped_ && in_shadow_ && obj.object_class == planning::ObjectClass::Vehicle
+          && action == planning::DecisionAction::Follow && isStoppedVehicle(obj)) {
+        result.push_back(obj);
+      }
+    }
+    // 이번에 보이지 않은 차량의 기록은 지운다
+    for (auto it = stopped_since_.begin(); it != stopped_since_.end();) {
+      bool seen = false;
+      for (const auto& o : objects) if (o.id == it->first) { seen = true; break; }
+      if (seen) ++it; else it = stopped_since_.erase(it);
     }
     return result;
+  }
+
+  // 서 있는 차량인가: 속도가 tunnel_stopped_kph 미만인 상태가 tunnel_stopped_hold_s 이상 계속됐을 때.
+  // 속도는 위치 기록으로 다시 구한 값(npc_speed_filter)이 믿을 만하면 그것을, 아니면 인지가 준 속도를 쓴다.
+  bool isStoppedVehicle(const planning::PlanningObject& obj) const
+  {
+    const double now = ros::Time::now().toSec();
+    double speed = std::hypot(obj.vx, obj.vy);
+    const auto it = npc_est_.find(obj.id);
+    if (it != npc_est_.end() && it->second.reliable) speed = std::hypot(it->second.vx, it->second.vy);
+    if (speed >= tunnel_stopped_kph_ / 3.6) {
+      stopped_since_.erase(obj.id);
+      return false;
+    }
+    const auto st = stopped_since_.emplace(obj.id, now).first;
+    return now - st->second >= tunnel_stopped_hold_s_;
   }
 
   // 트리거 장애물이 "그 정적장애물 미션" 인가? 좌표로 판정한다.
@@ -1113,6 +1198,7 @@ private:
   // 좌표 프레임은 generateCandidates 와 같은 방식으로 기준경로 시작점에 잡는다.
   bool buildReturnPath(nav_msgs::Path& out)
   {
+    ret_need_ = 0.0;   // 이번 틱 복귀 곡선의 요구 횡가속. 터널 감속 상한이 읽는다(아래 run)
     const int n = static_cast<int>(local_path_.poses.size());
     if (n < 3) return false;
 
@@ -1190,6 +1276,8 @@ private:
     // 요구 횡가속도(최대 곡률 6|D|/xf^2). 예산을 넘으면 차가 못 따라가 오버슈트가
     // 남는다. 조용히 넘어가지 않도록 경고한다 - 회피 쪽 cand_accel_ 과 같은 취지다.
     const double need = 6.0 * std::fabs(D) / (xf * xf) * v_mps * v_mps;
+    ret_need_ = need;
+    ret_limit_ = a_ret;
     if (need > a_ret)
       ROS_WARN_THROTTLE(1.0,
           "[lattice] return needs %.2f m/s^2 (limit %.2f, span %.1fm) - overshoot likely",
@@ -1355,6 +1443,7 @@ private:
       if (!in_range) {
         merge_tracker_.reset();   // 범위 밖이면 4차로부터 다시(다음 진입/다음 바퀴)
         yield_hist_.clear();
+        behind_commit_until_ = ros::Time();   // 결정 유지도 새로 시작
         merge_latched_lane_ = 0;
         { std_msgs::Int32 tl; tl.data = 0; pub_target_lane_.publish(tl); }
       } else {
@@ -1400,6 +1489,8 @@ private:
           // 카메라는 앞만 보므로 옆/뒤 차는 대부분 라이다로만 잡혀 obstacle 로 들어오고 속도가
           // 0 으로 나온다(tracking 이 정적물은 안 추적한다). 그걸 안 보면 옆차를 못 본다.
           std::vector<lane_merge::NpcState> npcs;
+          // 입구 구간: 차로표 시작부터 entry_len[m]
+          const bool in_entry = (s_g <= merge_profile_.rangeStart() + merge_params_.entry_len);
           auto add_obj = [&](const morai_msgs::ObjectStatus& n, bool speed_known) {
             double s_n = 0.0, d_n = 0.0, yaw_n = 0.0;
             if (!lateralAndS(n.position.x, n.position.y, cum, &s_n, &d_n, &yaw_n)) return;
@@ -1408,8 +1499,37 @@ private:
             st.half_w = std::max(0.5, 0.5 * std::min(n.size.x, n.size.y));
             st.speed_known = speed_known;
             if (speed_known) {
-              const double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
-              st.v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
+              double vx_mps = n.velocity.x / 3.6, vy_mps = n.velocity.y / 3.6;
+              if (use_npc_filter_) {
+                // 보고 속도는 1~73km/h 로 뒤집힌다(2026-10-25 bag). 위치 기록으로 다시 구한 속도를 쓰고,
+                // 믿을 수 없으면(기록 부족/잔차 큼/박스가 커지는 중/헤딩이 흔들림) "속도 모름"으로 보수적으로 다룬다.
+                const auto it = npc_est_.find(n.unique_id);
+                if (it != npc_est_.end() && it->second.reliable) {
+                  vx_mps = it->second.vx;
+                  vy_mps = it->second.vy;
+                } else {
+                  st.speed_known = false;
+                  if (it != npc_est_.end() && it->second.has_rough) {
+                    // 믿지는 못하지만 위치 기록으로 구한 대략의 속도가 있다: 그 값을 중심으로 큰 오차를 두고 판단한다.
+                    st.rough = true;
+                    st.v_sigma = it->second.rsigma;
+                    st.v_s = std::cos(yaw_n) * it->second.rvx + std::sin(yaw_n) * it->second.rvy;
+                  }
+                  ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: id%d speed unreliable (%s) -> %s",
+                                    n.unique_id, it != npc_est_.end() ? it->second.why : "no-estimate",
+                                    st.rough ? "rough speed with wide margin" : "treated as unknown");
+                }
+              }
+              if (st.speed_known) st.v_s = std::cos(yaw_n) * vx_mps + std::sin(yaw_n) * vy_mps;
+            }
+            // 출발하는 차 (입구에서만): 내 뒤나 나란히(앞 starter_ahead_max 이내) 있고 속도가 낮은 차는 정지에서 가속해서
+            // 출발한다고 본다. 입구 옆 차로에 두 대가 서 있다 출발하는 것이 3개 bag 에서 같았다. 이 차들을 "속도 모름"
+            // (내 속도의 0.7~1.3배 가정)으로 보면 나란히 있는 순간 계획이 안 나와서 갔다 돌아오기를 반복했다.
+            // 빠른 차(starter_max_speed 초과)나 내 앞에 있는 차에는 적용하지 않는다.
+            if (use_starter_ && in_entry) {
+              const double v_obj = (st.speed_known || st.rough) ? st.v_s : 0.0;
+              if (st.s - s_ego_local <= merge_params_.starter_ahead_max && v_obj <= merge_params_.starter_max_speed)
+                st.accel = merge_params_.starter_accel;
             }
             npcs.push_back(st);
           };
@@ -1425,14 +1545,53 @@ private:
 
           // 양보 계획: 지금 붙을지, 줄여서 기다렸다가 뒤로 붙을지, 속도 그대로 앞으로 붙을지.
           // (d_ego 는 전역경로 기준이라 local 프레임으로 환산해서 npcs 와 같은 기준으로 맞춘다.)
-          const lane_merge::YieldPlan plan = lane_merge::yieldPlan(
-              d_ego - d_path, next_off - d_path, s_ego_local, v_ego, npcs, merge_params_);
+          // 4차로 끝까지 남은 거리를 넘겨서, 끝 전에 합류가 끝나는 계획을 먼저 고르게 한다.
+          const double dist_to_deadline =
+              prof.curve(cur_lane).endS() - s_g - merge_params_.deadline_margin;
+          lane_merge::YieldPlan plan = lane_merge::yieldPlan(
+              d_ego - d_path, next_off - d_path, s_ego_local, v_ego, npcs, merge_params_, dist_to_deadline);
+          // 결정 유지 (2026-10-25, 2026-10-26 수정): "뒤로 들어가기(속도를 줄여 보냄)"로 정했으면 commit_s 동안은 옆으로
+          // 움직이는 것만 "앞으로 들어가기"로 번복하지 않는다(속도는 새 계획을 따른다). 상대 속도 추정이 한 번 흔들렸다고 갑자기 가속해서 옆으로 붙으면 나란히 되기 쉽다.
+          // 목표 차로가 비면(clear) 바로 합류해도 된다.
+          if (plan.found && !plan.clear) {
+            const ros::Time tnow = ros::Time::now();
+            if (!plan.ahead) {
+              behind_plan_ = plan;
+              behind_commit_until_ = tnow + ros::Duration(merge_params_.commit_s);
+            } else if (!behind_commit_until_.isZero() && tnow < behind_commit_until_) {
+              // 2026-10-26: 예전에는 이전 "뒤로" 계획을 통째로 되살려서, 새 계획이 100km/h 여도 느린 속도(21km/h)를 붙잡았다.
+              // 이제는 옆으로 움직이는 것만 이번 틱에 막고(wait 를 최소 한 단계로), 속도는 새 계획을 따른다.
+              ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: 'behind' decision held - no lateral move this tick, speed follows new plan (%.1f m/s, %.1fs left)",
+                                plan.v, (behind_commit_until_ - tnow).toSec());
+              plan.wait = std::max(plan.wait, merge_params_.wait_step);
+            }
+          }
           if (plan.found) {
             if (plan.wait <= 1e-9 && plan.v >= merge_params_.min_move_speed) {
               move_off = next_off;
               want_move = true;
             }
             if (plan.v < merge_params_.v_cap - 1e-6) merge_yield_limit = std::max(plan.v, 0.0);
+          }
+          // 합류 번복 금지 (2026-10-26): 합류를 시작해서 이미 옆으로 move_off 쪽으로 moving_offset 이상 벗어났으면, 다음 틱에
+          // 판단이 "대기/계획 없음"으로 바뀌어도 원래 차로로 돌아가지 않는다. 입구에서 목표 위치가 4.0m <-> 0.2m 로 3번 오갔고,
+          // 2->1 차로에서는 거의 다 들어간 상태(d 6.1m, 목표 7.1m)에서 목표가 3.4m 로 돌아가 경로가 오른쪽으로 5m 휘었다
+          // (lap_merge_5.bag t=247). 처음엔 입구에서만 적용했으나 합류 구간 전체로 넓혔다.
+          // 예외: 목표 차로 차가 종방향 abort_gap 이내이면서 옆으로 겹치면 번복을 허용한다.
+          if (entry_no_abort_ && !want_move) {
+            const double dir = (next_off >= hold_off) ? 1.0 : -1.0;
+            const double moved = dir * (d_ego - hold_off);
+            bool imminent = false;
+            const double d_ego_local = d_ego - d_path;
+            for (const auto& n : npcs)
+              if (std::fabs(n.s - s_ego_local) < merge_params_.abort_gap &&
+                  std::fabs(n.d - d_ego_local) < merge_params_.ego_half_w + merge_params_.lat_margin + n.half_w)
+                imminent = true;
+            if (moved >= merge_params_.moving_offset && !imminent) {
+              move_off = next_off;
+              want_move = true;
+              ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: entry merge in progress (moved %.1fm) - not aborting", moved);
+            }
           }
           // 깜빡임 완화: 양보 속도 제한은 최근 YIELD_PERSIST 틱 연속으로 나올 때만 건다(최근 값들 중
           // 가장 느슨한 값). 옆 차로 차의 위치/속도가 틱마다 흔들려 27.8 <-> 11.8 m/s 로 뒤집히던
@@ -1512,13 +1671,25 @@ private:
     // 과보정해 CTE 가 0.2~0.5m 진동하지만(속도 비례), 차로 여유 0.809m 안이다.
     if ((trigger_obs.empty() || !sp.valid) && !merge_active) {
       nav_msgs::Path ret;
-      if (buildReturnPath(ret)) pub_path_.publish(ret);
-      else                      pub_path_.publish(local_path_);
+      const bool have_ret = buildReturnPath(ret);
+      if (have_ret) pub_path_.publish(ret);
+      else          pub_path_.publish(local_path_);
+      // 터널 안 복귀 감속 (2026-10-24). 회피 상한(tunnel_limit)은 회피 중에만 걸려서, 회피가 끝나 복귀로 넘어가면 상한이 풀리고
+      // 차가 24 -> 45km/h 로 가속하는 동안 복귀 곡선(L 16m)의 요구 횡가속이 예산을 넘어 벽 쪽으로 오버슈트했다
+      // (lane_fusion_1024_2228.bag 341~342초: 풀스로틀로 가속하며 조향 -18 -> +39도, 속도 41 -> 4km/h 충돌).
+      // 복귀 중에도 같은 식으로 예산 안으로 들어오는 속도까지만 허용한다.
+      double ret_limit_v = behavior::kNoLimit;
+      if (have_ret && tunnel_avoid_cap_ && in_shadow_ && ret_need_ > ret_limit_) {
+        const double v_now = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+        ret_limit_v = std::max(tunnel_avoid_min_kph_ / 3.6, v_now * std::sqrt(ret_limit_ / ret_need_));
+        ROS_WARN_THROTTLE(1.0, "[lattice] tunnel return cap %.1f km/h (now %.1f km/h, needs %.2f m/s^2 > %.2f)",
+                          ret_limit_v * 3.6, v_now * 3.6, ret_need_, ret_limit_);
+      }
       // merge_deadline_limit: gap 을 못 찾아 merge_active=false 인 채로 여기로
       // 빠진 경우에도(= 대기 중) 마감 감속은 계속 걸려야 한다 - 아니면
       // "빈 틈 날 때까지 기다리기만 하고 속도는 안 줄이는" 원래 문제로 되돌아간다.
       // 그 외엔 behavior::kNoLimit 과 같은 값이라 평소엔 그대로 무제한.
-      publishAvoidLimit(merge_deadline_limit);
+      publishAvoidLimit(std::min(merge_deadline_limit, ret_limit_v));
       clearCandidates();
       return;
     }
@@ -1604,9 +1775,23 @@ private:
     //
     // 미션 구간에서만 낸다. 고주로 등에서 같은 처리를 하면 고속 주행 중에 24km/h
     // 상한이 걸려 훨씬 위험하다.
-    publishAvoidLimit(std::min(
+    // 터널(GPS 음영) 안 회피 감속 (2026-10-24). 고른 후보가 요구하는 횡가속이 예산을 넘으면("too late") 예산 안으로
+    // 들어오는 속도까지 낮추라고 요청한다. 횡가속 ~ v^2 이라 v_cap = v_now * sqrt(예산 / 요구). 미션 장애물과 고속도로 안
+    // (lane_merge 는 merge_deadline_limit 이 따로 있다)에는 걸지 않는다. 터널은 일반 도로라서 정지 후 회피까지 허용한다.
+    // 속도가 줄면 요구 횡가속도 같이 줄어 같은 값으로 수렴하므로(떨림 없음) 히스테리시스는 두지 않는다.
+    // (lane_fusion_1024_2206.bag: 터널 장애물에 대해 354초부터 "too late" 인데 속도는 358초까지 58km/h 그대로)
+    double tunnel_limit = behavior::kNoLimit;
+    if (tunnel_avoid_cap_ && in_shadow_ && !mission && !merge_active
+        && best < static_cast<int>(cand_accel_.size()) && cand_accel_[best] > chosen_limit) {
+      const double v_now = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+      tunnel_limit = std::max(tunnel_avoid_min_kph_ / 3.6,
+                              v_now * std::sqrt(chosen_limit / cand_accel_[best]));
+      ROS_WARN_THROTTLE(1.0, "[lattice] tunnel avoid cap %.1f km/h (now %.1f km/h, needs %.2f m/s^2 > %.2f)",
+                        tunnel_limit * 3.6, v_now * 3.6, cand_accel_[best], chosen_limit);
+    }
+    publishAvoidLimit(std::min({
         mission ? missionSpeedLimit(sp, LANE_OFFSET[best]) : behavior::kNoLimit,
-        merge_deadline_limit));
+        merge_deadline_limit, tunnel_limit}));
 
     pub_path_.publish(cands[best]);          // 선택 경로 -> 제어
     publishCandidates(cands, best, blocked); // 후보 전체 -> RViz

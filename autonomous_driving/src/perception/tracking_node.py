@@ -30,6 +30,8 @@ import math
 
 import numpy as np
 import rospy
+from nav_msgs.msg import Odometry, Path
+from std_msgs.msg import Bool
 
 from morai_msgs.msg import (
     RecognizedObject, RecognizedObjectArray, PedestrianTrack, PedestrianTrackArray,
@@ -151,6 +153,12 @@ H = np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
 R = np.eye(2) * (POS_MEAS_STD ** 2)
 
 
+import box_lock
+import speed_guard
+
+GUARD = speed_guard.Params()   # TrackingNode 가 launch 파라미터로 덮어쓴다
+
+
 class Track:
     def __init__(self, track_id, x, y, stamp, obj):
         self.id = track_id  # 카메라(ByteTrack)가 부여한 track_id를 그대로 씀
@@ -167,6 +175,10 @@ class Track:
 
         self.size_x, self.size_y, self.size_z = obj.size.x, obj.size.y, obj.size.z
         self.yaw = obj.yaw
+        self.lock = box_lock.LockState()   # 터널/고속도로 박스 고정용 저장값(차량만 사용)
+        self.locked_now = False
+        # 차량만: 발행 속도의 급변 제한 + 정지 고정(speed_guard.py). 보행자는 방향을 빨리 바꾸므로 대상이 아니다.
+        self.guard = speed_guard.SpeedGuard(GUARD, 0.0, 0.0) if (obj.type == 1 and GUARD.enabled) else None
 
     def predict(self, stamp):
         dt = max(stamp - self.last_time, 0.0)
@@ -181,7 +193,7 @@ class Track:
     def innovation_covariance(self):
         return H @ self.p @ H.T + R
 
-    def update(self, z_xy, obj):
+    def update(self, z_xy, obj, locked=None):
         s = self.innovation_covariance()
         y = z_xy - H @ self.x
         k = self.p @ H.T @ np.linalg.inv(s)
@@ -204,6 +216,22 @@ class Track:
         cos_blend = (1 - a) * math.cos(self.yaw) + a * math.cos(obj.yaw)
         sin_blend = (1 - a) * math.sin(self.yaw) + a * math.sin(obj.yaw)
         self.yaw = math.atan2(sin_blend, cos_blend)
+        if locked is not None:
+            # 터널/고속도로: 방향은 차선, 크기는 저장값으로 고정(EMA 로 따라가지 않는다)
+            self.size_x, self.size_y, self.yaw = locked
+        self.locked_now = locked is not None
+        if self.guard is not None:
+            self.guard.update(self.last_time, self.x[0], self.x[1], self.x[2], self.x[3])
+            if self.guard.latched:
+                # 서 있는 차로 고정되면 필터 속도도 0 으로 눌러서, 다음 예측이 위치를 흘려보내지 않게 한다
+                self.x[2:6] = 0.0
+
+    @property
+    def pub_velocity(self):
+        """발행할 (vx, vy, ax, ay). 보행자/비활성이면 필터 값 그대로."""
+        if self.guard is None:
+            return self.x[2], self.x[3], self.x[4], self.x[5]
+        return self.guard.vx, self.guard.vy, self.guard.ax, self.guard.ay
 
     def _clamp_state(self):
         speed = np.hypot(self.x[2], self.x[3])
@@ -219,6 +247,8 @@ class Track:
 
     def mark_missed(self):
         self.misses += 1
+        if self.guard is not None and self.guard.latched:
+            self.x[2:6] = 0.0              # 서 있는 차는 안 보이는 동안에도 제자리에 둔다
         self.x[4] *= COAST_ACCEL_DECAY
         self.x[5] *= COAST_ACCEL_DECAY
 
@@ -232,8 +262,47 @@ class TrackingNode:
         self.tracks = {}  # unique_id(카메라 track_id) -> Track
         self.pub = rospy.Publisher('/perception/tracked_objects', RecognizedObjectArray, queue_size=1)
         self.pedestrian_pub = rospy.Publisher('/perception/pedestrians', PedestrianTrackArray, queue_size=1)
+        # 터널/고속도로에서는 차량 박스를 차선 방향 + 저장 크기 + 가까운 면 기준으로 고정한다(box_lock.py, 2026-10-27).
+        self.lock_enabled = rospy.get_param('~lock_vehicle_box', True)
+        # 차량 추적 속도의 급변 제한과 정지 고정(speed_guard.py, 2026-10-28)
+        GUARD.enabled = rospy.get_param('~speed_guard', True)
+        GUARD.a_up = rospy.get_param('~guard_a_up', GUARD.a_up)
+        GUARD.a_down = rospy.get_param('~guard_a_down', GUARD.a_down)
+        GUARD.warmup_hits = rospy.get_param('~guard_warmup_hits', GUARD.warmup_hits)
+        GUARD.window_s = rospy.get_param('~guard_window_s', GUARD.window_s)
+        GUARD.static_disp = rospy.get_param('~guard_static_disp', GUARD.static_disp)
+        GUARD.release_disp = rospy.get_param('~guard_release_disp', GUARD.release_disp)
+        self.axis = None            # 전역경로 접선 계산기(/global_path 를 받으면 생긴다)
+        self.ego = None             # (x, y) 자차 위치 - 가까운 면이 어느 쪽인지 정하는 데 쓴다
+        self.in_tunnel = False
+        self.in_highway = False
+        self._lock_prev = False
+        rospy.Subscriber('/global_path', Path, self._on_global_path, queue_size=1)
+        rospy.Subscriber('/odom', Odometry, self._on_odom, queue_size=1)
+        rospy.Subscriber('/localization/gps_shadow', Bool, lambda m: setattr(self, 'in_tunnel', bool(m.data)), queue_size=1)
+        rospy.Subscriber('/zone/unlimited', Bool, lambda m: setattr(self, 'in_highway', bool(m.data)), queue_size=1)
         rospy.Subscriber('/perception/recognized_objects_global', RecognizedObjectArray,
                           self._on_objects, queue_size=1)
+
+    def _on_global_path(self, msg):
+        pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+        axis = box_lock.PathAxis(pts)
+        if axis.valid():
+            self.axis = axis
+            rospy.loginfo('[tracking] 전역경로 %d점 수신 - 터널/고속도로 차량 박스 고정 준비', len(pts))
+
+    def _on_odom(self, msg):
+        self.ego = (msg.pose.pose.position.x, msg.pose.pose.position.y)
+
+    def _lock_active(self):
+        return self.lock_enabled and self.axis is not None and self.ego is not None and (self.in_tunnel or self.in_highway)
+
+    def _locked_measurement(self, det, tr_lock):
+        """차량 detection 하나를 고정 규칙으로 바꾼다. 반환 (center_xy, (size_x, size_y, yaw))."""
+        axis_yaw = self.axis.yaw_at(det.center.x, det.center.y)
+        cx, cy, ln, wd, yaw = box_lock.lock_measurement(det.center.x, det.center.y, det.size.x, det.size.y, det.yaw,
+                                                          self.ego[0], self.ego[1], axis_yaw, tr_lock)
+        return np.array([cx, cy]), (ln, wd, yaw)
 
     def _on_objects(self, msg):
         stamp = msg.header.stamp.to_sec()
@@ -255,14 +324,32 @@ class TrackingNode:
             tr.predict(stamp)
 
         seen_ids = set()
+        lock_on = self._lock_active()
+        if lock_on != self._lock_prev:
+            # 터널/고속도로를 드나들 때 박스 계산 방식이 바뀌어 중심이 1~2 m 튀므로, 기존 트랙을 버리고 새 방식으로 다시 시작한다
+            # (안 그러면 그 순간이 속도 수십 km/h 로 읽힌다).
+            self.tracks = {}
+            self._lock_prev = lock_on
         for det in detections:
             tid = det.unique_id
             seen_ids.add(tid)
             z = np.array([det.center.x, det.center.y])
+            locked = None
             if tid in self.tracks:
-                self.tracks[tid].update(z, det)
+                tr = self.tracks[tid]
+                if lock_on and det.type == 1:
+                    z, locked = self._locked_measurement(det, tr.lock)
+                tr.update(z, det, locked)
             else:
-                self.tracks[tid] = Track(tid, det.center.x, det.center.y, stamp, det)
+                tr_lock = box_lock.LockState()
+                if lock_on and det.type == 1:
+                    z, locked = self._locked_measurement(det, tr_lock)
+                tr = Track(tid, z[0], z[1], stamp, det)
+                tr.lock = tr_lock
+                if locked is not None:
+                    tr.size_x, tr.size_y, tr.yaw = locked
+                    tr.locked_now = True
+                self.tracks[tid] = tr
 
         for tid, tr in self.tracks.items():
             if tid not in seen_ids:
@@ -321,8 +408,9 @@ class TrackingNode:
             obj.distance = tr.obj.distance
             obj.num_points = tr.obj.num_points
             obj.unique_id = tr.id
-            obj.velocity.x, obj.velocity.y, obj.velocity.z = tr.x[2], tr.x[3], 0.0
-            obj.acceleration.x, obj.acceleration.y, obj.acceleration.z = tr.x[4], tr.x[5], 0.0
+            vx, vy, ax, ay = tr.pub_velocity
+            obj.velocity.x, obj.velocity.y, obj.velocity.z = vx, vy, 0.0
+            obj.acceleration.x, obj.acceleration.y, obj.acceleration.z = ax, ay, 0.0
             out.objects.append(obj)
         self.pub.publish(out)
 

@@ -56,6 +56,11 @@ class SpeedZoneLimit(object):
             default_limit_kph=rospy.get_param('~default_limit_kph', 60.0),
             brake_accel=rospy.get_param('~brake_accel', 2.0))
 
+        # 터널(GPS 음영) 전용 제한 (2026-10-27). 0 이하면 일반 제한을 그대로 쓴다. 일반 제한보다 높게 줘도 일반 제한을 넘지 않는다.
+        tunnel_kph = rospy.get_param('~tunnel_limit_kph', 0.0)
+        self.tunnel_limit_mps = (min(tunnel_kph, self.params.default_limit_mps * 3.6) / 3.6
+                                 if tunnel_kph > 0.0 else self.params.default_limit_mps)
+
         self.zones = []
         with open(zone_csv) as f:
             for row in csv.DictReader(f):
@@ -114,7 +119,7 @@ class SpeedZoneLimit(object):
         limit = zone_limit(s, self.zones, self.params)
         free = s is not None and any(z.s0 <= s <= z.s1 for z in self.zones)
         if self.in_shadow:
-            limit = min(limit, self.params.default_limit_mps)   # 음영구간은 무제한 구간 안이어도 60
+            limit = min(limit, self.tunnel_limit_mps)   # 음영구간은 무제한 구간 안이어도 터널 제한(기본은 일반 제한)
             free = False
         self.pub.publish(Float64(data=limit))
         self.pub_free.publish(Bool(data=free))

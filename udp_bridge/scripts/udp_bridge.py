@@ -71,12 +71,12 @@ from std_msgs.msg import Float64MultiArray, Header, String
 # ---------------------------------------------------------------------------
 # 네트워크 상수
 # ---------------------------------------------------------------------------
-# ⚠️ 시뮬이 도는 머신의 주소. 우리 팀 고정 구성: 시뮬 PC = 192.168.10.1,
-#   알고리즘 PC = 192.168.10.10. 이 기본값을 쓰면(=rosrun을 파라미터 없이
-#   그냥 실행해도) 아래 소스 IP 필터가 자동으로 이 주소 기준으로 켜진다.
-#   구성이 바뀌면(예: 다른 대회장 IP 대역) rosrun/launch에서
-#   _dest_ip:=<시뮬 PC 주소> 로 덮어쓸 것 - 그 값 기준으로 필터도 같이 바뀐다.
-DEST_IP_DEFAULT = "127.0.0.1"
+# ⚠️ 시뮬이 도는 머신의 주소. 대회 환경(25_AIV_sensor.json 의 센서 hostIP/destinationIP):
+#   시뮬 PC = 192.168.0.1, 알고리즘 PC = 192.168.0.10. 이 기본값을 쓰면(=rosrun을 파라미터
+#   없이 그냥 실행해도) 아래 소스 IP 필터가 자동으로 이 주소 기준으로 켜진다.
+#   구성이 바뀌면 rosrun/launch에서 _dest_ip:=<시뮬 PC 주소> 로 덮어쓸 것 - 그 값 기준으로
+#   필터도 같이 바뀐다. 한 PC 에서 시뮬까지 같이 돌릴 때(루프백 테스트)는 _dest_ip:=127.0.0.1.
+DEST_IP_DEFAULT = "192.168.0.1"
 
 CTRL_CMD_PORT = 9093  # MORAI Network Settings 의 Host PORT 와 일치해야 함
 
@@ -93,7 +93,7 @@ CAMERA_PORTS = {1: 2507, 2: 2509, 3: 2511, 4: 2513}
 LIDAR_RECV_PORT = 2501
 COLLISION_RECV_PORT = 9092  # 0 이면 수신 안 함
 
-STEER_RATIO_CORRECTION = 0.70
+STEER_RATIO_CORRECTION = 0.7
 STEER_SIGN = 1.0
 
 VLP16_VERTICAL_ANGLES_DEG = [

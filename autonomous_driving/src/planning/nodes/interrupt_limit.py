@@ -30,7 +30,7 @@ from morai_msgs.msg import Detection2DArray, RecognizedObjectArray
 
 from lib import camera_ground
 from lib.path_conflict import (NO_LIMIT, ClusterMotionTracker, ConflictParams, EgoPath, Obj, Track,
-                               align_parallel, predict, safe_speed)
+                               align_parallel, build_ego_path, predict, safe_speed)
 from lib.ped_model import PedBank, PedParams, TrackPlausibility, is_human_sized, camera_sigma, measurement_cov, ped_speed_limit
 
 PUBLISH_HZ = 10.0
@@ -38,7 +38,8 @@ INPUT_TIMEOUT = 1.0     # [s]
 TRACK_DROP = 1.5        # [s] 이만큼 안 보인 물체 기록은 버린다
 TYPE_PEDESTRIAN = 0
 TYPE_NPC = 1
-MIN_PATH_LEN = 40.0     # [m] lattice_path 가 이보다 짧으면 local_path 를 쓴다
+MIN_USABLE_LEN = 8.0    # [m] lattice_path 가 이보다 짧으면 쓸 수 없다고 보고 local_path 를 쓴다 (예전 40m: 느릴 때 엉뚱한 기준선을 봤다)
+EXTEND_TO = 60.0        # [m] 경로가 이보다 짧으면 끝을 곧게 늘려서 4초 앞까지 본다
 PERSIST_TICKS = 5       # 10Hz 라 0.5초. 이만큼 연속으로 제약이 나와야 건다
 IMMINENT_S = 0.8        # [s] 이 안에 닿는 충돌은 지연 없이 건다
 IMMINENT_TICKS = 2      # 단 임박 판정도 연속 이만큼 나와야 한다 (위치 노이즈 한 번으로 58km/h 감속이 걸리던 것을 막는다)
@@ -134,19 +135,16 @@ class InterruptLimit(object):
         return stamp is not None and (now - stamp).to_sec() <= INPUT_TIMEOUT
 
     def _ego_path(self, now):
-        """내가 갈 경로. lattice 가 고른 경로(합류/회피 포함), 짧으면 local_path."""
+        """내가 갈 경로. lattice 가 고른 경로(합류/회피 포함)를 짧아도 그대로 쓰고, 없거나 낡았을 때만 local_path."""
         ex = self.odom.pose.pose.position.x
         ey = self.odom.pose.pose.position.y
-        for stamp, msg, need_len in ((self.lattice_stamp, self.lattice, MIN_PATH_LEN),
-                                     (self.local_stamp, self.local, 0.0)):
-            if not self._fresh(stamp, now) or msg is None or len(msg.poses) < 3:
-                continue
-            pts = _path_points(msg)
-            i0 = min(range(len(pts)), key=lambda i: (pts[i][0] - ex) ** 2 + (pts[i][1] - ey) ** 2)
-            path = EgoPath(pts[i0:])
-            if path.length >= need_len:
-                return path
-        return None
+        lat = None
+        if self._fresh(self.lattice_stamp, now) and self.lattice is not None:
+            lat = _path_points(self.lattice)
+        loc = None
+        if self._fresh(self.local_stamp, now) and self.local is not None:
+            loc = _path_points(self.local)
+        return build_ego_path(lat, loc, ex, ey, MIN_USABLE_LEN, EXTEND_TO)
 
     def _objects(self, now):
         t = now.to_sec()

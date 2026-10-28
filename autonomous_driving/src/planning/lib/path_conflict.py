@@ -391,6 +391,59 @@ class EgoPath(object):
         return x, y, math.atan2(self.pts[hi][1] - self.pts[lo][1], self.pts[hi][0] - self.pts[lo][0])
 
 
+def extend_straight(pts, min_len, step=2.0):
+    """경로 점 목록의 끝을 마지막 진행 방향으로 곧게 늘려서 전체 길이가 min_len[m] 이상이 되게 한다.
+
+    EgoPath.at() 은 끝을 넘으면 직선으로 이어 주지만, project() 는 실제 선분만 본다. 속도가 느려 경로가 짧을 때
+    (30~40km/h 에서 23m) 4초 앞까지 보려면 점 자체를 늘려 두는 편이 안전하다.
+    """
+    pts = [(float(x), float(y)) for x, y in pts]
+    if len(pts) < 2:
+        return pts
+    length = sum(math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]) for i in range(1, len(pts)))
+    if length >= min_len:
+        return pts
+    # 마지막 의미 있는 선분의 방향 (끝점이 겹쳐 있어도 견디게 뒤에서부터 찾는다)
+    th = None
+    for i in range(len(pts) - 1, 0, -1):
+        dx, dy = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+        if math.hypot(dx, dy) > 1e-6:
+            th = math.atan2(dy, dx)
+            break
+    if th is None:
+        return pts
+    x, y = pts[-1]
+    add = min_len - length
+    n = int(math.ceil(add / step))
+    for k in range(1, n + 1):
+        d = min(k * step, add)
+        pts.append((x + d * math.cos(th), y + d * math.sin(th)))
+    return pts
+
+
+def build_ego_path(lattice_pts, local_pts, ex, ey, min_usable=8.0, extend_to=60.0):
+    """내가 갈 경로(EgoPath)를 고른다. lattice_pts/local_pts: [(x, y), ...] 또는 None(없거나 낡음).
+
+    2026-10-26 변경. 예전에는 lattice 경로가 40m 보다 짧으면 local_path 로 바꿨다. local_path 는 전역 기준선이라
+    1차로에 있는 내 차가 아니라 4차로 쪽을 지나간다. 느리게 달려 lattice 가 짧아지면(23m) 옆 두 차로 떨어진 차를
+    "내 경로에 끼어든다"고 판단해 35~42km/h 로 묶었고, 느려지면 더 짧아지는 악순환이 22초 이어졌다(hw_1.bag).
+    이제는 lattice 경로가 있으면(min_usable 이상) 짧아도 그대로 쓰고 끝을 곧게 늘린다. local_path 는 lattice 가
+    없거나 낡았을 때만 쓴다(플래너가 죽은 경우의 안전장치).
+    """
+    for pts, extend in ((lattice_pts, True), (local_pts, False)):
+        if not pts or len(pts) < 3:
+            continue
+        i0 = min(range(len(pts)), key=lambda i: (pts[i][0] - ex) ** 2 + (pts[i][1] - ey) ** 2)
+        seg = pts[i0:]
+        path = EgoPath(extend_straight(seg, extend_to) if extend else seg)
+        if extend:
+            if EgoPath(seg).length >= min_usable:
+                return path
+        else:
+            return path
+    return None
+
+
 def _rect_corners(cx, cy, th, front, back, half_w):
     c, s = math.cos(th), math.sin(th)
     out = []

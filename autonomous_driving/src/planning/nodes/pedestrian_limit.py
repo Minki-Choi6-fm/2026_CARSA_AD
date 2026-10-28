@@ -19,16 +19,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import rospy
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import Float64
+from std_msgs.msg import Bool, Float64
 from morai_msgs.msg import PedestrianTrackArray
 
-from lib.path_conflict import EgoPath
+from lib.path_conflict import NO_LIMIT, EgoPath, build_ego_path
 from lib.ped_model import PedBank, PedParams, ped_speed_limit
 from lib.ped_input import ego_pose_from_odom, measurements
 
 PUBLISH_HZ = 10.0
 INPUT_TIMEOUT = 1.0     # [s]
-MIN_PATH_LEN = 40.0     # [m]
+MIN_USABLE_LEN = 8.0    # [m] lattice_path 가 이보다 짧으면 local_path 를 쓴다 (예전 40m: 느릴 때 엉뚱한 기준선을 봤다)
+EXTEND_TO = 60.0        # [m] 경로가 이보다 짧으면 끝을 곧게 늘린다
+ZONE_TIMEOUT = 1.0      # [s] /zone/unlimited 가 이 시간 안에 와야 고속도로 판정을 믿는다
 
 
 def _fresh(stamp, now):
@@ -55,6 +57,14 @@ class PedestrianLimit(object):
         rospy.Subscriber('/lattice_path', Path, self.lattice_cb, queue_size=1)
         rospy.Subscriber('/local_path', Path, self.local_cb, queue_size=1)
         rospy.Subscriber('/perception/pedestrians', PedestrianTrackArray, self.ped_cb, queue_size=1)
+        # 고속도로 안에서는 보행자가 나올 수 없다(대회 시나리오). 그 구간에서는 제한을 끄고 "제한 없음"을 계속 발행한다.
+        # (2026-10-26 hw_1.bag: PC 가 잠깐 멈춰 인지가 2~6초 끊기자 pedestrian_limit 발행이 멈췄고, behavior_fsm 이
+        #  끊김으로 보고 27.5km/h 를 걸었다. 보행자가 없는데 브레이크를 밟은 것이다.)
+        # 고속도로 판정은 speed_zone_limit.py 의 /zone/unlimited. 이 신호가 끊기면 평소처럼 동작한다.
+        self.highway_off = rospy.get_param('~highway_off', True)
+        self.in_highway = False
+        self.zone_t = None
+        rospy.Subscriber('/zone/unlimited', Bool, self.zone_cb, queue_size=1)
         rospy.Timer(rospy.Duration(1.0 / PUBLISH_HZ), self.tick)
         rospy.loginfo('[pedestrian_limit] 시작 - /perception/pedestrians -> /speed_limit/pedestrian')
 
@@ -67,6 +77,9 @@ class PedestrianLimit(object):
     def local_cb(self, msg):
         self.local, self.local_t = msg, rospy.Time.now()
 
+    def zone_cb(self, msg):
+        self.in_highway, self.zone_t = bool(msg.data), rospy.Time.now()
+
     def ped_cb(self, msg):
         now = rospy.Time.now()
         self.ped_t = now
@@ -77,21 +90,23 @@ class PedestrianLimit(object):
             self.bank.update(now.to_sec(), ms)
 
     def ego_path(self, now):
+        """lattice 경로를 짧아도 그대로 쓰고(끝을 곧게 연장), 없거나 낡았을 때만 local_path (lib.build_ego_path 참고)."""
         ex = self.odom.pose.pose.position.x
         ey = self.odom.pose.pose.position.y
-        for stamp, msg, need_len in ((self.lattice_t, self.lattice, MIN_PATH_LEN),
-                                     (self.local_t, self.local, 0.0)):
-            if not _fresh(stamp, now) or msg is None or len(msg.poses) < 3:
-                continue
-            pts = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
-            i0 = min(range(len(pts)), key=lambda i: (pts[i][0] - ex) ** 2 + (pts[i][1] - ey) ** 2)
-            path = EgoPath(pts[i0:])
-            if path.length >= need_len:
-                return path
-        return None
+        lat = loc = None
+        if _fresh(self.lattice_t, now) and self.lattice is not None:
+            lat = [(p.pose.position.x, p.pose.position.y) for p in self.lattice.poses]
+        if _fresh(self.local_t, now) and self.local is not None:
+            loc = [(p.pose.position.x, p.pose.position.y) for p in self.local.poses]
+        return build_ego_path(lat, loc, ex, ey, MIN_USABLE_LEN, EXTEND_TO)
 
     def tick(self, _event):
         now = rospy.Time.now()
+        # 고속도로 안: 보행자 제한을 끄고 "제한 없음"을 계속 발행한다 (인지가 끊겨도 보수 대체값이 걸리지 않게).
+        if self.highway_off and self.in_highway and _fresh(self.zone_t, now):
+            self.recent = []
+            self.pub.publish(Float64(data=NO_LIMIT))
+            return
         # 입력이 끊기면 발행을 멈춘다 - behavior_fsm 이 stale 로 보고 보수 주행한다
         if not (_fresh(self.odom_t, now) and _fresh(self.ped_t, now)):
             return

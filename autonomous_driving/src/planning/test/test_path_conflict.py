@@ -7,8 +7,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, align_parallel, first_conflict,
-                               predict, safe_speed)
+from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, align_parallel, build_ego_path,
+                               extend_straight, first_conflict, predict, safe_speed)
 
 
 def check(name, cond):
@@ -124,6 +124,34 @@ def main():
     # 평행 정렬한 옆 차선 차는 노이즈 속도로도 방해 안 함
     v, b = safe_speed(path2, 25.0, [side2], p)
     ok &= check('정렬된 옆 차선 차는 방해 안 함', b is None)
+
+
+    # ---- 2026-10-26: 경로가 짧을 때 엉뚱한 기준선(local_path)을 보던 문제 (hw_1.bag id138) ----
+    # 내 차는 1차로(전역 기준선에서 왼쪽으로 6.7m), lattice 경로는 곧게 23m. 전역 기준선(local_path)은 오른쪽 6.7m 를 지난다.
+    ex, ey = 0.0, 6.7
+    lat = [(float(x), 6.7) for x in range(0, 24, 2)]                      # 내 경로 23m
+    loc = [(float(x), 0.0) for x in range(-4, 200, 2)]                    # 전역 기준선 (오른쪽 차로)
+    ext = extend_straight(lat, 60.0)
+    length = sum(math.hypot(ext[i][0] - ext[i - 1][0], ext[i][1] - ext[i - 1][1]) for i in range(1, len(ext)))
+    ok &= check('짧은 경로는 끝을 곧게 60m 까지 늘린다', length >= 60.0 - 1e-6 and abs(ext[-1][1] - 6.7) < 1e-9)
+    ok &= check('이미 충분히 긴 경로는 그대로 둔다', extend_straight(loc, 60.0) == [(float(x), float(y)) for x, y in loc])
+    mine = build_ego_path(lat, loc, ex, ey)
+    ok &= check('lattice 가 23m 로 짧아도 내 경로(1차로)를 쓴다', mine is not None and abs(mine.at(10.0)[1] - 6.7) < 1e-6)
+    fallback = build_ego_path(None, loc, ex, ey)
+    ok &= check('lattice 가 없으면 local_path 로 대체한다', fallback is not None and abs(fallback.at(10.0)[1]) < 1e-6)
+    ok &= check('쓸 경로가 없으면 None', build_ego_path(None, None, ex, ey) is None)
+    ok &= check('너무 짧은 lattice(<8m)는 쓸 수 없다고 보고 local_path 로 대체한다',
+                abs(build_ego_path([(0.0, 6.7), (2.0, 6.7), (4.0, 6.7)], loc, ex, ey).at(10.0)[1]) < 1e-6)
+    # id138: 내 오른쪽 6.5m 차로를 같은 방향으로 8m/s 평행 주행 (옆 방향 속도 -0.3 이하의 노이즈)
+    npc = Obj(138, 25.0, 0.2, 8.0, -0.3, 4.4, 1.9)
+    v_old, b_old = safe_speed(build_ego_path(None, loc, ex, ey), 10.0, [npc], p)     # 예전: 기준선을 봄
+    v_new, b_new = safe_speed(mine, 10.0, [npc], p)                                    # 지금: 내 경로를 봄
+    ok &= check('옆 두 차로 떨어진 평행 주행 차는 내 경로에서는 방해 안 함', b_new is None and v_new >= p.v_cap - 1e-6)
+    ok &= check('(참고) 예전 기준선 경로로 보면 같은 차가 방해로 판정됨', b_old is not None)
+    # 같은 경로로 내 앞에 끼어드는 차는 여전히 막는다
+    cutin = Obj(139, 22.0, 3.0, 8.0, 3.5, 4.4, 1.9)   # 내 오른쪽에서 내 차로(y=6.7)로 들어오는 방향(+y)
+    v_c, b_c = safe_speed(mine, 10.0, [cutin], p)
+    ok &= check('내 경로로 끼어드는 차는 여전히 제한한다', b_c is not None and v_c < p.v_cap)
 
     print('\n전부 통과' if ok else '\n실패 있음')
     return 0 if ok else 1
