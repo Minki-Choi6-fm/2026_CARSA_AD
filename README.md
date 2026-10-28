@@ -43,7 +43,7 @@ MORAI SIM: Drive 시뮬레이터 위에서 동작하는 자율주행 스택 (인
 | yeonsoo (KimYeonsoo01) | `perception` |
 | minjjun | YOLO 학습용 데이터셋 수집/라벨링 |
 | woonggook | (브랜치 `woonggook`으로 참여 - UDP 패킷 순서/드롭 이슈 조사 등) |
-| lucia | 문서 |
+| seoyoung | `planning`(FSM,FOT) |
 
 ## 시스템 아키텍처
 
