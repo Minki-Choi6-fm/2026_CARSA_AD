@@ -342,8 +342,13 @@ class EgoPath(object):
                                                       self.pts[i][1] - self.pts[i - 1][1]))
         self.length = self.cum[-1] if self.pts else 0.0
 
-    def project(self, x, y):
-        """(점의 경로상 위치 s, 경로에서 옆으로 부호 있는 거리 d(왼쪽 +), 접선 단위벡터 tx, ty). 가장 가까운 선분 기준."""
+    def project(self, x, y, allow_behind=False):
+        """(점의 경로상 위치 s, 경로에서 옆으로 부호 있는 거리 d(왼쪽 +), 접선 단위벡터 tx, ty). 가장 가까운 선분 기준.
+
+        allow_behind=True 면 경로 시작점보다 뒤에 있는 점은 s 를 음수(시작점에서 뒤로 떨어진 거리)로, d 는 시작 선분을 뒤로 연장한 직선에서의
+        옆거리로 돌려준다. 기본(False)은 예전처럼 시작점에 붙여 s=0, d=시작점까지의 거리다. 뒤에 붙이면 차 뒤로 지나간 물체가
+        "범퍼 바로 앞(s=0)"에 있는 것처럼 보여서, 호출하는 쪽의 "뒤쪽은 무시" 검사가 절대 걸리지 않는다(2026-10-29 ped_npc_1837 bag:
+        차 뒤로 밀려난 유령 보행자 필터가 s=0 에서 통로 안으로 판정돼 사람이 멀어지는데도 0 km/h)."""
         best = None
         for i in range(len(self.pts) - 1):
             ax, ay = self.pts[i]
@@ -352,14 +357,20 @@ class EgoPath(object):
             l2 = dx * dx + dy * dy
             if l2 < 1e-12:
                 continue
-            t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / l2))
+            t_raw = ((x - ax) * dx + (y - ay) * dy) / l2
+            t = max(0.0, min(1.0, t_raw))
             qx, qy = ax + t * dx, ay + t * dy
             dist = math.hypot(x - qx, y - qy)
             if best is None or dist < best[0]:
                 l = math.sqrt(l2)
                 tx, ty = dx / l, dy / l
-                side = (x - qx) * (-ty) + (y - qy) * tx          # 왼쪽 +
-                best = (dist, self.cum[i] + t * l, math.copysign(dist, side), tx, ty)
+                if allow_behind and i == 0 and t_raw < 0.0:
+                    s_i = t_raw * l                                              # 음수: 시작점 뒤로 떨어진 거리
+                    d_i = (x - ax) * (-ty) + (y - ay) * tx                       # 연장 직선에서의 옆거리 (왼쪽 +)
+                    best = (dist, self.cum[0] + s_i, d_i, tx, ty)
+                else:
+                    side = (x - qx) * (-ty) + (y - qy) * tx          # 왼쪽 +
+                    best = (dist, self.cum[i] + t * l, math.copysign(dist, side), tx, ty)
         if best is None:
             return 0.0, float('inf'), 1.0, 0.0
         return best[1], best[2], best[3], best[4]

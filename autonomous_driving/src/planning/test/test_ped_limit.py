@@ -302,6 +302,17 @@ def main():
             t += 0.02
         print('    옆 %.1f m: 최저 %.0f km/h (%.0f%%)' % (d0, vmin * 3.6, 100 * vmin / 12.0))
 
+    # 2026-10-29 (ped_npc_1837 bag): 차 뒤로 밀려난 유령 보행자 필터가 경로 시작점에 붙어 s=0 이 되는 바람에 통로 안으로 판정돼 0 km/h 를 걸었다.
+    print('\n[차 뒤의 보행자는 제한을 걸지 않는다]')
+    s_b, d_b, _, _ = PATH.project(-6.0, -0.3, allow_behind=True)
+    ok &= check('allow_behind: 경로 시작점 6 m 뒤의 점은 s = -6', abs(s_b + 6.0) < 1e-6 and abs(d_b + 0.3) < 1e-6)
+    s_c, d_c, _, _ = PATH.project(-6.0, -0.3)
+    ok &= check('기본(allow_behind=False)은 예전 동작: s=0, d=시작점까지 거리', abs(s_c) < 1e-6 and abs(abs(d_c) - math.hypot(6.0, 0.3)) < 1e-6)
+    lim_b, _ = ped_speed_limit(PATH, 3.0, [Est(-6.0, -0.3, sp=2.5)], P)
+    ok &= check('뒤(6 m)에 있고 불확실성이 큰 유령 -> 제한 없음', lim_b >= NO_LIMIT)
+    lim_f, _ = ped_speed_limit(PATH, 3.0, [Est(8.0, 0.0, sp=0.2)], P)
+    ok &= check('같은 사람이 앞(8 m)에 있으면 여전히 제한', lim_f < 5.0)
+
     print('\n전부 통과' if ok else '\n실패 있음')
     return 0 if ok else 1
 

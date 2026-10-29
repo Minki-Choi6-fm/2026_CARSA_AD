@@ -262,7 +262,7 @@ def ped_speed_limit(path, v0, ests, p):
     for e in ests:
         x, y, vx, vy = e.x
         x, y = x + vx * p.latency_s, y + vy * p.latency_s          # 센서 지연만큼 지금 위치로 앞당긴다
-        s_p, d_p, tx, ty = path.project(x, y)
+        s_p, d_p, tx, ty = path.project(x, y, allow_behind=True)   # 차 뒤로 밀려난 유령은 s<0 이라 아래에서 건너뛴다
         if s_p > p.lookahead or s_p < -p.ego_half_len:
             continue
         sgn = 1.0 if d_p >= 0 else -1.0
