@@ -24,7 +24,7 @@ from morai_msgs.msg import Detection2DArray, PedestrianTrackArray
 
 from lib.path_conflict import NO_LIMIT, EgoPath, build_ego_path
 from lib.ped_model import PedBank, PedParams, ped_speed_limit, tunnel_ped_cap
-from lib.ped_input import camera_person_trigger, ego_pose_from_odom, measurements
+from lib.ped_input import camera_hazard_trigger, camera_person_trigger, ego_pose_from_odom, measurements
 
 PUBLISH_HZ = 10.0
 INPUT_TIMEOUT = 1.0     # [s]
@@ -58,6 +58,15 @@ class PedestrianLimit(object):
         self.cam_min_conf = rospy.get_param('~tunnel_cam_min_conf', 0.4)
         self.cam_hold = rospy.get_param('~tunnel_cam_hold_s', 1.5)
         self.cam_trigger_t = None
+        # 터널 바리케이드 (2026-10-29): 카메라가 barricade 를 보면 속도를 tunnel_barricade_cap_kph 이하로 낮춘다(0 이면 끔). 트래킹 없음. 사람과 달리 회피 억제는 안 한다 -
+        # 정적 장애물처럼 lattice 가 피해 간다(/tunnel/ped_alert 도 내지 않는다). 지나가는 동안 투영 범위(앞 3 m) 밖으로 사라지므로 래치를 길게(3초) 둔다.
+        self.barr_class = rospy.get_param('~barricade_class', 'barricade')
+        self.barr_cap_mps = rospy.get_param('~tunnel_barricade_cap_kph', 25.0) / 3.6
+        self.barr_range = rospy.get_param('~tunnel_barricade_range_m', 40.0)
+        self.barr_lat = rospy.get_param('~tunnel_barricade_lat_m', 5.0)
+        self.barr_min_conf = rospy.get_param('~tunnel_barricade_min_conf', 0.4)
+        self.barr_hold = rospy.get_param('~tunnel_barricade_hold_s', 3.0)
+        self.barr_trigger_t = None
         rospy.Subscriber('/camera1/detections', Detection2DArray, self.cam_cb, queue_size=1)
         # 터널 "사람 경보": 카메라 트리거나 터널 상한이 걸려 있는 동안 True (+ alert_hold_s). lattice_planner 가 이 동안 사람 크기의 작은 물체로는
         # 회피를 시작/유지하지 않는다 (ped_tunnel_2128: 사람의 라이다 조각이 별도 장애물로 남아 정지 중에 3.51 m 회피가 고정되고 사람이 걸어간 쪽으로 꺾었다).
@@ -100,7 +109,16 @@ class PedestrianLimit(object):
         self.local, self.local_t = msg, rospy.Time.now()
 
     def cam_cb(self, msg):
-        if not self.in_tunnel or self.tunnel_cap_mps <= 0.0:
+        if not self.in_tunnel:
+            return
+        if self.barr_cap_mps > 0.0:
+            bhit = camera_hazard_trigger(msg.detections, self.barr_class, self.barr_min_conf, self.barr_range, self.barr_lat)
+            if bhit is not None:
+                if self.barr_trigger_t is None or (rospy.Time.now() - self.barr_trigger_t).to_sec() > self.barr_hold:
+                    rospy.loginfo('[pedestrian_limit] 터널: 카메라 바리케이드 검출 앞 %.0f m 옆 %+.1f m -> %.0f km/h 상한 (%.1f초 유지)',
+                                  bhit[0], bhit[1], self.barr_cap_mps * 3.6, self.barr_hold)
+                self.barr_trigger_t = rospy.Time.now()
+        if self.tunnel_cap_mps <= 0.0:
             return
         hit = camera_person_trigger(msg.detections, self.cam_min_conf, self.cam_range, self.cam_lat)
         if hit is not None:
@@ -164,6 +182,9 @@ class PedestrianLimit(object):
             if self.cam_trigger_t is not None and (now - self.cam_trigger_t).to_sec() <= self.cam_hold:
                 limit = min(limit, self.tunnel_cap_mps)
                 cap_active = True
+        if self.in_tunnel and self.barr_cap_mps > 0.0 and self.barr_trigger_t is not None \
+                and (now - self.barr_trigger_t).to_sec() <= self.barr_hold:
+            limit = min(limit, self.barr_cap_mps)           # 바리케이드: 상한만 건다 (사람 경보/회피 억제 없음)
         if cap_active:
             self.alert_until = now
         alert = self.alert_until is not None and (now - self.alert_until).to_sec() <= self.alert_hold

@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.path_conflict import EgoPath  # noqa: E402
-from lib.ped_input import camera_person_trigger, measurements  # noqa: E402
+from lib.ped_input import camera_hazard_trigger, camera_person_trigger, measurements  # noqa: E402
 from lib.ped_model import NO_LIMIT, PedBank, PedParams, ped_speed_limit, stop_speed  # noqa: E402
 
 P = PedParams()
@@ -72,6 +72,16 @@ def main():
     ok &= check('옆 7 m(범위 밖) -> 무시', camera_person_trigger([Det()], lat_m=5.0, project=fake(20.0, 7.0)) is None)
     ok &= check('지면 투영 실패(None) -> 무시', camera_person_trigger([Det()], project=lambda u, v: None) is None)
     ok &= check('여럿이면 가까운 것', camera_person_trigger([Det(), Det()], project=lambda u, v: (30.0 if u < 0 else 12.0, 0.0)) is not None)
+
+
+    # 2026-10-29: 바리케이드 (camera_hazard_trigger, 박스 모양 제한 없음)
+    wide = Det(cls='barricade', conf=0.5, x1=0, y1=100, x2=300, y2=190)
+    ok &= check('바리케이드(가로로 넓은 박스, 18 m) -> 트리거', camera_hazard_trigger([wide], 'barricade', 0.4, 40.0, 5.0, project=fake(18.0, 1.0)) == (18.0, 1.0))
+    ok &= check('같은 박스를 사람 트리거는 무시(세로 박스 조건)', camera_person_trigger([Det(cls='person', x1=0, y1=100, x2=300, y2=190)], project=fake(18.0, 1.0)) is None)
+    ok &= check('바리케이드 트리거는 사람을 무시', camera_hazard_trigger([Det()], 'barricade', 0.4, 40.0, 5.0, project=fake(18.0, 0.0)) is None)
+    ok &= check('바리케이드 38 m(범위 40 m 안) -> 트리거', camera_hazard_trigger([wide], 'barricade', 0.4, 40.0, 5.0, project=fake(38.0, 0.0)) is not None)
+    ok &= check('바리케이드 45 m(범위 밖) -> 무시', camera_hazard_trigger([wide], 'barricade', 0.4, 40.0, 5.0, project=fake(45.0, 0.0)) is None)
+    ok &= check('바리케이드 신뢰도 0.3 -> 무시', camera_hazard_trigger([Det(cls='barricade', conf=0.3, x1=0, y1=100, x2=300, y2=190)], 'barricade', 0.4, 40.0, 5.0, project=fake(18.0, 0.0)) is None)
 
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1

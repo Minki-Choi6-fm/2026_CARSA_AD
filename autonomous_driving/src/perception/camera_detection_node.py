@@ -35,6 +35,11 @@ SUSTAIN_CONF = 0.4   # 이미 확정된 ID를 계속 발행(유지)할 때 필�
 # 길가 서 있는 물체 옆에서 속도 제한이 걸릴 뿐이라 비용이 작다. 되돌리려면 launch 에서 ~person_confirm_conf:=0.6 ~person_sustain_conf:=0.4.
 PERSON_CONFIRM_CONF = 0.45
 PERSON_SUSTAIN_CONF = 0.25
+# 2026-10-29: 터널 바리케이드(barricade 클래스). 사람처럼 새 ID 확정 기준이 0.6 이면 멀리서 늦게 올라오므로 낮춘다. 오검출 비용은 터널에서 잠깐 감속하는 정도.
+# 되돌리려면 launch 에서 ~barricade_confirm_conf:=0.6 ~barricade_sustain_conf:=0.4.
+BARRICADE_CLASS = 'barricade'
+BARRICADE_CONFIRM_CONF = 0.5
+BARRICADE_SUSTAIN_CONF = 0.3
 CONFIRMED_ID_TIMEOUT_SEC = 2.0  # 이 시간 이상 안 보이면 확정 상태 해제(재확정하려면 다시 0.6 필요)
 
 
@@ -45,6 +50,8 @@ class CameraDetectionNode:
         self.sustain_conf = rospy.get_param('~sustain_conf', SUSTAIN_CONF)
         self.person_confirm_conf = rospy.get_param('~person_confirm_conf', PERSON_CONFIRM_CONF)
         self.person_sustain_conf = rospy.get_param('~person_sustain_conf', PERSON_SUSTAIN_CONF)
+        self.barricade_confirm_conf = rospy.get_param('~barricade_confirm_conf', BARRICADE_CONFIRM_CONF)
+        self.barricade_sustain_conf = rospy.get_param('~barricade_sustain_conf', BARRICADE_SUSTAIN_CONF)
         self.img_size = rospy.get_param('~img_size', DEFAULT_IMG_SIZE)
 
         self._confirmed_ids = {}  # track_id -> 마지막으로 발행 기준을 넘긴 시각(sec)
@@ -88,11 +95,16 @@ class CameraDetectionNode:
             # ID별로 이미 확정된 적 있으면 낮은 유지 기준(SUSTAIN_CONF), 처음이면 높은
             # 확정 기준(CONFIRM_CONF) 적용 - 확신도가 경계선에서 흔들려도 한 번 확정되면
             # 계속 발행되게 해서 박스/트래킹이 깜빡이는 걸 막음.
-            is_person = self.model.names[int(box.cls[0])] == 'person'
-            if track_id in self._confirmed_ids:
-                required_conf = self.person_sustain_conf if is_person else self.sustain_conf
+            cls_name = self.model.names[int(box.cls[0])]
+            is_person = cls_name == 'person'
+            is_barricade = cls_name == BARRICADE_CLASS
+            if is_person:
+                confirm, sustain = self.person_confirm_conf, self.person_sustain_conf
+            elif is_barricade:
+                confirm, sustain = self.barricade_confirm_conf, self.barricade_sustain_conf
             else:
-                required_conf = self.person_confirm_conf if is_person else self.confirm_conf
+                confirm, sustain = self.confirm_conf, self.sustain_conf
+            required_conf = sustain if track_id in self._confirmed_ids else confirm
             if confidence < required_conf:
                 continue
             if track_id >= 0:
