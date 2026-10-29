@@ -55,6 +55,9 @@ public:
     pnh.param("distance_threshold", params_.distance_threshold, params_.distance_threshold);
     pnh.param("lookahead", params_.lookahead, params_.lookahead);
     pnh.param("lat_accel_limit", params_.lat_accel_limit, params_.lat_accel_limit);
+    pnh.param("lat_accel_open", params_.lat_accel_open, params_.lat_accel_open);
+    pnh.param("curve_r_tight", params_.curve_r_tight, params_.curve_r_tight);
+    pnh.param("curve_r_open", params_.curve_r_open, params_.curve_r_open);
     pnh.param("curve_limit_in_free_zone", curve_limit_in_free_zone_, false);
     pnh.param("brake_accel", params_.brake_accel, params_.brake_accel);
     pnh.param("curve_baseline", params_.curve_baseline, params_.curve_baseline);

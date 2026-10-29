@@ -81,6 +81,11 @@ TUNNEL_MIN_CLUSTER_HEIGHT_M = 0.2
 # ---- DBSCAN 클러스터링 ----
 DBSCAN_EPS_M = 0.8
 DBSCAN_MIN_SAMPLES = 5
+# 2026-10-28: DBSCAN 은 xy 만 쓰는데 벽/기둥은 같은 xy 에 점이 위아래로 쌓여 있다. 처리 시간이 프레임 간격(119 ms)을 넘어 프레임의 약 20% 가
+# 건너뛰어졌다(터널에서 DBSCAN 입력 ~1만 점, 68 ms). xy 격자(이 값 m)로 묶은 셀 중심에 "셀 안 원래 점 수" 를 가중치로 DBSCAN 을 돌린다
+# (min_samples 는 점 수 기준 그대로). 클러스터 번호는 원래 점에 되돌려 주므로 박스/점 수/점 목록은 예전과 같다. 같은 bag 51프레임에서
+# 68 -> 19 ms, 분할 일치도(ARI) 0.996. 0 이면 예전 방식(점 전체).
+DBSCAN_VOXEL_M = 0.1
 
 # ---- 클러스터 후처리 필터 ----
 # 도로 경계 턱(연석)처럼 낮고 얇은 클러스터를 걸러내기 위한 최소 높이.
@@ -142,6 +147,7 @@ class LidarNode:
             rospy.get_param('~ground_margin_angle_deg', GROUND_MARGIN_ANGLE_DEG))
         self.dbscan_eps = rospy.get_param('~dbscan_eps', DBSCAN_EPS_M)
         self.dbscan_min_samples = rospy.get_param('~dbscan_min_samples', DBSCAN_MIN_SAMPLES)
+        self.dbscan_voxel = rospy.get_param('~dbscan_voxel_m', DBSCAN_VOXEL_M)
         self.min_cluster_height = rospy.get_param('~min_cluster_height', MIN_CLUSTER_HEIGHT_M)
         self.min_elevation_above_ground = rospy.get_param(
             '~min_elevation_above_ground', MIN_ELEVATION_ABOVE_GROUND_M)
@@ -167,6 +173,18 @@ class LidarNode:
                           np.degrees(self.tunnel_ground_margin_angle_rad if msg.data else self.ground_margin_angle_rad),
                           self.tunnel_min_cluster_height if msg.data else self.min_cluster_height)
         self.in_tunnel = msg.data
+
+    def _cluster_labels(self, xy):
+        """xy 점들의 DBSCAN 라벨(점마다). dbscan_voxel_m > 0 이면 같은 격자 셀의 점을 하나로 묶고 점 수를 가중치로 쓴다."""
+        v = self.dbscan_voxel
+        if v <= 0.0:
+            return DBSCAN(eps=self.dbscan_eps, min_samples=self.dbscan_min_samples).fit_predict(xy)
+        cells = np.floor(xy / v).astype(np.int64)
+        uniq, inv, cnt = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+        centers = (uniq.astype(np.float64) + 0.5) * v
+        cell_labels = DBSCAN(eps=self.dbscan_eps, min_samples=self.dbscan_min_samples).fit_predict(
+            centers, sample_weight=cnt.astype(np.float64))
+        return cell_labels[inv.reshape(-1)]
 
     def _on_imu(self, imu_msg):
         q = imu_msg.orientation
@@ -213,8 +231,7 @@ class LidarNode:
             self._publish_clusters(cloud_msg.header, [])
             return
 
-        labels = DBSCAN(eps=self.dbscan_eps, min_samples=self.dbscan_min_samples).fit_predict(
-            obstacle_points[:, :2])
+        labels = self._cluster_labels(obstacle_points[:, :2])
 
         clusters = []
         kept_points = []

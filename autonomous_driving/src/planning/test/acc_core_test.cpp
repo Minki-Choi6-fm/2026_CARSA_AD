@@ -197,6 +197,42 @@ TEST(CurvatureSpeedLimit, OnCurveUsesLateralAccel) {
   EXPECT_NEAR(curvatureSpeedLimit(path, p), expected, 0.3);
 }
 
+// 반경이 클수록 횡가속 한도가 올라간다: 급커브는 lat_accel_limit, 완만한 커브는 lat_accel_open, 그 사이는 보간
+TEST(CurvatureSpeedLimit, BudgetGrowsWithRadius) {
+  AccParams p = defaultParams();
+  p.lat_accel_limit = 4.0;
+  p.lat_accel_open = 6.0;
+  p.curve_r_tight = 20.0;
+  p.curve_r_open = 45.0;
+  EXPECT_NEAR(latAccelBudget(14.0, p), 4.0, 1e-9);     // 급커브: 그대로
+  EXPECT_NEAR(latAccelBudget(20.0, p), 4.0, 1e-9);
+  EXPECT_NEAR(latAccelBudget(32.5, p), 5.0, 1e-9);     // 중간: 보간
+  EXPECT_NEAR(latAccelBudget(45.0, p), 6.0, 1e-9);
+  EXPECT_NEAR(latAccelBudget(200.0, p), 6.0, 1e-9);    // 완만: open
+}
+
+// lat_accel_open 을 안 주면(0) 예전처럼 한도 하나만 쓴다
+TEST(CurvatureSpeedLimit, OpenBudgetDisabledKeepsSingleLimit) {
+  AccParams p = defaultParams();
+  p.lat_accel_open = 0.0;
+  EXPECT_NEAR(latAccelBudget(14.0, p), p.lat_accel_limit, 1e-9);
+  EXPECT_NEAR(latAccelBudget(90.0, p), p.lat_accel_limit, 1e-9);
+}
+
+// 같은 경로라도 급커브(R=14)의 속도는 그대로, 완만한 커브(R=48)는 빨라진다
+TEST(CurvatureSpeedLimit, TightCurveUnchangedGentleCurveFaster) {
+  AccParams p = defaultParams();
+  p.curve_baseline = 5.0;
+  p.lat_accel_limit = 4.0;
+  p.max_speed = 40.0;
+  AccParams q = p;
+  q.lat_accel_open = 6.0;
+  std::vector<Vec2> tight = circlePath(14.0, M_PI / 2.0);
+  std::vector<Vec2> gentle = circlePath(48.0, M_PI / 3.0);
+  EXPECT_NEAR(curvatureSpeedLimit(tight, q), curvatureSpeedLimit(tight, p), 0.2);
+  EXPECT_GT(curvatureSpeedLimit(gentle, q), curvatureSpeedLimit(gentle, p) + 1.5);
+}
+
 // 곡선이 멀수록 지금 허용속도는 높다 (미리 감속하되 필요 이상으로 느려지지 않음)
 TEST(CurvatureSpeedLimit, AnticipatesDistantCurve) {
   AccParams p = defaultParams();

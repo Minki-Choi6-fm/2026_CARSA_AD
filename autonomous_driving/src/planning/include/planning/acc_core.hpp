@@ -49,7 +49,13 @@ struct AccParams {
   double max_speed          = 16.67;  // [m/s] 하드캡 (=60kph)
 
   // --- 곡률 기반 속도 제한 ---
-  double lat_accel_limit    = 2.94;   // [m/s^2] 횡가속도 한계 (0.3G)
+  double lat_accel_limit    = 2.94;   // [m/s^2] 횡가속도 한계 (0.3G). 급커브(R <= curve_r_tight)에서 쓰는 값
+  // 반경이 클수록 한도를 올린다 (2026-10-28). 급커브는 조향을 크게 꺾어 타이어가 미끄러지기 쉬워서 실측에서 한도가 곧 실제 한계였고
+  // (시작 구간 R=14 m: 한도 4.0 에서 실제 횡가속 약 4.0, 5.0 으로 올리면 이탈), 완만한 커브는 같은 한도에서도 여유가 있었다
+  // (터널 앞 R=48 m: 실제 3.1, 6.0 으로도 통과). lat_accel_open 이 lat_accel_limit 이하면 예전처럼 한도 하나만 쓴다.
+  double lat_accel_open     = 0.0;    // [m/s^2] 완만한 커브(R >= curve_r_open)에서 쓰는 값. 0 이하면 사용 안 함
+  double curve_r_tight      = 20.0;   // [m] 이 반경 이하는 lat_accel_limit
+  double curve_r_open       = 60.0;   // [m] 이 반경 이상은 lat_accel_open, 그 사이는 직선으로 보간 (45 m 였을 때 터널 후 R41 우회전에서 속도가 8~10 km/h 올라 바깥으로 1.9 m 밀렸다)
   double brake_accel        = 2.0;    // [m/s^2] 곡선 진입 전 감속에 쓸 감속도
   double curve_baseline     = 10.0;   // [m] 곡률 계산용 앞뒤 기준거리
   double curve_min_speed    = 2.0;    // [m/s] 곡률 제한의 하한 (헤어핀에서 0 방지)
@@ -225,6 +231,14 @@ inline double circumRadius(const Vec2& a, const Vec2& b, const Vec2& c) {
 // 곡률 baseline 을 길게(기본 10m) 잡는 이유: 기록 경로에는 지터가 있어서 3m 정도로
 // 재면 실제로는 없는 급커브가 잡힌다(우리 경로에서 R=4.2m 로 나왔는데, 차량 최소
 // 회전반경 5.87m 보다 작아 물리적으로 불가능한 값이었다. 10m 로 재면 5.93m).
+// 반경 R 에서 쓰는 횡가속 한도. R 이 작을수록 보수적으로(lat_accel_limit), 클수록 lat_accel_open 쪽으로 보간한다.
+inline double latAccelBudget(double radius, const AccParams& p) {
+  if (p.lat_accel_open <= p.lat_accel_limit || p.curve_r_open <= p.curve_r_tight) return p.lat_accel_limit;
+  double t = (radius - p.curve_r_tight) / (p.curve_r_open - p.curve_r_tight);
+  t = std::max(0.0, std::min(1.0, t));
+  return p.lat_accel_limit + t * (p.lat_accel_open - p.lat_accel_limit);
+}
+
 inline double curvatureSpeedLimit(const std::vector<Vec2>& path, const AccParams& p) {
   if (path.size() < 3) return p.max_speed;
 
@@ -240,7 +254,8 @@ inline double curvatureSpeedLimit(const std::vector<Vec2>& path, const AccParams
     while (b + 1 < path.size() && cum[b] - cum[i] < p.curve_baseline) ++b;
     if (a == i || b == i) continue;              // 경로 양끝은 baseline 확보 불가
 
-    double v_curve = std::sqrt(p.lat_accel_limit * circumRadius(path[a], path[i], path[b]));
+    const double radius = circumRadius(path[a], path[i], path[b]);
+    double v_curve = std::sqrt(latAccelBudget(radius, p) * radius);
     if (v_curve < p.curve_min_speed) v_curve = p.curve_min_speed;
 
     double d = cum[i];                            // 경로 시작(=ego)에서 그 지점까지

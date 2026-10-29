@@ -112,9 +112,9 @@ class GlobalTransformNode:
         return out
 
     def _on_objects(self, msg):
-        if not msg.objects:
-            return
-
+        # 객체가 0개여도 빈 배열을 그대로 내보낸다 (2026-10-28). 예전에는 여기서 return 해서 "주변에 아무것도 없음"이
+        # 토픽 침묵으로 보였고, 그러면 pedestrian_limit 이 입력 끊김(1초)으로 보고 발행을 멈춰서 behavior_fsm 의
+        # 보수 대체값(27.5km/h)이 걸렸다(톨게이트~터널 구간 실측). 빈 목록은 "사람 없음"이라는 정상 정보다.
         if self.pose_source == 'odom':
             out = self._transform_with_odom(msg)
             if out is not None:

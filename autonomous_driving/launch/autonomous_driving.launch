@@ -32,7 +32,7 @@
        고속도로(MGeo A2256W000411 시작 ~ A2256W000153 끝)는 제한 없음. 최고속도는 여기서 조절. -->
   <arg name="top_speed_kph"       default="100.0"/>
   <arg name="default_limit_kph"   default="59.0"/>  <!-- 고속도로 밖 일반 제한(규정 60). 오버슈트(60.1~60.2)로 패널티 나면 55 로 -->
-  <arg name="tunnel_limit_kph"    default="45.0"/>  <!-- 터널(GPS 음영) 안 속도 제한. 0 이면 default_limit_kph 와 같다. 일반 제한보다 높게 줘도 일반 제한이 상한 (2026-10-27) -->
+  <arg name="tunnel_limit_kph"    default="0.0"/>  <!-- 터널(GPS 음영) 안 속도 제한. 0 이면 default_limit_kph 와 같다. 일반 제한보다 높게 줘도 일반 제한이 상한 (2026-10-27) -->
   <arg name="max_speed_kph"       default="$(arg top_speed_kph)"/>
   <arg name="reference_speed_kph" default="$(arg top_speed_kph)"/>
   <arg name="control_log"         default="$(env HOME)/catkin_ws/logs/vehicle_control.csv"/>
@@ -44,6 +44,7 @@
   <arg name="lookahead"         default="60.0"/>
   <arg name="accel_rate_limit"  default="5.0"/>  <!-- 목표속도 상승률 [m/s^2]. 예전 1.0 은 0->100km/h 에 28초. 3.0 -> 5.0 (2026-10-25): 고속도로 진입 가속(59->96km/h)에서 3.0 이 실제로 걸려 있었다(speed_limits.csv, active=acc+ramp). 목표가 실제 속도를 2m/s 이상 앞서지는 못하므로(rate_limit_windup) 실제 가속은 차량 성능이 정한다 -->
   <arg name="use_curvature_profile" default="false"/>  <!-- vehicle_control 의 원래경로 정지 곡률 프로파일. 랩타임 우선이라 끔(FSM 끊기면 폴백) -->
+  <arg name="lat_accel_open"    default="5.0"/>  <!-- 완만한 커브(R>=60m)의 횡가속 한도. 급커브(R<=20m)는 lat_accel_limit, 그 사이는 보간. 0 이면 한도 하나만 -->
   <arg name="lat_accel_limit"   default="4.0"/>  <!-- acc_planner 곡률 제한 횡가속 [m/s^2] (예전 2.94). 고속도로 안은 곡률 제한 없음 -->
   <arg name="profile_max_accel" default="3.0"/>  <!-- vehicle_control 경로 속도프로파일 전방 가속 한계 [m/s^2] (예전 1.5) -->
   <arg name="traffic_light"     default="true"/>  <!-- 신호등 체인. 기본 true (2026-10-03) -->
@@ -273,6 +274,7 @@
     <param name="cruise_speed_kmh" value="$(arg cruise_speed_kmh)"/>
     <param name="lookahead"        value="$(arg lookahead)"/>
     <param name="lat_accel_limit" value="$(arg lat_accel_limit)"/>
+    <param name="lat_accel_open"  value="$(arg lat_accel_open)"/>
     <param name="max_speed_kmh"    value="$(arg top_speed_kph)"/>
   </node>
 

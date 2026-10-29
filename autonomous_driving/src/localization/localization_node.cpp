@@ -605,6 +605,12 @@ public:
         pnh.param("far_open", far_open_, 27.0);        // m, 라이다 시야(30m) 근처 - 이만큼 보이면 "벽이 계속된다"
         pnh.param("anchor_tau", anchor_tau_, 0.3);     // s
         pnh.param("use_anchor", use_anchor_, true);
+        pnh.param("anchor_max_correction_rate", anchor_max_correction_rate_, 2.0);
+        pnh.param("far_jump_tolerance", far_jump_tolerance_, 6.0);
+        pnh.param("far_confirm_samples", far_confirm_samples_, 3);
+        anchor_max_correction_rate_ = std::max(0.0, anchor_max_correction_rate_);
+        far_jump_tolerance_ = std::max(0.0, far_jump_tolerance_);
+        far_confirm_samples_ = std::max(1, far_confirm_samples_);
         pnh.param("anchor_r_lo", anchor_r_lo_, 0.6);       // 진짜 진행 / 추측항법 진행 의 하한(시뮬 배속 r 의 하한)
         pnh.param("anchor_r_hi", anchor_r_hi_, 1.1);       // 상한
         pnh.param("anchor_slack", anchor_slack_, 5.0);     // m
@@ -643,6 +649,7 @@ private:
     }
 
     void shadowCallback(const std_msgs::Bool::ConstPtr& msg) {
+        if (msg->data && !in_shadow_) resetFarGate();
         in_shadow_ = msg->data;
     }
 
@@ -659,6 +666,58 @@ private:
         r_hat_ += 0.2 * (r_raw - r_hat_);     // 완만하게 따라간다
     }
 
+    // Gate each distinct observation once; rejected range never reaches the anchor.
+    // The range prediction is approximate: forward speed * observation-time delta.
+    bool acceptWallFar(double far, double stamp) {
+        if (!std::isfinite(stamp) || stamp <= far_seen_stamp_) return false;
+        far_seen_stamp_ = stamp;
+        if (!std::isfinite(far) || far < 0.0) {
+            far_pending_n_ = 0;
+            far_near_n_ = 0;
+            return false;
+        }
+        // Once the exit is confirmed, a single distant wall must not re-enable the cap.
+        if (exit_approach_ && far >= far_open_) {
+            far_pending_n_ = 0;
+            return false;
+        }
+        bool plausible = !far_has_reference_;
+        if (far_has_reference_) {
+            const double dt = stamp - far_reference_stamp_;
+            const double expected = std::max(0.0, far_reference_ - anchor_forward_speed_ * dt);
+            // Two long ranges are sensor-range-limited, not measurements of the portal.
+            plausible = (far_reference_ >= far_open_ && far >= far_open_) ||
+                        std::fabs(far - expected) <= far_jump_tolerance_;
+        }
+        if (!plausible) {
+            const double dt = stamp - far_pending_stamp_;
+            const double expected = std::max(0.0, far_pending_ - anchor_forward_speed_ * dt);
+            const bool coherent = far_pending_n_ > 0 && dt > 0.0 && dt <= 1.0 &&
+                                  std::fabs(far - expected) <= far_jump_tolerance_;
+            far_pending_n_ = coherent ? far_pending_n_ + 1 : 1;
+            far_pending_ = far;
+            far_pending_stamp_ = stamp;
+            far_near_n_ = 0;
+            if (far_pending_n_ < far_confirm_samples_) return false;
+        }
+        far_pending_n_ = 0;
+        far_reference_ = far;
+        far_reference_stamp_ = stamp;
+        far_has_reference_ = true;
+        far_near_n_ = far < far_open_ - 2.0 ? far_near_n_ + 1 : 0;
+        if (far_near_n_ >= far_confirm_samples_) exit_approach_ = true;
+        return true;
+    }
+
+    void resetFarGate() {
+        far_has_reference_ = false;
+        exit_approach_ = false;
+        far_seen_stamp_ = far_reference_stamp_ = far_pending_stamp_ = 0.0;
+        far_reference_ = far_pending_ = 0.0;
+        far_pending_n_ = far_near_n_ = 0;
+        wall_far_ = std::nan("");
+    }
+
     // /tunnel/wall_obs = [stamp, valid, e_c, dpsi, width, sides] (perception/tunnel_wall_node.py)
     void wallCallback(const std_msgs::Float64MultiArray::ConstPtr& msg) {
         if (msg->data.size() < 6) return;
@@ -668,7 +727,13 @@ private:
         // data[6], data[7]: 지도 경로에서 얻은 터널 축 방향(map 프레임 rad)과 직선 끝 거리(진입점에서 m). 없으면 NaN.
         wall_axis_ = msg->data.size() >= 8 ? msg->data[6] : std::nan("");
         wall_straight_end_ = msg->data.size() >= 8 ? msg->data[7] : std::nan("");
-        wall_far_ = msg->data.size() >= 9 ? msg->data[8] : std::nan("");   // 벽이 앞쪽으로 이어지는 거리[m]
+        const double raw_far = msg->data.size() >= 9 ? msg->data[8] : std::nan("");
+        const bool range_ok = wall_valid_ && acceptWallFar(raw_far, msg->data[0]);
+        wall_far_ = range_ok ? raw_far : std::nan("");
+        if (wall_valid_ && !range_ok && in_shadow_) {
+            ROS_WARN_THROTTLE(0.5, "[tunnel_anchor] range rejected: far=%.2f, approach=%d",
+                              raw_far, static_cast<int>(exit_approach_));
+        }
         wall_stamp_ = msg->data[0];         // 점군 시각(알고리즘 PC 시계) - 그 시각의 yaw 와 짝지으려고 저장
         wall_rx_time_ = ros::Time::now();   // 시계 차이를 피하려고 받은 시각으로 신선도를 본다
     }
@@ -743,10 +808,10 @@ private:
         last_gps_time_ = now;
 
         if (was_dead_reckoning_) {
-            // 음영구간을 막 빠져나온 순간 - 추측항법 마지막 추정치에서 이
-            // 새 GPS 위치로 부드럽게 섞어가기 시작.
-            blend_from_x_ = dr_x_;
-            blend_from_y_ = dr_y_;
+            // 복귀 순간의 위치 차이만 저장한다. GPS의 이후 이동은 그대로 반영하고
+            // 이 차이만 서서히 줄여, 고정된 과거 위치와 섞을 때 생기는 이동 지연을 피한다.
+            blend_offset_x_ = dr_x_ - new_x;
+            blend_offset_y_ = dr_y_ - new_y;
             blend_start_time_ = ros::Time::now();
             in_blend_ = true;
             was_dead_reckoning_ = false;
@@ -779,6 +844,7 @@ private:
         const double vx = shadow_speed_scale_ * rate_scale * std::clamp(msg->twist.twist.linear.x,
                                       -gps_outlier_speed_thresh_, gps_outlier_speed_thresh_);
         const double vy = shadow_vy_scale_ * std::clamp(msg->twist.twist.linear.y, -10.0, 10.0);
+        anchor_forward_speed_ = std::max(0.0, vx);
 
         if (!has_fix_) {
             // 시작하자마자 터널 안이라 GPS를 한 번도 못 믿어본 경우 - 추측항법을
@@ -896,25 +962,30 @@ private:
                     along_track_ += v_along * dt;
                     cross_track_ += v_cross * dt;
 
-                    // 출구 앵커: 벽이 앞쪽으로 far 까지 이어지면 출구는 최소 far 앞이다.
-                    if (use_anchor_ && axis_ready_ && far_valid) {
+                    // Bound correction rate; never undo more than this tick's forward travel.
+                    if (use_anchor_ && axis_ready_ && far_valid && portal_known) {
+                        double target_along = along_track_;
+                        bool apply_anchor = false;
                         if (wall_far_ >= far_open_) {
-                            along_track_ = std::min(along_track_, portal_along - far_open_);   // 상한
-                        } else {
-                            // 벽 끝이 짧아졌다고 항상 출구 근처는 아니다: 급회피로 차 방향이 크게 틀어지거나 큰 차량이 시야를 가리면 벽 끝(far)이
-                            // 짧아진다(tunnel_obstacle.bag: 트럭 회피 중 far=26.8m 에서 /odom 이 16.7m 순간이동 -> 신호등 정지 래치로 정차).
-                            // 출구 앵커가 가리키는 진행거리(implied)는 추측항법 진행거리와 물리적으로 가능한 범위 안에서만 받는다:
-                            // 진짜 진행 = r x (추측항법 진행), r 은 시뮬 배속(실측 0.65~1.05, 터널 안에서 속도계가 시뮬 시간 기준이라 추측항법이 앞선다).
-                            const double implied = portal_along - wall_far_;
-                            if (implied >= anchor_r_lo_ * along_track_ - anchor_slack_
-                                && implied <= anchor_r_hi_ * along_track_ + anchor_slack_) {
-                                const double k_a = 1.0 - std::exp(-dt / anchor_tau_);
-                                along_track_ += k_a * (implied - along_track_);  // 출구 위치에 맞춤
-                            } else {
-                                ROS_WARN_THROTTLE(1.0, "[localization/odom_blender] 출구 앵커 무시: 벽 끝 %.0fm 이 가리키는 진행 %.0fm 이 "
-                                                  "추측항법 진행 %.0fm 과 물리적으로 안 맞는다(가림/급회피 의심)",
-                                                  wall_far_, implied, along_track_);
+                            if (!exit_approach_) {
+                                target_along = std::min(along_track_, portal_along - far_open_);
+                                apply_anchor = true;
                             }
+                        } else {
+                            const double implied = portal_along - wall_far_;
+                            if (implied >= anchor_r_lo_ * along_track_ - anchor_slack_ &&
+                                implied <= anchor_r_hi_ * along_track_ + anchor_slack_) {
+                                target_along = implied;
+                                apply_anchor = true;
+                            }
+                        }
+                        if (apply_anchor) {
+                            const double k_a = 1.0 - std::exp(-dt / std::max(anchor_tau_, 1e-3));
+                            const double limit = anchor_max_correction_rate_ * dt;
+                            const double backward_limit = std::min(limit, std::max(0.0, v_along * dt));
+                            const double correction = std::clamp(k_a * (target_along - along_track_),
+                                                                 -backward_limit, limit);
+                            along_track_ += correction;
                         }
                     }
 
@@ -954,8 +1025,9 @@ private:
         } else if (in_blend_) {
             const double t = (now - blend_start_time_).toSec();
             const double alpha = std::clamp(t / blend_duration_, 0.0, 1.0);
-            out_x = blend_from_x_ + alpha * (last_gps_x_ - blend_from_x_);
-            out_y = blend_from_y_ + alpha * (last_gps_y_ - blend_from_y_);
+            // 현재 GPS 위치에 복귀 시 오차의 잔여분만 더한다.
+            out_x = last_gps_x_ + (1.0 - alpha) * blend_offset_x_;
+            out_y = last_gps_y_ + (1.0 - alpha) * blend_offset_y_;
             // 분산도 같이 수렴시킴 - 블렌드 중엔 아직 추측항법 불확실성이 안 가셨다고 봄.
             const double t_shadow_end = (blend_start_time_ - shadow_start_time_).toSec();
             const double grown_at_end = shadow_growth_var_per_s2_ * t_shadow_end * t_shadow_end;
@@ -1038,6 +1110,13 @@ private:
     double wall_far_ = std::nan("");
     double portal_after_straight_ = 20.0, far_open_ = 27.0, anchor_tau_ = 0.3;
     bool use_anchor_ = true;
+    double anchor_max_correction_rate_ = 2.0, far_jump_tolerance_ = 6.0;
+    int far_confirm_samples_ = 3;
+    double anchor_forward_speed_ = 0.0;
+    bool far_has_reference_ = false, exit_approach_ = false;
+    double far_seen_stamp_ = 0.0, far_reference_stamp_ = 0.0, far_reference_ = 0.0;
+    double far_pending_stamp_ = 0.0, far_pending_ = 0.0;
+    int far_pending_n_ = 0, far_near_n_ = 0;
     double anchor_r_lo_ = 0.6, anchor_r_hi_ = 1.1, anchor_slack_ = 5.0;
     bool use_rate_model_ = true;
     double rate_a_ = 0.401, rate_b_ = 0.01605, rate_min_ = 0.45;
@@ -1058,7 +1137,7 @@ private:
     double yaw_off_ = 0.0, yaw_off_out_ = 0.0;
 
     bool in_blend_ = false;
-    double blend_from_x_ = 0.0, blend_from_y_ = 0.0;
+    double blend_offset_x_ = 0.0, blend_offset_y_ = 0.0;
     ros::Time blend_start_time_;
 
     ros::Time last_ekf_time_;
