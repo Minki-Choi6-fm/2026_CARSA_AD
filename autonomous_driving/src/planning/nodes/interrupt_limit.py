@@ -74,6 +74,13 @@ class InterruptLimit(object):
         # 교차로/회전교차로(zone 밖)는 기존 회전율 모델 그대로.
         self.in_free_zone = False
         rospy.Subscriber('/zone/unlimited', Bool, self.free_zone_cb, queue_size=1)
+        # 터널(GPS 음영) 안의 차는 object_topic_adapter 가 정적 장애물로 내보내고 lattice/ACC 가 그것을 피해 간다(2026-10-29).
+        # 여기서 추적된 차로 또 판정하면 서 있는 차(속도 0)도 "N초 뒤 겹침 -> 0 km/h" 로 막아서, 회피 경로가 이미 옆으로 비켜 있는데도
+        # 옆에서 영원히 멈춘다(15:47 bag: 차 9 m 앞, 옆 2 m 에서 0 km/h 16초). 터널 안 차는 여기서 빼고 사람만 본다. False 면 예전 동작.
+        self.tunnel_ignore_cars = rospy.get_param('~tunnel_ignore_cars', True)
+        self.in_tunnel = False
+        rospy.Subscriber('/localization/gps_shadow', Bool,
+                         lambda m: setattr(self, 'in_tunnel', bool(m.data)), queue_size=1)
         self.pm = PedParams()                 # 보행자 모델 파라미터(lib/ped_model.py 에 출처 정리)
         self.pm.risk_speed = rospy.get_param('~ped_risk_speed', self.pm.risk_speed)
         self.pm.stop_margin = rospy.get_param('~ped_stop_margin', self.pm.stop_margin)
@@ -152,6 +159,8 @@ class InterruptLimit(object):
         if self._fresh(self.objs_stamp, now) and self.objs_msg is not None:
             for o in self.objs_msg.objects:
                 if o.type != TYPE_NPC:
+                    continue
+                if self.tunnel_ignore_cars and self.in_tunnel:
                     continue
                 tr, _ = self.tracks.get(o.unique_id, (Track(), t))
                 omega = tr.update(t, o.velocity.x, o.velocity.y, self.p, o.center.x, o.center.y,

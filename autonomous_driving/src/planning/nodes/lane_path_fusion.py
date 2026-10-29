@@ -138,6 +138,16 @@ class LanePathFusion(object):
         self._held_right = None
         self._held_stamp = None
 
+        # 터널(GPS 음영, mode=shadow)에서만 쓰는 안정화. 터널 밖 동작은 그대로다.
+        # 음영에서는 전역경로가 추측항법으로 1~2 m 어긋나 있는데 선 선택이 그 전역경로 기준 +-tol 창이라, 실제 차로 중앙이 창 경계에
+        # 걸리거나 회피로 차가 옆으로 벗어나면 틱마다 선택이 뒤집혀 경로 중앙이 1~2.5 m 점프한다 (2026-10-29 터널 bag 15~16초).
+        # 그래서 음영 중에는 직전에 낸 차선 중앙 경로를 선 선택 기준으로 삼아 같은 차로를 계속 따르고, 선이 안 보이는 틱에는
+        # 마지막 차선 경로(map 좌표)를 차 앞쪽만 잘라 쓴다. 터널의 차선 중앙점은 곧 경로 전체라서 간격도 0.5 m 로 촘촘히 한다.
+        self.shadow_ref_continuity = rospy.get_param('~shadow_ref_continuity', True)
+        self.shadow_ref_timeout = rospy.get_param('~shadow_ref_timeout', 1.0)
+        self.shadow_center_step_m = rospy.get_param('~shadow_center_step_m', 0.5)
+        self._prev_center = None          # (stamp, [(x, y)...] map) - 음영 중 마지막 차선 기반 경로
+
         self.pub = rospy.Publisher('/local_path_corrected', Path, queue_size=1)
         # RViz: 검출된 선 전부(보라) / 채택한 경계(청록, 가정한 선은 자홍) / 기준경로(흰색) / 상태 글자
         # (노랑/주황/초록/빨강/회색은 다른 표시(객체, lattice 후보)가 이미 써서 피했다)
@@ -292,32 +302,55 @@ class LanePathFusion(object):
 
         ref_points, lane = self._reference_path(local_points)
 
+        sel_ref = ref_points          # 선 선택에만 쓰는 기준. 폴백 경로(ref_points)는 그대로 둔다
+        if mode != 'shadow':
+            self._prev_center = None
+        elif (self.shadow_ref_continuity and self._prev_center is not None
+                and self._fresh(self._prev_center[0], self.shadow_ref_timeout, now)):
+            sel_ref = self._prev_center[1]
+
         left = right = None
         info = {}
         if self.use_all_lines:
             if self._fresh(self.lane_all_stamp, self.lane_timeout, now):
-                ref_bl = self._map_to_base_link(ref_points)
+                ref_bl = self._map_to_base_link(sel_ref)
                 self.sel.lane_width = self.width_est.value
                 left, right, info = pick_boundaries(self.all_lines, ref_bl, self.sel)
                 self.width_est.update(info.get('width'))
         elif self._fresh(self.lane_stamp, self.lane_timeout, now):
             left, right = self.left_line, self.right_line
 
-        if left is not None and right is not None:
-            self._held_left, self._held_right = left, right
-            self._held_stamp = now
-        elif self._fresh(self._held_stamp, self.lane_hold_duration, now):
-            left, right = self._held_left, self._held_right
+        lane_ok = left is not None and right is not None
+        if mode != 'shadow':
+            # 터널 밖: 예전 동작 (직전 선을 짧게 재사용)
+            if lane_ok:
+                self._held_left, self._held_right = left, right
+                self._held_stamp = now
+            elif self._fresh(self._held_stamp, self.lane_hold_duration, now):
+                left, right = self._held_left, self._held_right
 
-        # 차선을 못 쓰면 기준경로로 폴백한다 (고속도로 안이면 지금 차로의 측량 중앙선,
-        # 그 밖이면 전역경로 그대로).
-        result = build_corrected_path(
-            mode, ref_points, left, right, self.ego_x, self.ego_y, self.ego_yaw,
-            min_gap=self.min_gap, near_extrapolate_m=self.near_extrapolate_m,
-            blend_m=self.seam_blend_m)
+        held_used = False
+        result = None
+        if mode == 'shadow' and not lane_ok and self._prev_center is not None \
+                and self._fresh(self._prev_center[0], self.lane_hold_duration, now):
+            held = self._prev_center[1]
+            k = min(range(len(held)), key=lambda i: (held[i][0] - self.ego_x) ** 2 + (held[i][1] - self.ego_y) ** 2)
+            if len(held) - k >= 3:
+                result = held[k:]
+                held_used = True
+        if result is None:
+            # 차선을 못 쓰면 기준경로로 폴백한다 (고속도로 안이면 지금 차로의 측량 중앙선,
+            # 그 밖이면 전역경로 그대로).
+            result = build_corrected_path(
+                mode, ref_points, left, right, self.ego_x, self.ego_y, self.ego_yaw,
+                min_gap=self.min_gap, near_extrapolate_m=self.near_extrapolate_m,
+                blend_m=self.seam_blend_m,
+                step=self.shadow_center_step_m if mode == 'shadow' else 2.0)
+        if mode == 'shadow' and lane_ok and len(result) >= 3 and result != local_points:
+            self._prev_center = (now, result)
 
-        status = 'mode=%s lane=%s L=%s R=%s w=%.1f' % (
-            mode, lane, self._tag(left), self._tag(right), self.width_est.value)
+        status = 'mode=%s lane=%s L=%s R=%s w=%.1f%s' % (
+            mode, lane, self._tag(left), self._tag(right), self.width_est.value, ' HELD' if held_used else '')
         rospy.loginfo_throttle(2.0, '[lane_path_fusion] %s offsets=%s points=%d',
                                status, info.get('offsets'), len(result))
         self._publish_markers(ref_points, left, right, status)

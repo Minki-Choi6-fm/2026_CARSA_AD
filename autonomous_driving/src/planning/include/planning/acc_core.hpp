@@ -36,7 +36,7 @@ struct Lead {
 };
 
 struct AccParams {
-  double time_gap           = 1.0;    // [s]
+  double time_gap           = 0.7;    // [s]
   double default_space      = 5.0;    // [m] 최소 정지 간격
   double vehicle_length     = 4.635;  // [m] Ioniq5
   double distance_threshold = 2.5;    // [m] (미사용 - car_half_width 로 대체됨. 아래 참고)

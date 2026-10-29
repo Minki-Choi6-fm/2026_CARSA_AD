@@ -130,6 +130,26 @@ public:
     sub_shadow_ = nh.subscribe("/localization/gps_shadow", 1, &LatticePlanner::shadowCb, this);
     pnh.param("tunnel_avoid_cap", tunnel_avoid_cap_, true);
     pnh.param("tunnel_avoid_min_kph", tunnel_avoid_min_kph_, 25.0);
+    // 터널 감속 상한 해제 히스테리시스 (2026-10-29): 복귀 곡선을 새로 잡는 순간 요구 가속이 정확히 한계와 같아서 상한이 0.03~0.4초 풀렸다가 다시
+    // 걸리며, 풀릴 때마다 목표속도 램프가 처음부터 다시 시작해 속도가 25 km/h 근처에서 못 올랐다(170439 bag 11.7~18초 CAP/free 교대 10번).
+    // 상한이 걸린 뒤에는 조건이 풀려도 이 시간[s] 동안 마지막 상한을 그대로 낸다. 0 이면 끔. 터널(GPS 음영)에서만.
+    pnh.param("tunnel_cap_hold_s", tunnel_cap_hold_s_, 0.5);
+    // 회피 히스테리시스 (2026-10-29): 한 번 회피 대상이 된 물체는 추적/분류가 바뀌거나 한두 프레임 안 보여도(차 후면 조각이 0.3~0.6초씩
+    // 끊김, 간격 1.41~1.45 m 경계에서 깜빡임) 지나갈 때까지 회피 대상으로 유지하고, 옆으로 정한 쪽은 그 사이 중앙(막힌 직진)으로 되돌리지
+    // 않는다. 해제 조건: 물체 뒤끝을 max(avoid_pass_margin, 속도 x avoid_release_s) 만큼 지났거나 avoid_memory_max_s 동안 안 보였을 때.
+    // (15:55/16:07 bag: 차 조각이 사라질 때마다 경로가 중앙으로 돌아가 충돌). 터널에서만(기본).
+    pnh.param("avoid_hysteresis", avoid_memory_on_, true);
+    pnh.param("avoid_hysteresis_tunnel_only", avoid_memory_tunnel_only_, true);
+    pnh.param("avoid_pass_margin", avoid_pass_margin_, 5.0);
+    pnh.param("avoid_release_s", avoid_release_s_, 1.0);
+    pnh.param("avoid_memory_max_s", avoid_memory_max_s_, 8.0);
+    pnh.param("avoid_memory_match_r", avoid_memory_match_r_, 2.5);
+    // 앞쪽에서 사라진 물체의 빠른 해제 (2026-10-29): 위 8초는 차 옆을 지날 때 물체가 안 보이는 구간을 덮으려는 것인데, 아직 한참 앞(시야 안)에 있던
+    // 물체가 사라진 경우는 "없어진 것"이다(180504 bag: 경로 중앙의 키 큰 얇은 조각이 14.3~14.7초 0.6초만 보이고 사라졌는데, 기억이 8초 남아 출구까지
+    // 오프셋 3.45 m 로 벌어졌다). 물체가 자차 앞 avoid_unseen_ahead_m 보다 멀리 있는데 avoid_unseen_ahead_s 동안 안 보이면 바로 해제한다.
+    // 차 후면 조각은 앞쪽에서도 0.3~0.6초씩 끊기므로 1초는 넘겨야 한다. avoid_unseen_ahead_s 0 이면 끔.
+    pnh.param("avoid_unseen_ahead_s", avoid_unseen_ahead_s_, 1.0);
+    pnh.param("avoid_unseen_ahead_m", avoid_unseen_ahead_m_, 8.0);
     // 터널 안에서 서 있는 차는 정적 장애물처럼 피한다 (2026-10-27). 평소 차량은 '추종' 대상이라 서 있는 차 뒤에서 그대로 멈춰 섰다.
     pnh.param("tunnel_avoid_stopped", tunnel_avoid_stopped_, true);
     pnh.param("tunnel_stopped_speed_kph", tunnel_stopped_kph_, 5.0);   // 이 속도 미만이면 서 있다고 본다
@@ -310,6 +330,7 @@ private:
   // **여유 초과 총 거리**로 정해야 한다. 우선 회피와 같은 0.3G 로 두고
   // 실측(lap CSV 의 0.809m 초과 거리)으로 조정한다.
   const double RETURN_ACCEL_LIMIT = 2.94;
+  const double RETURN_CAP_MIN_OFFSET = 0.5;   // 경로에서 이보다 가까우면(차선 여유 약 0.8 m 안) 복귀 감속 상한을 걸지 않는다 [m]
 
   ros::Subscriber sub_path_, sub_ego_, sub_obj_;
   ros::Publisher pub_path_, pub_cand_, pub_avoid_;
@@ -335,7 +356,16 @@ private:
   bool tunnel_avoid_stopped_ = true;  // 터널 안 정지 차량을 회피 대상으로 취급할지
   double tunnel_stopped_kph_ = 5.0, tunnel_stopped_hold_s_ = 1.0;
   mutable std::unordered_map<int, double> stopped_since_;   // id -> 서 있기 시작한 시각(터널 안 정지 차량 판정용)
-  double tunnel_avoid_min_kph_ = 25.0;  // 이 상한이 속도를 이보다 더 낮추지는 않는다
+  double tunnel_avoid_min_kph_ = 25.0;
+  double tunnel_cap_hold_s_ = 0.5;
+  double tunnel_cap_last_ = behavior::kNoLimit;   // 마지막으로 낸 터널 감속 상한 [m/s]
+  double tunnel_cap_time_ = -1.0;                 // 그 시각 [s]. -1 이면 없음
+  struct AvoidMem { planning::PlanningObject obj; double last_seen; };
+  std::vector<AvoidMem> avoid_mem_;
+  bool avoid_memory_on_ = true, avoid_memory_tunnel_only_ = true;
+  double avoid_pass_margin_ = 5.0, avoid_release_s_ = 1.0, avoid_memory_max_s_ = 8.0, avoid_memory_match_r_ = 2.5;
+  double avoid_unseen_ahead_s_ = 1.0, avoid_unseen_ahead_m_ = 8.0;
+  int commit_idx_ = -1;    // 회피 기동으로 정한 후보(1~5). 장애물을 지날 때까지 중앙(0)으로 번복하지 않는다  // 이 상한이 속도를 이보다 더 낮추지는 않는다
   bool cand_shown_ = false;   // RViz 에 후보 마커가 떠 있는 상태인가
   // 후보별 요구 횡가속도 [m/s^2]. generateCandidates 가 채우고 run 이 고른 것만 본다.
   std::vector<double> cand_accel_;
@@ -461,6 +491,84 @@ private:
   //   그래서 보행자는 회피를 촉발하지 않는다(blockedSpan 에서 제외).
   //   다만 다른 이유로 이미 회피 중이라면 보행자를 뚫고 가는 후보를 고르면
   //   안 되므로, 후보 충돌 검사에는 포함한다.
+  // 이번 틱의 회피 대상(trig)을 기억에 넣고, 이미 지나간 것/너무 오래 안 보인 것은 지운다. cum 은 local_path_ 누적거리.
+  // "지났다" = 물체 뒤끝을 max(avoid_pass_margin, 속도 x avoid_release_s) 만큼 지난 것(해제 히스테리시스: 속도가 빠를수록 더 멀리).
+  void updateAvoidMemory(const std::vector<planning::PlanningObject>& trig, const std::vector<double>& cum)
+  {
+    const double now = ros::Time::now().toSec();
+    const double v_now = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+    const double pass_margin = std::max(avoid_pass_margin_, v_now * avoid_release_s_);
+    // 이미 기억한 물체만 갱신한다. 새 물체는 여기서 기억에 넣지 않는다(admitAvoidMemory): 회피를 일으킨 바로 그 물체만 기억해야, 회피 중에
+    // 벽 쪽 작은 조각이 새로 트리거돼도 회피가 연장되지 않는다(15:49 bag: 차를 지난 뒤에도 벽 조각마다 회피가 5번 다시 걸려 8초 동안 복귀 못 함).
+    for (const auto& o : trig) {
+      for (auto& m : avoid_mem_) {
+        if (std::hypot(m.obj.x - o.x, m.obj.y - o.y) <= avoid_memory_match_r_) {
+          m.last_seen = now;
+          if (o.length * o.width >= m.obj.length * m.obj.width) m.obj = o;   // 더 큰 박스를 기억(부분만 보일 때 작아지는 것 방지)
+          else { m.obj.x = o.x; m.obj.y = o.y; }
+          break;
+        }
+      }
+    }
+    for (auto it = avoid_mem_.begin(); it != avoid_mem_.end();) {
+      double s_n = 0.0, d_n = 0.0;
+      const bool ok = lateralAndS(it->obj.x, it->obj.y, cum, &s_n, &d_n);
+      const double half_len = 0.5 * std::max(it->obj.length, it->obj.width);
+      const bool passed = ok && s_n < -(half_len + pass_margin);
+      bool stale = (now - it->last_seen) > avoid_memory_max_s_;
+      // 아직 앞쪽(시야 안)에 있는 물체가 잠깐 이상 안 보이면 사라진 것으로 보고 해제 (옆/뒤로 지나간 물체는 위 통과 규칙대로)
+      if (!stale && ok && avoid_unseen_ahead_s_ > 0.0 && s_n > half_len + avoid_unseen_ahead_m_
+          && (now - it->last_seen) > avoid_unseen_ahead_s_) {
+        ROS_INFO("[lattice] avoid memory released: object %.0f m ahead not seen for %.1f s (%.1fx%.1f m)",
+                 s_n, now - it->last_seen, it->obj.length, it->obj.width);
+        stale = true;
+      }
+      it = (passed || stale) ? avoid_mem_.erase(it) : it + 1;
+    }
+  }
+
+  // 중앙 후보(cand0)를 처음 막는 물체의 번호. 없으면 -1.
+  int firstBlockingIndex(const nav_msgs::Path& cand0, const std::vector<planning::PlanningObject>& obs, double v_ego) const
+  {
+    const double thr = CAR_HALF_WIDTH + SAFE_MARGIN;
+    double s_k = 0.0;
+    for (std::size_t k = 0; k < cand0.poses.size(); ++k) {
+      const auto& p = cand0.poses[k].pose.position;
+      if (k > 0) {
+        const auto& q = cand0.poses[k - 1].pose.position;
+        s_k += std::hypot(p.x - q.x, p.y - q.y);
+      }
+      const double t_k = arrivalTime(s_k, v_ego);
+      for (std::size_t j = 0; j < obs.size(); ++j) {
+        planning::PlanningObject oc = obs[j];
+        if (oc.semantic_type == planning::SemanticType::Vehicle && std::hypot(oc.vx, oc.vy) >= MOVING_NPC_MIN_SPEED) {
+          oc.x += oc.vx * t_k;
+          oc.y += oc.vy * t_k;
+        }
+        if (boxClearance(p.x, p.y, oc) < thr) return static_cast<int>(j);
+      }
+    }
+    return -1;
+  }
+
+  // 기억한 물체를 목록에 합친다: 현재 목록에 같은 자리 물체가 있으면 더 큰 기억 박스로 바꾸고, 없으면(추적 소실) 기억을 그대로 넣는다.
+  void applyAvoidMemory(std::vector<planning::PlanningObject>& v) const
+  {
+    for (const auto& m : avoid_mem_) {
+      bool matched = false;
+      for (auto& o : v) {
+        if (std::hypot(m.obj.x - o.x, m.obj.y - o.y) <= avoid_memory_match_r_) {
+          if (o.length * o.width < m.obj.length * m.obj.width) {
+            o.x = m.obj.x; o.y = m.obj.y; o.length = m.obj.length; o.width = m.obj.width; o.yaw = m.obj.yaw;
+          }
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) v.push_back(m.obj);
+    }
+  }
+
   // /Object_topic 전체를 PlanningObject 형식으로 변환한다 (민준 브랜치 Decision Layer).
   //   with_pedestrian=false : Vehicle + StaticObstacle + StaticStructure
   //   with_pedestrian=true  : 위 + Pedestrian
@@ -1046,6 +1154,17 @@ private:
     return (vmax - v0) / PREDICT_ACCEL + (s - d_acc) / vmax;
   }
 
+  // 터널 감속 상한(회피 상한 / 복귀 상한)에 해제 히스테리시스를 건다. cap 이 걸려 있으면 그 값을 기억하고, 풀린 틱이 와도
+  // tunnel_cap_hold_s_ 안이면 기억한 값을 그대로 낸다. 터널 밖이면 기억을 지우고 입력을 그대로 돌려준다.
+  double holdTunnelCap(double cap)
+  {
+    if (tunnel_cap_hold_s_ <= 0.0 || !in_shadow_) { tunnel_cap_time_ = -1.0; tunnel_cap_last_ = behavior::kNoLimit; return cap; }
+    const double now = ros::Time::now().toSec();
+    if (cap < behavior::kNoLimit * 0.5) { tunnel_cap_last_ = cap; tunnel_cap_time_ = now; return cap; }
+    if (tunnel_cap_time_ >= 0.0 && now - tunnel_cap_time_ <= tunnel_cap_hold_s_) return tunnel_cap_last_;
+    return cap;
+  }
+
   int selectLane(const std::vector<nav_msgs::Path>& cands,
                  const std::vector<planning::PlanningObject>& obs, std::vector<bool>& blocked)
   {
@@ -1275,7 +1394,24 @@ private:
 
     // 요구 횡가속도(최대 곡률 6|D|/xf^2). 예산을 넘으면 차가 못 따라가 오버슈트가
     // 남는다. 조용히 넘어가지 않도록 경고한다 - 회피 쪽 cand_accel_ 과 같은 취지다.
-    const double need = 6.0 * std::fabs(D) / (xf * xf) * v_mps * v_mps;
+    //
+    // 감속 상한용 요구 횡가속은 (1) 접선 프레임 D 가 아니라 차가 경로에서 실제로 벗어난 거리(선분까지 수직 거리)로 세고, (2) 그 거리가
+    // RETURN_CAP_MIN_OFFSET 미만이면 0 으로 둔다(2026-10-29). D 에는 경로 곡률분이 섞여 오프셋 0.25 m 에도 12~19 m/s^2 가 나왔고, 복귀 목표를
+    // 새로 잡을 때마다(오프셋 0.3~0.6 m 인데도 1초마다 반복) 요구 가속이 폭주해 터널 복귀 상한이 25 km/h 바닥에 붙었다(170439 bag 12~18초).
+    // 이 값은 터널 복귀 상한(in_shadow_)과 경고 로그에만 쓰이고 복귀 경로 자체는 바뀌지 않는다.
+    double e_path = std::numeric_limits<double>::max();
+    {
+      const double ex = odom_.pose.pose.position.x, ey = odom_.pose.pose.position.y;
+      for (int i = 0; i + 1 < n; ++i) {
+        const double ax = local_path_.poses[i].pose.position.x, ay = local_path_.poses[i].pose.position.y;
+        const double bx = local_path_.poses[i + 1].pose.position.x, by = local_path_.poses[i + 1].pose.position.y;
+        const double vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+        const double t = l2 > 1e-12 ? std::max(0.0, std::min(1.0, ((ex - ax) * vx + (ey - ay) * vy) / l2)) : 0.0;
+        e_path = std::min(e_path, std::hypot(ex - (ax + t * vx), ey - (ay + t * vy)));
+      }
+    }
+    const double need = (e_path < RETURN_CAP_MIN_OFFSET) ? 0.0
+        : 6.0 * std::min(std::fabs(D), e_path) / (xf * xf) * v_mps * v_mps;
     ret_need_ = need;
     ret_limit_ = a_ret;
     if (need > a_ret)
@@ -1404,6 +1540,14 @@ private:
 
     // 경로 누적거리와 "처음 막히는 구간". 기동을 장애물 기준으로 배치하는 데 쓴다.
     std::vector<double> cum = cumulativeS();
+    // 회피 히스테리시스: 한 번 회피 대상이 된 물체는 지나갈 때까지 유지한다(터널에서만, 기본).
+    const bool use_mem = avoid_memory_on_ && (!avoid_memory_tunnel_only_ || in_shadow_);
+    if (use_mem) {
+      updateAvoidMemory(trigger_obs, cum);
+      applyAvoidMemory(trigger_obs);
+    } else {
+      avoid_mem_.clear();
+    }
     Span sp = blockedSpan(trigger_obs, cum);
     logAvoid(trigger_obs, cum, sp);
 
@@ -1670,6 +1814,7 @@ private:
     // 그때까지는 기준경로를 그대로 낸다. 회피 직후 한 틱 점프하고 pure_pursuit 이
     // 과보정해 CTE 가 0.2~0.5m 진동하지만(속도 비례), 차로 여유 0.809m 안이다.
     if ((trigger_obs.empty() || !sp.valid) && !merge_active) {
+      commit_idx_ = -1;
       nav_msgs::Path ret;
       const bool have_ret = buildReturnPath(ret);
       if (have_ret) pub_path_.publish(ret);
@@ -1689,6 +1834,7 @@ private:
       // 빠진 경우에도(= 대기 중) 마감 감속은 계속 걸려야 한다 - 아니면
       // "빈 틈 날 때까지 기다리기만 하고 속도는 안 줄이는" 원래 문제로 되돌아간다.
       // 그 외엔 behavior::kNoLimit 과 같은 값이라 평소엔 그대로 무제한.
+      ret_limit_v = holdTunnelCap(ret_limit_v);
       publishAvoidLimit(std::min(merge_deadline_limit, ret_limit_v));
       clearCandidates();
       return;
@@ -1727,8 +1873,34 @@ private:
     // 후보 충돌 검사에는 보행자도 포함한다. 이미 회피 중이라면 보행자를 뚫고
     // 가는 후보를 고르면 안 된다.
     std::vector<planning::PlanningObject> obs = gatherObjects(true);
+    if (use_mem) applyAvoidMemory(obs);
     std::vector<bool> blocked;
     int best = selectLane(cands, obs, blocked);
+
+    // 회피 시작: 기억이 비어 있는 상태에서 중앙이 막혀 옆 후보가 골라졌으면, 중앙을 처음 막은 물체 하나만 기억한다.
+    // 회피 중(기억 있음)에는 새 물체를 받지 않는다.
+    if (use_mem && !merge_active && avoid_mem_.empty() && blocked[0] && best > 0 && !blocked[best]) {
+      const double v_ego = std::hypot(ego_.velocity.x, ego_.velocity.y) / 3.6;
+      const int first = firstBlockingIndex(cands[0], obs, v_ego);
+      if (first >= 0 && obs[first].semantic_type != planning::SemanticType::Pedestrian) {
+        avoid_mem_.push_back({obs[first], ros::Time::now().toSec()});
+        ROS_INFO_THROTTLE(1.0, "[lattice] avoid memory: holding the object that blocked the center (%.1fx%.1f m at %.0f,%.0f)",
+                          obs[first].length, obs[first].width, obs[first].x, obs[first].y);
+      }
+    }
+
+    // 번복 금지: 회피 대상이 아직 남아 있는 동안(기억 있음) 옆으로 정한 후보를 중앙(0)으로 되돌리지 않는다.
+    if (use_mem && !merge_active && !avoid_mem_.empty()) {
+      if (best == 0 && blocked[0] && commit_idx_ > 0 && commit_idx_ < static_cast<int>(cands.size())
+          && (cand_allowed_.empty() || cand_allowed_[commit_idx_])) {
+        ROS_WARN_THROTTLE(1.0, "[lattice] avoid commit: keeping offset %.2f m (center is blocked by an obstacle still beside us)",
+                          LANE_OFFSET[commit_idx_]);
+        best = commit_idx_;
+      }
+      if (best > 0 && best <= 5 && !blocked[best]) commit_idx_ = best;
+    } else {
+      commit_idx_ = -1;
+    }
 
     // lane_merge: 이동 슬롯(마지막) -> 유지 슬롯(그 앞) 순서로, "충돌 없이 실제로 존재"하는
     // 첫 후보를 고른다. BASE_WEIGHT 가 1000 이라 selectLane 스스로는 절대 안 고르므로 여기서
@@ -1789,6 +1961,7 @@ private:
       ROS_WARN_THROTTLE(1.0, "[lattice] tunnel avoid cap %.1f km/h (now %.1f km/h, needs %.2f m/s^2 > %.2f)",
                         tunnel_limit * 3.6, v_now * 3.6, cand_accel_[best], chosen_limit);
     }
+    tunnel_limit = holdTunnelCap(tunnel_limit);
     publishAvoidLimit(std::min({
         mission ? missionSpeedLimit(sp, LANE_OFFSET[best]) : behavior::kNoLimit,
         merge_deadline_limit, tunnel_limit}));

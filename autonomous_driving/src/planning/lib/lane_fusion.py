@@ -129,7 +129,7 @@ def stitch_path(near_points, far_points, min_gap=1.0, blend_m=30.0):
 
 def build_corrected_path(mode, local_path_points, left_line, right_line,
                           ego_x, ego_y, ego_yaw, min_gap=1.0, near_extrapolate_m=5.0,
-                          blend_m=30.0):
+                          blend_m=30.0, step=2.0):
     """이번 tick에 발행할 최종 local path(map, [(x,y),...])를 결정한다.
 
     local_path_points: /local_path 그대로(map, 가까운->먼 순) - 전역경로 폴백용.
@@ -144,7 +144,7 @@ def build_corrected_path(mode, local_path_points, left_line, right_line,
         # SHADOW인데도 못 봤으면(터널+검출 실패 동시) 그래도 전역경로가 최후의 수단.
         return list(local_path_points)
 
-    near_bl = lane_center_points(left_line, right_line, near_extrapolate_m=near_extrapolate_m)
+    near_bl = lane_center_points(left_line, right_line, step=step, near_extrapolate_m=near_extrapolate_m)
     if not near_bl:
         return list(local_path_points)
     near_map = base_link_to_map(near_bl, ego_x, ego_y, ego_yaw)

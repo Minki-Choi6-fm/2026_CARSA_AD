@@ -11,7 +11,7 @@ from sensor_msgs.msg import CompressedImage
 
 CAMERA_TOPIC = '/camera1/image_jpeg/compressed'
 DEFAULT_SAVE_INTERVAL_SEC = 0.5
-DEFAULT_OUTPUT_DIR = os.path.expanduser('~/CARSA_ws/dataset/truck_dataset')
+DEFAULT_OUTPUT_DIR = os.path.expanduser('~/catkin_ws/dataset/tunnel_person1')   # 터널 사람 데이터셋 (2026-10-29). 바꾸려면 _output_dir:=/경로
 
 
 class DatasetCollector:

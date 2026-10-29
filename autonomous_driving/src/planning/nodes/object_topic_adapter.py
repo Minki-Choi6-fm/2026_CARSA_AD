@@ -39,14 +39,17 @@ import sys
 # nodes/tools/test/path_archive 로 재분류하며 lib 도 한 단계 위로 옮김).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import copy
 import math
 
 import rospy
-from nav_msgs.msg import Odometry
+import numpy as np
+from nav_msgs.msg import Odometry, Path
 from morai_msgs.msg import RecognizedObjectArray
 from morai_msgs.msg import ObjectStatusList
+from std_msgs.msg import Bool
 
-from lib.object_convert import (TYPE_STATIC_OBSTACLE, empty_object_status_list,
+from lib.object_convert import (TYPE_NPC, TYPE_STATIC_OBSTACLE, empty_object_status_list,
                                 to_local, to_object_status_list)
 
 
@@ -59,6 +62,22 @@ class ObjectTopicAdapter:
         self.last_time = None
         self.static_objs = []
         self.static_time = None
+        # 터널(GPS 음영) 안의 차는 전부 정적 장애물로 낸다 (2026-10-29). 터널 시나리오의 차는 서 있는 차뿐이고, 추적/속도/정지 판정을 거치면
+        # 서 있는 차의 속도가 튀어서(12, 0, 2.7 km/h ...) 움직이는 차로 오인되고, interrupt 가 "N초 뒤 겹침"으로 0 km/h 를 내고, ACC 가
+        # 앞차로 보고 2 km/h 까지 따라가 옆에서 멈췄다. 정적 구조물(unknown, 추적 없음)은 이런 문제 없이 피해 갔다.
+        # False 면 예전처럼 차는 추적된 npc 로 낸다.
+        self.tunnel_cars_static = rospy.get_param('~tunnel_cars_static', True)
+        self.in_tunnel = False
+        # 터널 안 정적 장애물 선택에 경로 위 우선 슬롯 (2026-10-29). /Object_topic 은 20개 제한이라 거리순으로 자르면, 벽 클러스터(수십 개)가
+        # 가까운 쪽을 채워서 40 m 앞 경로 위의 차가 밀려난다(15:55 bag: 차가 후보 25~37번째라 6.1~6.9초 동안 빠졌다가 22 m 에서야 포함,
+        # 그 사이 회피를 못 하고 충돌). 내 앞(priority_ahead_m)이고 /local_path 에서 priority_lateral_m 안에 있는 정적 장애물을 먼저 채운다.
+        # 터널에서만 켠다. priority_lateral_m <= 0 이면 끈다(거리순 그대로).
+        self.priority_lateral = rospy.get_param('~priority_lateral_m', 5.0)
+        self.priority_ahead = rospy.get_param('~priority_ahead_m', 80.0)
+        self.local_path = None
+        rospy.Subscriber('/local_path', Path, self.local_path_cb, queue_size=1)
+        rospy.Subscriber('/localization/gps_shadow', Bool,
+                         lambda m: setattr(self, 'in_tunnel', bool(m.data)), queue_size=1)
         self.stale_warned = False
 
         self.pub = rospy.Publisher('/Object_topic', ObjectStatusList, queue_size=1)
@@ -111,10 +130,52 @@ class ObjectTopicAdapter:
         self.last_msg = msg
         self.last_time = rospy.Time.now()
 
+    def local_path_cb(self, msg):
+        if len(msg.poses) >= 2:
+            self.local_path = np.array([[p.pose.position.x, p.pose.position.y] for p in msg.poses])
+
+    def _static_key(self):
+        """터널 안: 경로 위(앞 priority_ahead_m, 경로에서 priority_lateral_m 이내) 정적 장애물을 먼저. 아니면 None(거리순)."""
+        if not (self.in_tunnel and self.priority_lateral > 0.0) or self.local_path is None or self.ego is None:
+            return None
+        ex, ey, eyaw = self.ego
+        P = self.local_path
+        seg = P[1:] - P[:-1]
+        seg_len2 = np.maximum((seg * seg).sum(axis=1), 1e-9)
+        c, s = math.cos(eyaw), math.sin(eyaw)
+        lat_lim, ahead_lim = self.priority_lateral, self.priority_ahead
+
+        def key(o):
+            px, py = o.center.x, o.center.y
+            lx = c * (px - ex) + s * (py - ey)          # 내 앞쪽 거리
+            if lx < -2.0 or lx > ahead_lim:
+                return (1, o.distance)
+            t = np.clip(((px - P[:-1, 0]) * seg[:, 0] + (py - P[:-1, 1]) * seg[:, 1]) / seg_len2, 0.0, 1.0)
+            dx = P[:-1, 0] + t * seg[:, 0] - px
+            dy = P[:-1, 1] + t * seg[:, 1] - py
+            d = float(np.sqrt(dx * dx + dy * dy).min())
+            return (0, o.distance) if d <= lat_lim else (1, o.distance)
+        return key
+
     def static_cb(self, msg):
         # 정적장애물만 고른다. 차/사람은 트래킹된 쪽(unique_id/velocity 가 채워진)을
         # 써야 하므로 여기서 걸러내지 않으면 같은 물체가 두 번 실린다.
-        self.static_objs = [o for o in msg.objects if o.type == TYPE_STATIC_OBSTACLE]
+        static_types = (TYPE_STATIC_OBSTACLE, TYPE_NPC) if (self.tunnel_cars_static and self.in_tunnel) \
+            else (TYPE_STATIC_OBSTACLE,)
+        objs = []
+        for o in msg.objects:
+            if o.type not in static_types:
+                continue
+            if o.type == TYPE_NPC:
+                # 차 검출을 추적 없이 정적 장애물(unknown)로: 속도 0, 라이다 클러스터 박스 그대로
+                o = copy.deepcopy(o)
+                o.type = TYPE_STATIC_OBSTACLE
+                o.class_name = 'unknown'
+                o.unique_id = 0
+                o.velocity.x = o.velocity.y = o.velocity.z = 0.0
+                o.acceleration.x = o.acceleration.y = o.acceleration.z = 0.0
+            objs.append(o)
+        self.static_objs = objs
         self.static_time = rospy.Time.now()
 
     def _fresh(self, stamp, now):
@@ -142,10 +203,16 @@ class ObjectTopicAdapter:
             self._publish(empty_object_status_list(now), now)
             return
 
+        tracked_msg = self.last_msg if tracked_fresh else None
+        if tracked_msg is not None and self.tunnel_cars_static and self.in_tunnel:
+            # 터널 안 차는 위에서 정적 장애물로 냈으므로 추적된 차(npc)는 버리고 사람만 남긴다
+            tracked_msg = copy.copy(tracked_msg)
+            tracked_msg.objects = [o for o in tracked_msg.objects if o.type != TYPE_NPC]
         self._publish(to_object_status_list(
-            self.last_msg if tracked_fresh else None,
+            tracked_msg,
             now,
-            self.static_objs if static_fresh else None), now)
+            self.static_objs if static_fresh else None,
+            self._static_key()), now)
 
 
 if __name__ == '__main__':

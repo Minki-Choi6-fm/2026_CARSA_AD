@@ -87,7 +87,7 @@ def is_plausible_static(obj):
     return long_side <= MAX_STATIC_LENGTH_M and short_side <= MAX_STATIC_WIDTH_M
 
 
-def merge_sources(tracked_objs, static_objs):
+def merge_sources(tracked_objs, static_objs, static_key=None):
     tracked = sorted(
         tracked_objs,
         key=lambda o: o.distance
@@ -98,14 +98,16 @@ def merge_sources(tracked_objs, static_objs):
 
     remaining = max(MAX_OBJECTS - len(tracked), 0)
 
+    # static_key 가 있으면 그 키로 정렬한다(기본은 센서 거리순). 터널에서는 벽 클러스터가 수십 개라 거리순 20개에 들면
+    # 40 m 앞 경로 위 물체가 밀려난다 - 호출자가 "경로 위 우선" 키를 준다(object_topic_adapter).
     nearest_static = sorted(
         static_all,
-        key=lambda o: o.distance
+        key=static_key if static_key is not None else (lambda o: o.distance)
     )[:remaining]
 
     return tracked + nearest_static
 
-def to_object_status_list(tracked, stamp, static_objs=None):
+def to_object_status_list(tracked, stamp, static_objs=None, static_key=None):
     """RecognizedObjectArray -> ObjectStatusList.
 
     tracked      : /perception/tracked_objects (차/사람). None 이면 없는 것으로 본다.
@@ -122,7 +124,8 @@ def to_object_status_list(tracked, stamp, static_objs=None):
 
     merged = merge_sources(
         list(tracked.objects) if tracked is not None else [],
-        list(static_objs) if static_objs else [])
+        list(static_objs) if static_objs else [],
+        static_key)
 
     for obj in merged:
         if obj.type not in (TYPE_PEDESTRIAN, TYPE_NPC, TYPE_STATIC_OBSTACLE):
