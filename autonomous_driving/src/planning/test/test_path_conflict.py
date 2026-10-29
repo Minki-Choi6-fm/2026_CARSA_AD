@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, align_parallel, build_ego_path,
+from lib.path_conflict import (ConflictParams, EgoPath, Obj, Track, align_parallel, build_ego_path, drop_side_lanes,
                                extend_straight, first_conflict, predict, safe_speed)
 
 
@@ -152,6 +152,39 @@ def main():
     cutin = Obj(139, 22.0, 3.0, 8.0, 3.5, 4.4, 1.9)   # 내 오른쪽에서 내 차로(y=6.7)로 들어오는 방향(+y)
     v_c, b_c = safe_speed(mine, 10.0, [cutin], p)
     ok &= check('내 경로로 끼어드는 차는 여전히 제한한다', b_c is not None and v_c < p.v_cap)
+
+
+    # 2026-10-29: 1차로에서는 정면의 차만 본다 (drop_side_lanes)
+    print('\n[1차로 정면만]')
+
+    class FakeMember(object):
+        """y(왼쪽 +) 로 차로를 정한다: 1차로 |y|<1.75, 2차로 오른쪽(-1.75~-5.25), 3차로 -5.25~-8.75."""
+        def lane_of(self, x, y):
+            if x > 500:
+                return None
+            if abs(y) < 1.75:
+                return 1
+            if -5.25 <= y < -1.75:
+                return 2
+            if -8.75 <= y < -5.25:
+                return 3
+            return None
+
+    class Stable(object):
+        def __init__(self, v): self.v = v
+        def stable(self, now): return self.v
+
+    straight = EgoPath([(float(x), 0.0) for x in range(0, 200, 2)])
+    cars = [Obj(1, 30.0, 0.2, 10.0, 0.0, 4.5, 1.8), Obj(2, 20.0, -3.5, 10.0, 0.0, 4.5, 1.8), Obj(3, 15.0, -7.0, 10.0, 0.0, 4.5, 1.8),
+            Obj(4, 40.0, 0.0, 10.0, 0.0, 4.5, 1.8)]
+    kept = drop_side_lanes(list(cars), straight, FakeMember(), Stable(True), 0.0)
+    ok &= check('1차로 직진: 2·3차로 차는 빼고 1차로 차만 남는다', sorted(o.id for o in kept) == [1, 4])
+    ok &= check('최근 합류가 있으면(stable=False) 아무것도 안 뺀다', len(drop_side_lanes(list(cars), straight, FakeMember(), Stable(False), 0.0)) == 4)
+    ok &= check('merge=None 이어도 동작한다', sorted(o.id for o in drop_side_lanes(list(cars), straight, FakeMember(), None, 0.0)) == [1, 4])
+    ok &= check('차로를 모르는 차(None)는 남긴다', len(drop_side_lanes([Obj(9, 600.0, 0.0, 0.0, 0.0, 4.5, 1.8)], straight, FakeMember(), Stable(True), 0.0)) == 1)
+    curve_to_lane2 = EgoPath([(float(x), -0.1 * x) for x in range(0, 100, 2)])      # 앞쪽에서 2차로로 옮겨 간다
+    ok &= check('경로가 다른 차로로 옮겨 가는 중이면 아무것도 안 뺀다', len(drop_side_lanes(list(cars), curve_to_lane2, FakeMember(), Stable(True), 0.0)) == 4)
+    ok &= check('2차로를 달리는 중이면(keep_lane 1 아님) 아무것도 안 뺀다', len(drop_side_lanes(list(cars), EgoPath([(float(x), -3.5) for x in range(0, 200, 2)]), FakeMember(), Stable(True), 0.0)) == 4)
 
     print('\n전부 통과' if ok else '\n실패 있음')
     return 0 if ok else 1

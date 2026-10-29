@@ -287,3 +287,18 @@ def ped_speed_limit(path, v0, ests, p):
         if v_lim < best:
             best, blocker = v_lim, (e.id, s_p, t_in, sig_vn)
     return best, blocker
+
+
+def tunnel_ped_cap(path, ests, cap_mps, range_m, lat_m, behind_m=2.4):
+    """터널 전용 보행자 속도 상한 (2026-10-29, ped_tunnel_2043/2101 충돌).
+
+    터널은 인도가 없어서 사람이 보이면 항상 위험하다. 게다가 사람이 약 2.8 m/s 로 차선 안으로 뛰어든 사례가 있어서, 위 ped_speed_limit 이
+    "경로 밖에 서 있는 사람" 에게 내는 값(거리에 맞는 정지 속도, 하한 19.8 km/h)으로는 부족했다. 경로 앞 range_m 안, 옆 lat_m 안에 보행자 추정이
+    하나라도 있으면 속도를 cap_mps 이하로 한다. 없으면 NO_LIMIT. ped_speed_limit 의 값과 min 으로 합쳐 쓴다(경로 안이면 거기서 0 까지 내려간다).
+    path: EgoPath(project 가 allow_behind 를 지원). ests: PedFilter 목록(.x = [x, y, vx, vy]).
+    """
+    for e in ests:
+        s_p, d_p, _, _ = path.project(e.x[0], e.x[1], allow_behind=True)
+        if -behind_m <= s_p <= range_m and abs(d_p) <= lat_m:
+            return cap_mps
+    return NO_LIMIT

@@ -61,6 +61,9 @@
        꺼져 있으면(기본값) lattice_planner/acc_planner가 그대로 /local_path를 보고,
        lane_path_fusion/clrernet_lane_node 둘 다 안 뜬다 - 회귀 위험 0. -->
   <arg name="lane_centering"    default="true"/>
+  <arg name="adjacent_lane_exempt" default="true"/>
+  <arg name="highway_tangent_align" default="false"/>
+  <arg name="lane1_front_only" default="true"/>
   <arg name="clrernet_root"     default="$(env HOME)/clrernet"/>
   <arg name="clrernet_device"   default="cuda:0"/>
   <!-- lane_centering이 켜지면 lattice_planner/acc_planner가 보는 local_path를
@@ -392,6 +395,13 @@
     <node pkg="autonomous_driving" type="interrupt_limit.py"
           name="interrupt_limit" output="screen">
       <param name="pedestrians" value="false"/>
+      <!-- 고속도로에서 옆 차로를 나란히 달리는 차의 여유(0.4 m)를 빼고 실제 상자 겹침만 본다 (2026-10-29). 기본 켜짐.
+           끄기: roslaunch ... adjacent_lane_exempt:=false -->
+      <param name="adjacent_lane_exempt" value="$(arg adjacent_lane_exempt)"/>
+      <!-- 고속도로에서 모든 차의 속도 방향을 도로 접선에 맞춘다. 기본 꺼짐. 켜기: roslaunch ... highway_tangent_align:=true -->
+      <param name="highway_tangent_align" value="$(arg highway_tangent_align)"/>
+      <!-- 고속도로에서 내 차가 1차로에 있으면 정면(같은 차로)의 차만 본다 (다른 차로 차는 제외). 기본 켜짐. 끄기: roslaunch ... lane1_front_only:=false -->
+      <param name="lane1_front_only" value="$(arg lane1_front_only)"/>
     </node>
   </group>
 

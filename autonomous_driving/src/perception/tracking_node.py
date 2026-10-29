@@ -77,6 +77,10 @@ MAX_PLAUSIBLE_ACCEL_MPS2 = 10.0   # 실제 차량이 낼 수 없는 가속도
 
 # ---- 트랙 생명주기 ----
 MIN_HITS_TO_CONFIRM = 3   # 이만큼 연속 매칭돼야 "확정" 트랙으로 발행
+# 2026-10-29: 터널 안의 보행자(type 0)만 이만큼으로 줄인다(기본 1 = 바로 받는다). 터널에서는 사람의 라이다 점이 8~17개라 융합이 프레임마다
+# 끊기고 카메라 id 도 바뀌어서(16 -> 0 -> 36), 연속 3회를 못 채워 사람이 끝까지 보행자로 확정되지 못했다(ped_tunnel_2043: 카메라는 36 m 에서
+# 69번 봤는데 /perception/pedestrians 는 133프레임 모두 빔 -> 정적 장애물로 보고 옆으로 피하다가 못 멈추고 충돌). 차량과 터널 밖은 그대로 3.
+TUNNEL_PEDESTRIAN_MIN_HITS = 1
 MAX_MISSES = 5            # 이만큼 연속 놓치면 트랙 삭제
 
 # ---- 크기 사전 필터 ----
@@ -256,6 +260,9 @@ class Track:
     def confirmed(self):
         return self.hits >= MIN_HITS_TO_CONFIRM
 
+    def is_confirmed(self, min_hits):
+        return self.hits >= min_hits
+
 
 class TrackingNode:
     def __init__(self):
@@ -280,6 +287,9 @@ class TrackingNode:
         rospy.Subscriber('/global_path', Path, self._on_global_path, queue_size=1)
         rospy.Subscriber('/odom', Odometry, self._on_odom, queue_size=1)
         rospy.Subscriber('/localization/gps_shadow', Bool, lambda m: setattr(self, 'in_tunnel', bool(m.data)), queue_size=1)
+        self.tunnel_ped_min_hits = rospy.get_param('~tunnel_ped_min_hits', TUNNEL_PEDESTRIAN_MIN_HITS)
+        # 터널 안에서는 보행자 트래킹을 하지 않고 이번 프레임에 인지된 사람만 내보낸다 (False 면 위의 tunnel_ped_min_hits 방식).
+        self.tunnel_ped_raw = rospy.get_param('~tunnel_ped_raw', True)
         rospy.Subscriber('/zone/unlimited', Bool, lambda m: setattr(self, 'in_highway', bool(m.data)), queue_size=1)
         rospy.Subscriber('/perception/recognized_objects_global', RecognizedObjectArray,
                           self._on_objects, queue_size=1)
@@ -293,6 +303,12 @@ class TrackingNode:
 
     def _on_odom(self, msg):
         self.ego = (msg.pose.pose.position.x, msg.pose.pose.position.y)
+
+    def _min_hits(self, tr):
+        """이 트랙을 확정하는 데 필요한 연속 매칭 횟수. 터널 안의 보행자만 줄이고(tunnel_ped_min_hits), 나머지는 MIN_HITS_TO_CONFIRM."""
+        if self.in_tunnel and tr.obj.type == TYPE_PEDESTRIAN:
+            return self.tunnel_ped_min_hits
+        return MIN_HITS_TO_CONFIRM
 
     def _lock_active(self):
         return self.lock_enabled and self.axis is not None and self.ego is not None and (self.in_tunnel or self.in_highway)
@@ -358,14 +374,48 @@ class TrackingNode:
         self.tracks = {tid: tr for tid, tr in self.tracks.items() if tr.misses <= MAX_MISSES}
 
         self._publish(msg.header)
-        self._publish_pedestrians(msg.header, stamp)
+        if self.in_tunnel and self.tunnel_ped_raw:
+            self._publish_pedestrians_raw(msg, stamp)
+        else:
+            self._publish_pedestrians(msg.header, stamp)
+
+    def _publish_pedestrians_raw(self, msg, stamp):
+        """터널 전용: 트래킹(확정 횟수/놓침 유지/칼만) 없이 이번 프레임에 인지된 사람만 그대로 내보낸다 (2026-10-29, ped_tunnel_2132).
+        융합이 사람을 놓치면 트랙이 5프레임 뒤 지워졌는데, 그 뒤에도 하류의 보행자 필터가 마지막 위치를 유령으로 들고 있어 사람이 지나간 뒤에도 정지했다.
+        여기서는 이번 프레임에 안 보이면 아예 안 내보낸다. 속도는 모른다(0). unique_id 는 참고용이라 0 이하여도 된다."""
+        out = PedestrianTrackArray()
+        out.header = msg.header
+        out.header.frame_id = 'odom'
+        for d in msg.objects:
+            if d.type != TYPE_PEDESTRIAN:
+                continue
+            if max(d.size.x, d.size.y) < MIN_PLAUSIBLE_DIM_M or d.size.x > MAX_PLAUSIBLE_LENGTH_M or d.size.y > MAX_PLAUSIBLE_WIDTH_M:
+                continue
+            has_lidar = d.num_points > 0
+            has_camera = d.confidence > 0.0
+            if has_lidar and has_camera:
+                source = PedestrianTrack.SOURCE_FUSED
+            elif has_camera:
+                source = PedestrianTrack.SOURCE_CAMERA
+            else:
+                source = PedestrianTrack.SOURCE_LIDAR
+            pt = PedestrianTrack()
+            pt.id = d.unique_id
+            pt.x, pt.y = d.center.x, d.center.y
+            pt.vx, pt.vy = 0.0, 0.0
+            pt.radius = max(max(d.size.x, d.size.y) / 2.0, DEFAULT_PEDESTRIAN_RADIUS_M)
+            pt.confidence = d.confidence
+            pt.source = source
+            pt.age = 0.0
+            out.pedestrians.append(pt)
+        self.pedestrian_pub.publish(out)
 
     def _publish_pedestrians(self, header, stamp):
         out = PedestrianTrackArray()
         out.header = header
         out.header.frame_id = 'odom'
         for tr in self.tracks.values():
-            if not tr.confirmed or tr.obj.type != TYPE_PEDESTRIAN:
+            if not tr.is_confirmed(self._min_hits(tr)) or tr.obj.type != TYPE_PEDESTRIAN:
                 continue
             has_lidar = tr.obj.num_points > 0
             has_camera = tr.obj.confidence > 0.0
@@ -396,7 +446,7 @@ class TrackingNode:
         out.header = header
         out.header.frame_id = 'odom'
         for tr in self.tracks.values():
-            if not tr.confirmed:
+            if not tr.is_confirmed(self._min_hits(tr)):
                 continue
             obj = RecognizedObject()
             obj.class_name = tr.obj.class_name

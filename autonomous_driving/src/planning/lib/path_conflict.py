@@ -60,6 +60,8 @@ class ConflictParams(object):
         self.obj_min_len = 3.0      # [m] 트래킹 상자 크기 하한 (노이즈로 작게 나올 때)
         self.obj_min_wid = 1.6
         self.min_speed_moving = 0.5 # [m/s] 이보다 느리면 정지한 차
+        self.adjacent_check_len = 60.0  # [m] 경로가 이 길이 동안 한 차로에 머물러야 옆 차로 예외를 쓴다
+        self.adjacent_exempt = False  # True 면 mark_adjacent_lane() 이 표시한 옆 차로 평행 차는 여유(margin) 없이 실제 상자 겹침만 본다
 
 
 def wrap(a):
@@ -492,6 +494,120 @@ def ego_s_profile(v0, v_target, p, t):
     return v0 * t_dec - 0.5 * a * t_dec * t_dec + v_target * (t - t_dec)
 
 
+def align_to_road(objs, member):
+    """고속도로에서 모든 차의 속도 방향을 도로 접선(전역경로 방향)으로 맞춘다 (objs 를 제자리 수정).
+
+    속도 크기는 접선 방향 성분만 남기고(횡 성분 버림), 회전율은 0, 상자 방향(yaw)도 접선으로 둔다. 고속도로 밖(차로를 모르는 곳)의 물체는
+    건드리지 않는다. 차선 변경/끼어들기는 예측하지 못한다 - 대신 센서 속도/방위 노이즈로 옆 차가 내 차로로 휘어 보이는 오탐이 없어진다.
+    member: lane_member.LaneMembership (heading_at(x, y) -> 접선 [rad] 또는 None).
+    """
+    if member is None:
+        return objs
+    for o in objs:
+        th = member.heading_at(o.x, o.y)
+        if th is None:
+            continue
+        c, s = math.cos(th), math.sin(th)
+        v_par = o.vx * c + o.vy * s
+        o.vx, o.vy = v_par * c, v_par * s
+        o.omega = 0.0
+        o.yaw = th
+    return objs
+
+
+def drop_side_lanes(objs, path, member, merge, now, keep_lane=1, check_len=60.0):
+    """keep_lane(기본 1차로)에서 달리는 중에는 정면(같은 차로)의 차만 본다: 다른 차로(2~4차로)의 차를 objs 에서 뺀 새 목록을 돌려준다.
+
+    1차로는 맨 왼쪽이라 왼쪽에는 차가 없고, 오른쪽 이웃 차는 위험한 경로가 아니다(2026-10-29, 사용자 방침). 켜지는 조건은 보수적이다:
+    자차 경로가 앞 check_len[m] 내내 keep_lane 한 차로에만 있고(차로 변경 중이 아님), 최근 hold 초 동안 합류가 없을 때만. 차로를 모르는 차(None)는 그대로 둔다.
+    주의: 이웃 차로의 차가 끼어들 때도 keep_lane 으로 들어와 차로 판정이 바뀔 때까지는 보지 않는다(차로 중심선에서 절반 넘게 들어와야 바뀐다).
+    """
+    if member is None or len(path.pts) < 2:
+        return objs
+    lanes_ahead = set()
+    ego_lane = None
+    for k in range(0, int(min(path.length, check_len)) + 1, 3):
+        x, y, _ = path.at(float(k))
+        ln = member.lane_of(x, y)
+        if k == 0:
+            ego_lane = ln
+        lanes_ahead.add(ln)
+    if lanes_ahead != {keep_lane} or ego_lane != keep_lane:
+        return objs
+    if merge is not None and not merge.stable(now):
+        return objs
+    kept = []
+    for o in objs:
+        lane_car = member.lane_of(o.x, o.y)
+        if lane_car is None or lane_car == keep_lane:
+            kept.append(o)
+    return kept
+
+
+def mark_adjacent_lane(objs, path, member, p, merge=None, now=None):
+    """경로가 지나갈 차로와 다른 차로에서 경로와 나란히 가는 차에 o.adjacent = True 를 붙인다 (objs 를 제자리 수정).
+
+    판정은 보수적이다: 차로를 모르면(고속도로 밖, 데이터 없음) 붙이지 않는다. 경로 위의 점들이 앞 adjacent_check_len 동안 지나는 차로 집합을
+    구하고, 차가 그 집합에 없는 차로에 있을 때만 표시한다. 경로에 수직인 속도 성분이 있으면(align_parallel 이 데드밴드 안만 0 으로 만든다)
+    끼어드는 차일 수 있어 표시하지 않는다.
+    merge=None 이면 예전 규칙: 경로가 한 차로에만 머물 때만 표시한다.
+    merge(lane_member.MergeStable)를 주면 (2026-10-29): 경로가 다른 차로로 옮겨 가는 중이어도, 차가 경로 차로 집합의 **바깥쪽**(경로가 향하는 쪽의
+    반대편)에 있으면 표시한다. 단 그 쪽으로 최근 합류한 적이 없어야 한다(merge.stable_side). 왼쪽으로 합류하는 동안 오른쪽 이웃 차는 위험이 아니다.
+    member: lane_member.LaneMembership (lane_of(x, y) -> 차로 번호 또는 None).
+    """
+    if not p.adjacent_exempt or member is None or len(path.pts) < 2:
+        return objs
+    for o in objs:
+        o.adjacent = False
+    lanes_ahead = set()
+    ego_lane = None
+    for k in range(0, int(min(path.length, p.adjacent_check_len)) + 1, 3):
+        x, y, _ = path.at(float(k))
+        ln = member.lane_of(x, y)
+        if k == 0:
+            ego_lane = ln
+        lanes_ahead.add(ln)
+    if None in lanes_ahead or not lanes_ahead:
+        return objs
+    if merge is None and len(lanes_ahead) != 1:
+        return objs
+    lo, hi = min(lanes_ahead), max(lanes_ahead)
+    if merge is not None:
+        merge.note_path(now, ego_lane, lo, hi)     # 경로가 향한 쪽 이웃 차는 한동안 예외에서 뺀다
+    for o in objs:
+        lane_car = member.lane_of(o.x, o.y)
+        if lane_car is None or lane_car in lanes_ahead:
+            continue
+        if lane_car > hi:
+            side = +1
+        elif lane_car < lo:
+            side = -1
+        else:
+            continue
+        if merge is not None and not merge.stable_side(now, side):
+            continue
+        best = None
+        for i in range(len(path.pts) - 1):
+            ax, ay = path.pts[i]
+            bx, by = path.pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((o.x - ax) * dx + (o.y - ay) * dy) / l2))
+            qx, qy = ax + t * dx, ay + t * dy
+            d = math.hypot(o.x - qx, o.y - qy)
+            if best is None or d < best[0]:
+                l = math.sqrt(l2)
+                best = (d, dx / l, dy / l)
+        if best is None or best[0] > p.parallel_lat_max:
+            continue
+        v_perp = -o.vx * best[2] + o.vy * best[1]
+        if abs(v_perp) < 0.05:
+            o.adjacent = True
+    return objs
+
+
 def first_conflict(path, v0, v_target, objs, p):
     """이 속도 계획으로 가면 처음 부딪히는 (t, 물체 id, 경로위치 s) 또는 None."""
     if v_target < v0 and (v0 - v_target) > p.a_brake * p.horizon:
@@ -510,9 +626,15 @@ def first_conflict(path, v0, v_target, objs, p):
                 oth = o.yaw
             half_l = max(o.length, p.obj_min_len) / 2.0
             half_w = max(o.width, p.obj_min_wid) / 2.0
-            obj_poly = _rect_corners(ox, oy, oth, half_l + p.margin, half_l + p.margin,
-                                     half_w + p.margin)
-            if _overlap(ego_poly, obj_poly):
+            if p.adjacent_exempt and getattr(o, 'adjacent', False):
+                # 옆 차로에서 나란히 가는 차: 안전 여유(margin)를 빼고 실제 상자가 겹칠 때만 충돌로 본다
+                ego_use = _rect_corners(ex, ey, eth, ego_front, p.ego_half_len, p.ego_half_wid)
+                obj_use = _rect_corners(ox, oy, oth, half_l, half_l, half_w)
+            else:
+                ego_use = ego_poly
+                obj_use = _rect_corners(ox, oy, oth, half_l + p.margin, half_l + p.margin,
+                                        half_w + p.margin)
+            if _overlap(ego_use, obj_use):
                 return t, o.id, s
     return None
 

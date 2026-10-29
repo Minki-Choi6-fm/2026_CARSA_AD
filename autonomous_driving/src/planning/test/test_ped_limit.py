@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib import camera_ground  # noqa: E402
 from lib.path_conflict import ClusterMotionTracker, EgoPath  # noqa: E402
 from lib.ped_model import (NO_LIMIT, PedBank, PedParams, TrackPlausibility, camera_sigma, measurement_cov, ped_speed_limit,  # noqa: E402
-                           reach_distance, stop_speed, time_to_reach)
+                           reach_distance, stop_speed, time_to_reach, tunnel_ped_cap)
 
 P = PedParams()
 PATH = EgoPath([(float(x), 0.0) for x in range(0, 301, 2)])
@@ -312,6 +312,16 @@ def main():
     ok &= check('뒤(6 m)에 있고 불확실성이 큰 유령 -> 제한 없음', lim_b >= NO_LIMIT)
     lim_f, _ = ped_speed_limit(PATH, 3.0, [Est(8.0, 0.0, sp=0.2)], P)
     ok &= check('같은 사람이 앞(8 m)에 있으면 여전히 제한', lim_f < 5.0)
+
+    # 2026-10-29: 터널 전용 보행자 상한 (tunnel_ped_cap)
+    print('\n[터널 보행자 상한]')
+    cap = 15.0 / 3.6
+    ok &= check('앞 20 m, 옆 2.5 m 의 사람 -> 15 km/h 상한', abs(tunnel_ped_cap(PATH, [Est(20.0, -2.5)], cap, 25.0, 5.0) - cap) < 1e-9)
+    ok &= check('앞 30 m(범위 밖) -> 상한 없음', tunnel_ped_cap(PATH, [Est(30.0, 0.0)], cap, 25.0, 5.0) >= NO_LIMIT)
+    ok &= check('옆 6 m(범위 밖) -> 상한 없음', tunnel_ped_cap(PATH, [Est(10.0, 6.0)], cap, 25.0, 5.0) >= NO_LIMIT)
+    ok &= check('차 뒤 8 m -> 상한 없음', tunnel_ped_cap(PATH, [Est(-8.0, 0.0)], cap, 25.0, 5.0) >= NO_LIMIT)
+    ok &= check('사람 없음 -> 상한 없음', tunnel_ped_cap(PATH, [], cap, 25.0, 5.0) >= NO_LIMIT)
+    ok &= check('여럿 중 하나라도 범위 안이면 상한', abs(tunnel_ped_cap(PATH, [Est(40.0, 0.0), Est(12.0, 3.0)], cap, 25.0, 5.0) - cap) < 1e-9)
 
     print('\n전부 통과' if ok else '\n실패 있음')
     return 0 if ok else 1

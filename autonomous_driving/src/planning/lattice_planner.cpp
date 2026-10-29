@@ -77,6 +77,11 @@ public:
     pnh.param<double>("merge_starter_accel", merge_params_.starter_accel, merge_params_.starter_accel);
     pnh.param<double>("merge_npc_speed_cap", merge_params_.npc_speed_cap, merge_params_.npc_speed_cap);
     pnh.param<double>("merge_ahead_margin", merge_params_.ahead_margin, merge_params_.ahead_margin);
+    // 합류 안정화 (2026-10-29): 이동 결정 유지 / 후보 충돌 검사에 필터링 속도 / 필요 간격을 뒤에 서는 쪽 속도로 (lane_merge_core.hpp 참고)
+    pnh.param<double>("merge_commit_offset", merge_params_.commit_offset, merge_params_.commit_offset);
+    pnh.param<double>("merge_move_commit_s", merge_params_.move_commit_s, merge_params_.move_commit_s);
+    pnh.param<bool>("merge_relative_headway", merge_params_.relative_headway, merge_params_.relative_headway);
+    pnh.param<bool>("merge_filtered_speed", merge_filtered_speed_, true);
     // 반응형 회피가 켜질 때 그 순간 상황을 CSV 로 남긴다(오작동 원인 추적용). 꺼도 주행에는 영향 없다.
     pnh.param<bool>("avoid_log", avoid_log_on_, true);
     {
@@ -128,6 +133,10 @@ public:
     sub_obj_  = nh.subscribe("/Object_topic", 1, &LatticePlanner::objCb, this);
     // 터널(GPS 음영) 안 회피 감속 상한용 (2026-10-24). 아래 run() 의 tunnel_limit 참고.
     sub_shadow_ = nh.subscribe("/localization/gps_shadow", 1, &LatticePlanner::shadowCb, this);
+    // 터널 "사람 경보" (pedestrian_limit 가 카메라 사람 검출/터널 상한이 걸려 있는 동안 True). 이 동안 사람 크기의 작은 물체는 회피 트리거에서 뺀다.
+    pnh.param("tunnel_ped_suppress_avoid", ped_suppress_avoid_, true);
+    pnh.param("tunnel_ped_suppress_size", ped_suppress_size_, 1.5);
+    sub_ped_alert_ = nh.subscribe("/tunnel/ped_alert", 1, &LatticePlanner::pedAlertCb, this);
     pnh.param("tunnel_avoid_cap", tunnel_avoid_cap_, true);
     pnh.param("tunnel_avoid_min_kph", tunnel_avoid_min_kph_, 25.0);
     // 터널 감속 상한 해제 히스테리시스 (2026-10-29): 복귀 곡선을 새로 잡는 순간 요구 가속이 정확히 한계와 같아서 상한이 0.03~0.4초 풀렸다가 다시
@@ -351,6 +360,11 @@ private:
   ros::Subscriber sub_odom_;
   ros::Subscriber sub_shadow_;
   bool in_shadow_ = false;            // GPS 음영(터널) 안인가
+  ros::Subscriber sub_ped_alert_;
+  bool ped_alert_ = false;            // /tunnel/ped_alert (pedestrian_limit)
+  ros::Time ped_alert_stamp_;
+  bool ped_suppress_avoid_ = true;    // 사람 경보 동안 작은 물체로 회피를 시작/유지하지 않는다 (param tunnel_ped_suppress_avoid)
+  double ped_suppress_size_ = 1.5;    // [m] 이 길이 이하를 "사람 크기의 작은 물체"로 본다 (param tunnel_ped_suppress_size)
   double ret_need_ = 0.0, ret_limit_ = 2.94;   // 복귀 곡선이 요구하는 횡가속 / 예산 [m/s^2]
   bool tunnel_avoid_cap_ = true;      // 터널 안 회피 감속 상한 사용 여부
   bool tunnel_avoid_stopped_ = true;  // 터널 안 정지 차량을 회피 대상으로 취급할지
@@ -387,6 +401,13 @@ private:
   // 0,0,0 으로 주기 때문이다 (2026-08-29 전환).
   void egoCb(const morai_msgs::EgoVehicleStatus::ConstPtr& m) { ego_ = *m; has_ego_ = true; }
   void shadowCb(const std_msgs::Bool::ConstPtr& m) { in_shadow_ = m->data; }
+  void pedAlertCb(const std_msgs::Bool::ConstPtr& m) { ped_alert_ = m->data; ped_alert_stamp_ = ros::Time::now(); }
+  // 터널 안이고 사람 경보가 신선(0.5초)하게 켜져 있는가.
+  bool pedAlertActive() const
+  {
+    return ped_suppress_avoid_ && in_shadow_ && ped_alert_ && !ped_alert_stamp_.isZero() &&
+           (ros::Time::now() - ped_alert_stamp_).toSec() <= 0.5;
+  }
 
   // 위치는 /odom(GPS+IMU 융합)에서 받는다.
   // ※ twist 는 쓰지 않는다. wheel_speed_scaler 가 시뮬 배속을 곱해 벽시계 단위로
@@ -436,6 +457,9 @@ private:
   lane_merge::YieldPlan behind_plan_;
   ros::Publisher pub_target_lane_;                 // 지금 향하는 차로 (차선 융합이 그 차로를 기준으로 삼는다)
   int merge_latched_lane_ = 0;                      // 합류가 가능해져 향하기 시작한 차로 (도착/중단까지 유지)
+  ros::Time move_commit_until_;                     // 이 시각까지는 이동 결정을 번복하지 않는다 (임박 충돌 제외)
+  int move_commit_lane_ = 0;                        // 위 결정이 속한 "지금 차로" (차로가 바뀌면 새로 시작)
+  bool merge_filtered_speed_ = true;                // 합류 중 후보 충돌 검사에 필터링한 타 차량 속도를 쓴다 (param merge_filtered_speed)
   ros::Time latch_blocked_since_;
   std::vector<double> yield_hist_;                 // 최근 양보 속도 제한 (깜빡임 완화)
   static constexpr std::size_t YIELD_PERSIST = 15; // 틱 수 (run() 은 30Hz 라 약 0.5초)
@@ -1537,6 +1561,22 @@ private:
 
     // 회피를 촉발할 대상: NPC + 정적장애물 (보행자 제외 - 보행자는 정지 대상)
     std::vector<planning::PlanningObject> trigger_obs = gatherAvoidObstacles();
+    // 터널 사람 경보 동안: 사람의 라이다 조각(0.4~0.6 m)이 별도 정적 장애물로 남아 회피를 일으키고, 정지 중에 3.51 m 회피가 고정돼 사람이 걸어간 쪽으로
+    // 꺾였다(ped_tunnel_2128). 사람은 "서는 대상"이므로 이 동안은 작은 물체를 회피 트리거와 회피 기억에서 뺀다. 정지는 pedestrian_limit 몫.
+    if (pedAlertActive()) {
+      const std::size_t before = trigger_obs.size();
+      trigger_obs.erase(std::remove_if(trigger_obs.begin(), trigger_obs.end(),
+                                       [&](const planning::PlanningObject& o) {
+                                         return std::max(o.length, o.width) <= ped_suppress_size_;
+                                       }),
+                        trigger_obs.end());
+      if (!avoid_mem_.empty() || commit_idx_ >= 0 || trigger_obs.size() != before) {
+        ROS_INFO_THROTTLE(1.0, "[lattice] tunnel pedestrian alert - small objects (<=%.1f m) not used for avoidance (%zu removed, memory cleared)",
+                          ped_suppress_size_, before - trigger_obs.size());
+      }
+      avoid_mem_.clear();
+      commit_idx_ = -1;
+    }
 
     // 경로 누적거리와 "처음 막히는 구간". 기동을 장애물 기준으로 배치하는 데 쓴다.
     std::vector<double> cum = cumulativeS();
@@ -1588,6 +1628,8 @@ private:
         merge_tracker_.reset();   // 범위 밖이면 4차로부터 다시(다음 진입/다음 바퀴)
         yield_hist_.clear();
         behind_commit_until_ = ros::Time();   // 결정 유지도 새로 시작
+        move_commit_until_ = ros::Time();
+        move_commit_lane_ = 0;
         merge_latched_lane_ = 0;
         { std_msgs::Int32 tl; tl.data = 0; pub_target_lane_.publish(tl); }
       } else {
@@ -1722,6 +1764,12 @@ private:
           // 2->1 차로에서는 거의 다 들어간 상태(d 6.1m, 목표 7.1m)에서 목표가 3.4m 로 돌아가 경로가 오른쪽으로 5m 휘었다
           // (lap_merge_5.bag t=247). 처음엔 입구에서만 적용했으나 합류 구간 전체로 넓혔다.
           // 예외: 목표 차로 차가 종방향 abort_gap 이내이면서 옆으로 겹치면 번복을 허용한다.
+          // 2026-10-29 안정화: 번복 금지를 (1) 더 일찍(commit_offset 0.25 m, 예전 0.8 m) 걸고 (2) 이동 계획이 나온 뒤 move_commit_s 동안은
+          // 시간으로도 건다. 12개 bag 분석에서 합류 한 단계가 7~16초 걸리고 25 m 앞 경로가 0.1~0.5초마다 "다음 차로 <-> 유지"로 뒤집힌 것은
+          // 대부분 이 첫 1초 안에서 계획이 한 번 흔들려 되돌아간 것이었다. 임박 충돌(목표 차로 차가 abort_gap 이내이고 옆으로 겹침)이면 그대로 번복한다.
+          const ros::Time tnow_commit = ros::Time::now();
+          if (move_commit_lane_ != cur_lane) { move_commit_until_ = ros::Time(); move_commit_lane_ = cur_lane; }   // 차로 한 칸 끝나면 새로 시작
+          const bool plan_move = want_move;
           if (entry_no_abort_ && !want_move) {
             const double dir = (next_off >= hold_off) ? 1.0 : -1.0;
             const double moved = dir * (d_ego - hold_off);
@@ -1731,12 +1779,15 @@ private:
               if (std::fabs(n.s - s_ego_local) < merge_params_.abort_gap &&
                   std::fabs(n.d - d_ego_local) < merge_params_.ego_half_w + merge_params_.lat_margin + n.half_w)
                 imminent = true;
-            if (moved >= merge_params_.moving_offset && !imminent) {
+            const bool committed = !move_commit_until_.isZero() && tnow_commit < move_commit_until_;
+            if ((moved >= merge_params_.commit_offset || committed) && !imminent) {
               move_off = next_off;
               want_move = true;
-              ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: entry merge in progress (moved %.1fm) - not aborting", moved);
+              ROS_INFO_THROTTLE(1.0, "[lattice] lane_merge: merge in progress (moved %.2fm, %s) - not aborting", moved,
+                                committed ? "time commit" : "offset commit");
             }
           }
+          if (plan_move) move_commit_until_ = tnow_commit + ros::Duration(merge_params_.move_commit_s);
           // 깜빡임 완화: 양보 속도 제한은 최근 YIELD_PERSIST 틱 연속으로 나올 때만 건다(최근 값들 중
           // 가장 느슨한 값). 옆 차로 차의 위치/속도가 틱마다 흔들려 27.8 <-> 11.8 m/s 로 뒤집히던
           // 것이 팬텀 브레이킹이 됐다(2026-10-01 실주행). 한 틱이라도 풀리면 바로 풀린다.
@@ -1873,6 +1924,18 @@ private:
     // 후보 충돌 검사에는 보행자도 포함한다. 이미 회피 중이라면 보행자를 뚫고
     // 가는 후보를 고르면 안 된다.
     std::vector<planning::PlanningObject> obs = gatherObjects(true);
+    // 합류 중 후보 충돌 검사(selectLane)가 쓰는 타 차량 속도를 yieldPlan 과 같은 필터링 속도로 맞춘다 (2026-10-29).
+    // 예전에는 인지가 보고한 속도(1~73km/h 로 뒤집힌다)를 그대로 써서, 양보 계획이 "가도 된다"고 해도 같은 차의 예측 위치가 틱마다
+    // 흔들려 이동 후보가 막히고 유지로 되돌아갔다(tangent_1940: yield wait=0 인데 "move 3.34m blocked" 로 4->3 에 4.5초).
+    if (merge_active && use_npc_filter_ && merge_filtered_speed_) {
+      for (auto& o : obs) {
+        if (o.semantic_type != planning::SemanticType::Vehicle) continue;
+        const auto it = npc_est_.find(o.id);
+        if (it == npc_est_.end()) continue;
+        if (it->second.reliable)       { o.vx = it->second.vx;  o.vy = it->second.vy; }
+        else if (it->second.has_rough) { o.vx = it->second.rvx; o.vy = it->second.rvy; }
+      }
+    }
     if (use_mem) applyAvoidMemory(obs);
     std::vector<bool> blocked;
     int best = selectLane(cands, obs, blocked);

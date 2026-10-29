@@ -112,6 +112,17 @@ struct MergeParams {
   // 대체로 70km/h 이하였다. 속도를 믿을 수 있는(known) 차에는 적용하지 않는다.
   double npc_speed_cap     = 20.0;  // [m/s] 72km/h
   double moving_offset     = 0.8;   // [m] 차로 중심에서 이만큼 옆으로 벗어났으면 "합류 중"으로 본다
+
+  // --- 합류 안정화 (2026-10-29, lap_merge_2/5, tangent_1931 등 12개 bag 분석) ---
+  // 합류 이동 결정을 번복하지 않는 기준. 예전에는 위 moving_offset(0.8 m) 이상 벗어난 뒤부터만 번복을 막아서, 그 전(첫 1초)에는 양보 계획이
+  // 한 번 흔들리면 바로 원 차로로 돌아갔다(25 m 앞 경로가 "다음 차로 <-> 유지"로 0.1~0.5초마다 15~23번 뒤집힘, 한 단계에 7~16초).
+  // 이만큼만 벗어나도 임박 충돌이 아니면 계속 간다. 또 이동 계획이 나온 뒤 move_commit_s 동안은 이동을 유지한다.
+  double commit_offset     = 0.25;  // [m]
+  double move_commit_s     = 1.5;   // [s]
+  // 필요 간격의 속도 항을 "뒤에 서는 쪽의 속도"로 잰다 (true). 예전에는 항상 자차 속도 x headway_s 라서, 자차가 훨씬 빠르게 상대를 앞질러
+  // 들어가는 계획에도 100km/h 기준 약 11 m 를 더 요구했다(앞질러 들어가기 계획이 거의 안 나와 속도를 죽이고 뒤로 들어감).
+  // 앞질러 들어가면 합류 뒤 뒤에 남는 쪽은 상대이므로 상대 속도로 잰다. false 면 예전 동작.
+  bool relative_headway    = true;
 };
 
 // 한 차로(또는 버스전용차로 경계)의 (s, 오프셋) 곡선. 오프셋은 좌측 +.
@@ -369,8 +380,8 @@ inline YieldPlan yieldPlan(double d_from, double d_to, double s_ego, double v_eg
     bool all_ahead = true;
     for (const auto& tg : target)
       if (npos(tg.n.s, tg.nominal, tg.nominal_a, p.horizon) >= s_end) all_ahead = false;   // 상대가 앞이면 "앞으로 들어가기"가 아니다
-    const double gap_base_need = p.ego_half_len + p.npc_half_len + p.gap_base +
-                                 p.headway_s * std::max(v_c, v_ego);
+    const double gap_fixed = p.ego_half_len + p.npc_half_len + p.gap_base;
+    const double ego_headway = p.headway_s * std::max(v_c, v_ego);
     std::vector<double> first_overlap(target.size(), -1.0);   // 목표 차로의 각 물체와 옆으로 겹치기 시작한 시각
     for (int k = 0; k < steps; ++k) {
       const double t = k * p.dt;
@@ -385,8 +396,13 @@ inline YieldPlan yieldPlan(double d_from, double d_to, double s_ego, double v_eg
         if (!tg.n.speed_known && tg.n.accel <= 0.0 && t > first_overlap[i] + p.unknown_check_s + 1e-9) continue;   // 속도 모르는 차는 겹침 직후만 본다
         for (const auto& h : tg.hyp) {
           const bool ahead_h = s_end > npos(tg.n.s, h.v, h.a, p.horizon);
-          const double need = gap_base_need + (ahead_h ? p.ahead_margin : 0.0);
-          if (std::fabs(npos(tg.n.s, h.v, h.a, t) - s_e) < need) return false;
+          const double n_s = npos(tg.n.s, h.v, h.a, t);
+          // 간격의 속도 항: 지금 이 순간 뒤에 있는 쪽이 앞차와 지킬 시간 간격. 상대가 앞이면 자차(뒤), 상대가 뒤면 상대 속도.
+          double headway = ego_headway;
+          if (p.relative_headway && n_s < s_e)
+            headway = p.headway_s * std::min(std::max(h.v + h.a * t, 0.0), std::max(p.v_cap, h.v));
+          const double need = gap_fixed + headway + (ahead_h ? p.ahead_margin : 0.0);
+          if (std::fabs(n_s - s_e) < need) return false;
         }
       }
     }

@@ -24,13 +24,15 @@ import numpy as np
 import rospy
 from geometry_msgs.msg import Point
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import Bool, ColorRGBA, Float64
+from std_msgs.msg import Bool, ColorRGBA, Float64, Int32
 from visualization_msgs.msg import Marker, MarkerArray
 from morai_msgs.msg import Detection2DArray, RecognizedObjectArray
 
 from lib import camera_ground
+from lib.lane_member import LaneMembership, MergeStable
+from lib.pkg_paths import package_root
 from lib.path_conflict import (NO_LIMIT, ClusterMotionTracker, ConflictParams, EgoPath, Obj, Track,
-                               align_parallel, build_ego_path, predict, safe_speed)
+                               align_parallel, align_to_road, build_ego_path, drop_side_lanes, mark_adjacent_lane, predict, safe_speed)
 from lib.ped_model import PedBank, PedParams, TrackPlausibility, is_human_sized, camera_sigma, measurement_cov, ped_speed_limit
 
 PUBLISH_HZ = 10.0
@@ -78,6 +80,35 @@ class InterruptLimit(object):
         # 여기서 추적된 차로 또 판정하면 서 있는 차(속도 0)도 "N초 뒤 겹침 -> 0 km/h" 로 막아서, 회피 경로가 이미 옆으로 비켜 있는데도
         # 옆에서 영원히 멈춘다(15:47 bag: 차 9 m 앞, 옆 2 m 에서 0 km/h 16초). 터널 안 차는 여기서 빼고 사람만 본다. False 면 예전 동작.
         self.tunnel_ignore_cars = rospy.get_param('~tunnel_ignore_cars', True)
+        # 고속도로에서 옆 차로를 나란히 달리는 차의 오탐 (2026-10-29 lane_drift_1901: 자차 100 km/h, 오른쪽 차로 차 id=307 이 옆 2.6~3.1 m 에서
+        # 안전 여유(0.4 m x 2)와 걸쳐 허용속도 35 km/h). 켜면: 고속도로(/zone/unlimited)에서, 최근 합류가 없고 경로가 앞 60 m 한 차로에 머물 때,
+        # 경로 차로와 다른 차로에서 경로와 나란히 가는 차는 여유 없이 실제 상자 겹침만 본다. 기본 꺼짐. 켜기: _adjacent_lane_exempt:=true
+        self.adjacent_exempt = rospy.get_param('~adjacent_lane_exempt', False)
+        self.merge_hold_s = rospy.get_param('~adjacent_merge_hold_s', 1.5)
+        # 고속도로에서 모든 차의 속도 방향을 도로 접선에 맞춘다 (2026-10-29). 기본 꺼짐. 켜기: _highway_tangent_align:=true
+        self.tangent_align = rospy.get_param('~highway_tangent_align', False)
+        # 고속도로에서 내 차가 1차로에 있으면 정면(같은 차로)의 차만 본다: 다른 차로의 차는 판단에서 뺀다 (2026-10-29). 켜기: _lane1_front_only:=true
+        self.lane1_front_only = rospy.get_param('~lane1_front_only', False)
+        self.member = None
+        self.merge = MergeStable(self.merge_hold_s)
+        self.target_lane = None
+        self.target_stamp = None
+        if self.adjacent_exempt or self.tangent_align or self.lane1_front_only:
+            root = os.path.join(package_root(__file__), 'map')
+            self.member = LaneMembership(os.path.join(root, 'lane_table.csv'), os.path.join(root, 'lane_profile.csv'))
+            if not self.member.ok:
+                rospy.logwarn('[interrupt] lane_table/lane_profile 없음 - 옆 차로 예외/접선 정렬 꺼짐')
+                self.adjacent_exempt = False
+                self.tangent_align = False
+                self.lane1_front_only = False
+            else:
+                if self.lane1_front_only:
+                    rospy.loginfo('[interrupt] 1차로에서는 정면(같은 차로)의 차만 본다 (합류 후 %.1f초)', self.merge_hold_s)
+                if self.adjacent_exempt:
+                    rospy.loginfo('[interrupt] 옆 차로 평행 차 예외 켜짐 (합류 후 %.1f초)', self.merge_hold_s)
+                if self.tangent_align:
+                    rospy.loginfo('[interrupt] 고속도로 접선 방향 정렬 켜짐')
+        rospy.Subscriber('/lane_merge/target_lane', Int32, self.target_lane_cb, queue_size=1)
         self.in_tunnel = False
         rospy.Subscriber('/localization/gps_shadow', Bool,
                          lambda m: setattr(self, 'in_tunnel', bool(m.data)), queue_size=1)
@@ -121,6 +152,9 @@ class InterruptLimit(object):
 
     def local_cb(self, msg):
         self.local, self.local_stamp = msg, rospy.Time.now()
+
+    def target_lane_cb(self, msg):
+        self.target_lane, self.target_stamp = int(msg.data), rospy.Time.now()
 
     def free_zone_cb(self, msg):
         self.in_free_zone = msg.data
@@ -295,7 +329,29 @@ class InterruptLimit(object):
             return
         tw = self.odom.twist.twist.linear
         v0 = math.hypot(tw.x, tw.y)
-        objs = align_parallel(self._objects(now), path, self.p)
+        objs = self._objects(now)
+        if self.tangent_align and self.in_free_zone:
+            align_to_road(objs, self.member)
+        objs = align_parallel(objs, path, self.p)
+
+        # 옆 차로 평행 차 예외: 고속도로 + 최근 합류 없음 + 목표 차로 메시지가 신선할 때만 (그 밖에는 예전 동작과 완전히 같다)
+        self.p.adjacent_exempt = False
+        if (self.adjacent_exempt or self.lane1_front_only) and self.in_free_zone:
+            px, py = self.odom.pose.pose.position.x, self.odom.pose.pose.position.y
+            tgt = self.target_lane if self._fresh(self.target_stamp, now) else None
+            self.merge.update(now.to_sec(), self.member.lane_of(px, py), tgt)
+            if self.lane1_front_only and self.merge.seen:
+                n_all = len(objs)
+                objs = drop_side_lanes(objs, path, self.member, self.merge, now.to_sec())
+                if len(objs) != n_all:
+                    rospy.loginfo_throttle(2.0, '[interrupt] 1차로 정면만: 다른 차로 차 %d대 제외', n_all - len(objs))
+            if self.adjacent_exempt and self.merge.seen:
+                # 합류 중에도 경로가 향하지 않는 쪽 차로의 평행 차는 제외한다 (방향별 대기: lane_member.MergeStable.stable_side)
+                self.p.adjacent_exempt = True
+                mark_adjacent_lane(objs, path, self.member, self.p, merge=self.merge, now=now.to_sec())
+                ex = [o.id for o in objs if getattr(o, 'adjacent', False)]
+                if ex:
+                    rospy.loginfo_throttle(1.0, '[interrupt] 옆 차로 평행 차 여유 제외: id=%s', ex)
 
         limit, blocker = safe_speed(path, v0, objs, self.p)
 

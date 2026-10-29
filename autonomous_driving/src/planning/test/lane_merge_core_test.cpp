@@ -323,12 +323,19 @@ TEST(YieldPlanAhead, AheadMarginMakesTightMergeWaitLonger) {
 
 TEST(YieldPlanWait, SearchReachesPastThreeSeconds) {
   // 30m 앞, 14m/s: 먼저 지나가려면 3.5초를 기다려야 한다. 예전(1초 단위, 최대 3초)에는 이 계획을 못 찾았다.
+  // (2026-10-29: 필요 간격을 뒤에 서는 쪽 속도로 재면서 같은 장면이 3.0초 대기로 줄었다. 예전 기준(relative_headway=false)은 그대로 3초 초과.)
   MergeParams p;
+  p.relative_headway = false;
   YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(130.0, 14.0)}, p);
   EXPECT_TRUE(r.found);
   EXPECT_GT(r.wait, 3.0);
   EXPECT_TRUE(r.ahead);
   EXPECT_LE(r.wait, p.wait_max + 1e-9);
+  MergeParams q;
+  YieldPlan r2 = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(130.0, 14.0)}, q);
+  EXPECT_TRUE(r2.found);
+  EXPECT_TRUE(r2.ahead);
+  EXPECT_LE(r2.wait, r.wait + 1e-9);
 }
 
 TEST(YieldPlanUnknown, CarAheadOfUsIsNotAssumedToMatchOurSpeed) {
@@ -659,4 +666,51 @@ TEST(NpcSpeedCap, SlowUnknownCarAheadIsUnaffected) {
   MergeParams p;
   YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(118.0, 0.0, false)}, p);
   EXPECT_FALSE(r.wait == 0.0 && r.v >= 26.0);
+}
+
+// --- 2026-10-29: 필요 간격의 속도 항을 뒤에 서는 쪽 속도로 (relative_headway) ---
+TEST(YieldPlanRelativeHeadway, PassingMuchSlowerCarAheadNeedsLessWaitThanLegacy) {
+  // 18m 앞 옆 차로를 10m/s 로 가는 차를 27m/s 로 앞질러 들어간다. 합류 뒤 뒤에 남는 쪽은 느린 상대라 간격이 덜 필요하다.
+  MergeParams legacy, rel;
+  legacy.relative_headway = false;
+  rel.relative_headway = true;
+  YieldPlan a = yieldPlan(0.0, 3.5, 100.0, 27.0, {npcAt(118.0, 10.0)}, legacy);
+  YieldPlan b = yieldPlan(0.0, 3.5, 100.0, 27.0, {npcAt(118.0, 10.0)}, rel);
+  ASSERT_TRUE(a.found); ASSERT_TRUE(b.found);
+  EXPECT_TRUE(b.ahead);
+  EXPECT_LE(b.wait, a.wait);
+  EXPECT_GE(b.v, a.v - 1e-9);
+}
+
+TEST(YieldPlanRelativeHeadway, FastCarBehindUsIsNotLoosened) {
+  // 뒤 15m 에서 30m/s 로 오는 차 앞으로 들어가기: 뒤에 남는 쪽(상대)이 더 빠르므로 예전보다 느슨해지면 안 된다.
+  MergeParams legacy, rel;
+  legacy.relative_headway = false;
+  rel.relative_headway = true;
+  YieldPlan a = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(85.0, 30.0)}, legacy);
+  YieldPlan b = yieldPlan(0.0, 3.5, 100.0, 26.0, {npcAt(85.0, 30.0)}, rel);
+  ASSERT_TRUE(a.found); ASSERT_TRUE(b.found);
+  EXPECT_GE(b.wait, a.wait - 1e-9);
+}
+
+TEST(YieldPlanRelativeHeadway, StationaryCarFarAheadStillBlocksImmediateFullSpeedMerge) {
+  // 서 있는 차가 60m 앞 목표 차로에 있다: 그 차를 지나치기 전에 옆 차로로 들어가 전속력으로 가면 부딪힌다. 즉시 합류+전속은 안 된다.
+  MergeParams rel;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 27.0, {npcAt(160.0, 0.0)}, rel);
+  EXPECT_FALSE(r.found && r.wait <= 1e-9 && r.v >= 26.0);
+}
+
+TEST(YieldPlanRelativeHeadway, StationaryCarAlreadyPassedFarEnoughAllowsMerge) {
+  // 서 있는 차를 이미 충분히(18m 앞에서 시작해 합류가 겹치기 전에 17m 이상) 지나친 뒤 들어가는 것은 물리적으로 안전하다.
+  MergeParams rel;
+  YieldPlan r = yieldPlan(0.0, 3.5, 100.0, 27.0, {npcAt(118.0, 0.0)}, rel);
+  EXPECT_TRUE(r.found);
+  EXPECT_TRUE(r.ahead);
+}
+
+TEST(MergeParamsDefaults, CommitSettings) {
+  MergeParams p;
+  EXPECT_NEAR(p.commit_offset, 0.25, 1e-9);
+  EXPECT_NEAR(p.move_commit_s, 1.5, 1e-9);
+  EXPECT_TRUE(p.relative_headway);
 }

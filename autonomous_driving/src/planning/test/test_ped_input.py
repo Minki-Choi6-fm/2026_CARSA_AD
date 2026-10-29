@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lib.path_conflict import EgoPath  # noqa: E402
-from lib.ped_input import measurements  # noqa: E402
+from lib.ped_input import camera_person_trigger, measurements  # noqa: E402
 from lib.ped_model import NO_LIMIT, PedBank, PedParams, ped_speed_limit, stop_speed  # noqa: E402
 
 P = PedParams()
@@ -55,6 +55,23 @@ def main():
     side = run([Ped(30.0, 6.0)])
     ok &= check('옆 6m 에 서 있는 사람 -> 위험 허용 속도 이상 (%.1f m/s)' % side, side >= P.risk_speed - 1e-6)
     ok &= check('뒤에 있는 사람은 무시', run([Ped(-10.0, 0.0)]) >= NO_LIMIT * 0.5)
+
+
+    # 2026-10-29: 터널 카메라 단독 트리거 (camera_person_trigger)
+    class Det(object):
+        def __init__(self, cls='person', conf=0.5, x1=100, y1=100, x2=130, y2=190):
+            self.class_name, self.confidence = cls, conf
+            self.bbox_x1, self.bbox_y1, self.bbox_x2, self.bbox_y2 = x1, y1, x2, y2
+
+    fake = lambda dist, lat: (lambda u, v: (dist, lat))
+    ok &= check('카메라 사람(20 m, 옆 2 m) -> 트리거', camera_person_trigger([Det()], project=fake(20.0, -2.0)) == (20.0, -2.0))
+    ok &= check('신뢰도 0.3 -> 무시', camera_person_trigger([Det(conf=0.3)], project=fake(20.0, 0.0)) is None)
+    ok &= check('사람이 아닌 클래스 -> 무시', camera_person_trigger([Det(cls='car')], project=fake(20.0, 0.0)) is None)
+    ok &= check('가로로 넓은 박스(h/w<1.2) -> 무시', camera_person_trigger([Det(x1=0, x2=200, y1=0, y2=100)], project=fake(20.0, 0.0)) is None)
+    ok &= check('40 m(범위 밖) -> 무시', camera_person_trigger([Det()], range_m=35.0, project=fake(40.0, 0.0)) is None)
+    ok &= check('옆 7 m(범위 밖) -> 무시', camera_person_trigger([Det()], lat_m=5.0, project=fake(20.0, 7.0)) is None)
+    ok &= check('지면 투영 실패(None) -> 무시', camera_person_trigger([Det()], project=lambda u, v: None) is None)
+    ok &= check('여럿이면 가까운 것', camera_person_trigger([Det(), Det()], project=lambda u, v: (30.0 if u < 0 else 12.0, 0.0)) is not None)
 
     print('PASS' if ok else 'FAIL')
     return 0 if ok else 1
